@@ -89,7 +89,7 @@ jobs:
           VERSION: ${{ needs.check.outputs.version }}
         run: |
           pre=()
-          case "$VERSION" in *-*) pre=(--prerelease) ;; esac
+          case "$VERSION" in *-alpha*|*-beta*|*-rc*) pre=(--prerelease) ;; esac
           if state=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null); then
             if [ "$state" != "true" ]; then
               echo "::error::release $TAG is already published; its files can't be replaced"
@@ -99,7 +99,7 @@ jobs:
             gh release upload "$TAG" dist/* --clobber
           else
             gh release create "$TAG" dist/* --draft --verify-tag "${pre[@]}" \
-              --title "Stream Tube $VERSION" --generate-notes
+              --title "Stream Tube Mod $VERSION" --generate-notes
           fi
 
           {
