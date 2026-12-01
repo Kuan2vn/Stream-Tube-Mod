@@ -84,6 +84,7 @@ enum Menu {
 #[derive(Clone, Copy, PartialEq)]
 enum CapField {
     Font,
+    Bold,
     Color,
     Size,
     Opacity,
@@ -91,6 +92,13 @@ enum CapField {
     BgColor,
     BgOpacity,
     Edge,
+    BorderSize,
+    BorderColor,
+    BorderOpacity,
+    ShadowOffset,
+    ShadowColor,
+    ShadowOpacity,
+    Blur,
 }
 
 pub struct PlayerView {
@@ -2090,15 +2098,25 @@ impl PlayerView {
                 }
             }
             Menu::CaptionOptions => {
-                use crate::player::controller::{CAPTION_COLORS, CAPTION_EDGES, CAPTION_FONTS, CAPTION_OPACITIES, CAPTION_SIZES};
+                use crate::player::controller::{
+                    CAPTION_BLURS, CAPTION_BORDER_SIZES, CAPTION_COLORS, CAPTION_EDGES, CAPTION_OPACITIES, CAPTION_SHADOW_OFFSETS, CAPTION_SIZES,
+                    caption_font_label,
+                };
                 let s = store::settings_snapshot();
                 fn name<T: PartialEq>(list: &[(T, &'static str)], v: &T) -> String {
                     translate(list.iter().find(|(k, _)| k == v).map(|(_, l)| *l).unwrap_or("Custom")).to_string()
                 }
-                let font = CAPTION_FONTS.iter().find(|(k, _)| *k == s.caption_font).map(|(_, l)| *l).unwrap_or("Sans-serif");
+                fn fname(list: &[(f32, &'static str)], v: f32) -> String {
+                    list.iter()
+                        .find(|(k, _)| (*k - v).abs() < 0.05)
+                        .map(|(_, l)| translate(l).to_string())
+                        .unwrap_or_else(|| format!("{v:.1}"))
+                }
+                let font = caption_font_label(&s.caption_font);
                 let edge = CAPTION_EDGES.iter().find(|(k, _)| *k == s.caption_edge).map(|(_, l)| *l).unwrap_or("Outline and shadow");
                 let mut rows = vec![
-                    (CapField::Font, "Font family", translate(font).to_string()),
+                    (CapField::Font, "Font family", font),
+                    (CapField::Bold, "Bold", translate(if s.caption_bold { "On" } else { "Off" }).to_string()),
                     (CapField::Color, "Font color", name(CAPTION_COLORS, &s.caption_color)),
                     (CapField::Size, "Font size", name(CAPTION_SIZES, &s.caption_size)),
                     (CapField::Opacity, "Font opacity", name(CAPTION_OPACITIES, &s.caption_opacity)),
@@ -2109,6 +2127,19 @@ impl PlayerView {
                     rows.push((CapField::BgOpacity, "Background opacity", name(CAPTION_OPACITIES, &s.caption_bg_opacity)));
                 } else {
                     rows.push((CapField::Edge, "Character edge style", translate(edge).to_string()));
+                    if matches!(s.caption_edge.as_str(), "outline" | "outline-shadow") {
+                        rows.push((CapField::BorderSize, "Outline thickness", fname(CAPTION_BORDER_SIZES, s.caption_border_size)));
+                        rows.push((CapField::BorderColor, "Outline color", name(CAPTION_COLORS, &s.caption_border_color)));
+                        rows.push((CapField::BorderOpacity, "Outline opacity", name(CAPTION_OPACITIES, &s.caption_border_opacity)));
+                    }
+                    if matches!(s.caption_edge.as_str(), "shadow" | "outline-shadow") {
+                        rows.push((CapField::ShadowOffset, "Shadow offset", fname(CAPTION_SHADOW_OFFSETS, s.caption_shadow_offset)));
+                        rows.push((CapField::ShadowColor, "Shadow color", name(CAPTION_COLORS, &s.caption_shadow_color)));
+                        rows.push((CapField::ShadowOpacity, "Shadow opacity", name(CAPTION_OPACITIES, &s.caption_shadow_opacity)));
+                    }
+                    if s.caption_edge != "none" {
+                        rows.push((CapField::Blur, "Edge blur", fname(CAPTION_BLURS, s.caption_blur)));
+                    }
                 }
                 panel = panel.child(header("Options", Menu::Captions, cx));
                 for (i, (field, label, value)) in rows.into_iter().enumerate() {
@@ -2121,6 +2152,7 @@ impl PlayerView {
                     let d = store::Settings::default();
                     store::update_settings(|s| {
                         s.caption_font = d.caption_font;
+                        s.caption_bold = d.caption_bold;
                         s.caption_color = d.caption_color;
                         s.caption_size = d.caption_size;
                         s.caption_opacity = d.caption_opacity;
@@ -2128,23 +2160,45 @@ impl PlayerView {
                         s.caption_bg_color = d.caption_bg_color;
                         s.caption_bg_opacity = d.caption_bg_opacity;
                         s.caption_edge = d.caption_edge;
+                        s.caption_border_size = d.caption_border_size;
+                        s.caption_border_color = d.caption_border_color;
+                        s.caption_border_opacity = d.caption_border_opacity;
+                        s.caption_shadow_offset = d.caption_shadow_offset;
+                        s.caption_shadow_color = d.caption_shadow_color;
+                        s.caption_shadow_opacity = d.caption_shadow_opacity;
+                        s.caption_blur = d.caption_blur;
                     });
                     t.player.read(cx).restyle_captions();
                     cx.notify();
                 })));
             }
             Menu::CaptionPick(field) => {
-                use crate::player::controller::{CAPTION_COLORS, CAPTION_EDGES, CAPTION_FONTS, CAPTION_OPACITIES, CAPTION_SIZES};
+                use crate::player::controller::{
+                    CAPTION_BLURS, CAPTION_BORDER_SIZES, CAPTION_COLORS, CAPTION_EDGES, CAPTION_FONTS, CAPTION_OPACITIES, CAPTION_SHADOW_OFFSETS,
+                    CAPTION_SIZES,
+                };
                 type Set = Rc<dyn Fn(&mut store::Settings)>;
-                fn num(list: &'static [(u32, &'static str)], cur: u32, set: fn(&mut store::Settings, u32)) -> Vec<(&'static str, bool, Set)> {
-                    list.iter().map(|&(v, l)| (l, v == cur, Rc::new(move |s: &mut store::Settings| set(s, v)) as Set)).collect()
+                fn num(list: &'static [(u32, &'static str)], cur: u32, set: fn(&mut store::Settings, u32)) -> Vec<(String, bool, Set)> {
+                    list.iter().map(|&(v, l)| (translate(l).to_string(), v == cur, Rc::new(move |s: &mut store::Settings| set(s, v)) as Set)).collect()
                 }
-                fn text(list: &'static [(&'static str, &'static str)], cur: &str, set: fn(&mut store::Settings, &'static str)) -> Vec<(&'static str, bool, Set)> {
-                    list.iter().map(|&(v, l)| (l, v == cur, Rc::new(move |s: &mut store::Settings| set(s, v)) as Set)).collect()
+                fn fnum(list: &'static [(f32, &'static str)], cur: f32, set: fn(&mut store::Settings, f32)) -> Vec<(String, bool, Set)> {
+                    list.iter().map(|&(v, l)| (translate(l).to_string(), (v - cur).abs() < 0.05, Rc::new(move |s: &mut store::Settings| set(s, v)) as Set)).collect()
+                }
+                fn text(list: &'static [(&'static str, &'static str)], cur: &str, set: fn(&mut store::Settings, &'static str)) -> Vec<(String, bool, Set)> {
+                    list.iter().map(|&(v, l)| (translate(l).to_string(), v == cur, Rc::new(move |s: &mut store::Settings| set(s, v)) as Set)).collect()
                 }
                 let s = store::settings_snapshot();
                 let (title, choices) = match field {
-                    CapField::Font => ("Font family", text(CAPTION_FONTS, &s.caption_font, |s, v| s.caption_font = v.into())),
+                    CapField::Font => {
+                        let mut c = text(CAPTION_FONTS, &s.caption_font, |s, v| s.caption_font = v.into());
+                        if !CAPTION_FONTS.iter().any(|(k, _)| *k == s.caption_font) && !s.caption_font.trim().is_empty() {
+                            let cur_font = s.caption_font.clone();
+                            let f2 = cur_font.clone();
+                            c.push((cur_font, true, Rc::new(move |s: &mut store::Settings| s.caption_font = f2.clone()) as Set));
+                        }
+                        ("Font family", c)
+                    }
+                    CapField::Bold => ("Bold", num(&[(0, "Off"), (1, "On")], s.caption_bold as u32, |s, v| s.caption_bold = v == 1)),
                     CapField::Color => ("Font color", num(CAPTION_COLORS, s.caption_color, |s, v| s.caption_color = v)),
                     CapField::Size => ("Font size", num(CAPTION_SIZES, s.caption_size, |s, v| s.caption_size = v)),
                     CapField::Opacity => ("Font opacity", num(CAPTION_OPACITIES, s.caption_opacity, |s, v| s.caption_opacity = v)),
@@ -2152,10 +2206,17 @@ impl PlayerView {
                     CapField::BgColor => ("Background color", num(CAPTION_COLORS, s.caption_bg_color, |s, v| s.caption_bg_color = v)),
                     CapField::BgOpacity => ("Background opacity", num(CAPTION_OPACITIES, s.caption_bg_opacity, |s, v| s.caption_bg_opacity = v)),
                     CapField::Edge => ("Character edge style", text(CAPTION_EDGES, &s.caption_edge, |s, v| s.caption_edge = v.into())),
+                    CapField::BorderSize => ("Outline thickness", fnum(CAPTION_BORDER_SIZES, s.caption_border_size, |s, v| s.caption_border_size = v)),
+                    CapField::BorderColor => ("Outline color", num(CAPTION_COLORS, s.caption_border_color, |s, v| s.caption_border_color = v)),
+                    CapField::BorderOpacity => ("Outline opacity", num(CAPTION_OPACITIES, s.caption_border_opacity, |s, v| s.caption_border_opacity = v)),
+                    CapField::ShadowOffset => ("Shadow offset", fnum(CAPTION_SHADOW_OFFSETS, s.caption_shadow_offset, |s, v| s.caption_shadow_offset = v)),
+                    CapField::ShadowColor => ("Shadow color", num(CAPTION_COLORS, s.caption_shadow_color, |s, v| s.caption_shadow_color = v)),
+                    CapField::ShadowOpacity => ("Shadow opacity", num(CAPTION_OPACITIES, s.caption_shadow_opacity, |s, v| s.caption_shadow_opacity = v)),
+                    CapField::Blur => ("Edge blur", fnum(CAPTION_BLURS, s.caption_blur, |s, v| s.caption_blur = v)),
                 };
                 panel = panel.child(header(title, Menu::CaptionOptions, cx));
                 for (i, (label, active, set)) in choices.into_iter().enumerate() {
-                    panel = panel.child(row(SharedString::from(format!("cp-{i}")), None, translate(label).into(), None, active).on_click(cx.listener(move |t, _, _, cx| {
+                    panel = panel.child(row(SharedString::from(format!("cp-{i}")), None, label.into(), None, active).on_click(cx.listener(move |t, _, _, cx| {
                         let set = set.clone();
                         store::update_settings(move |s| set(s));
                         t.player.read(cx).restyle_captions();

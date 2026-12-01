@@ -100,10 +100,13 @@ pub struct Settings {
     pub ui_scale: f32,
     pub density: String,
     pub thumb_radius: f32,
+    /// Custom UI font family name (empty = system default ".SystemUIFont")
+    pub app_font: String,
     pub caption_size: u32,
     pub caption_background: bool,
-    /// "sans", "serif", "mono" or "casual"
+    /// "sans", "serif", "mono", "casual", or any installed system font family name
     pub caption_font: String,
+    pub caption_bold: bool,
     /// 0xRRGGBB
     pub caption_color: u32,
     /// percent
@@ -113,6 +116,20 @@ pub struct Settings {
     /// edge around the text when there's no background:
     /// "outline-shadow", "outline", "shadow" or "none"
     pub caption_edge: String,
+    /// Outline thickness (mpv sub-border-size)
+    pub caption_border_size: f32,
+    /// Outline color 0xRRGGBB
+    pub caption_border_color: u32,
+    /// Outline opacity percent (0..=100)
+    pub caption_border_opacity: u32,
+    /// Drop shadow offset (mpv sub-shadow-offset)
+    pub caption_shadow_offset: f32,
+    /// Drop shadow color 0xRRGGBB
+    pub caption_shadow_color: u32,
+    /// Drop shadow opacity percent (0..=100)
+    pub caption_shadow_opacity: u32,
+    /// Outline / shadow Gaussian blur (mpv sub-blur)
+    pub caption_blur: f32,
     pub controls_hide_ms: u64,
     pub show_storyboard: bool,
     // SponsorBlock account (private ID, used for voting)
@@ -247,14 +264,23 @@ impl Default for Settings {
             ui_scale: 1.0,
             density: "default".into(),
             thumb_radius: 12.0,
+            app_font: String::new(),
             caption_size: 40,
             caption_background: true,
             caption_font: "sans".into(),
+            caption_bold: false,
             caption_color: 0xFFFFFF,
             caption_opacity: 100,
             caption_bg_color: 0x000000,
             caption_bg_opacity: 75,
             caption_edge: "outline-shadow".into(),
+            caption_border_size: 2.5,
+            caption_border_color: 0x000000,
+            caption_border_opacity: 100,
+            caption_shadow_offset: 1.0,
+            caption_shadow_color: 0x000000,
+            caption_shadow_opacity: 50,
+            caption_blur: 0.0,
             controls_hide_ms: 2500,
             show_storyboard: true,
             sb_user_id: String::new(),
@@ -374,7 +400,14 @@ pub fn settings_snapshot() -> Arc<Settings> {
 
 static HISTORY_RECORDING_REVISION: AtomicU64 = AtomicU64::new(0);
 
+pub(crate) fn bump_history_recording_revision() {
+    HISTORY_RECORDING_REVISION.fetch_add(1, Ordering::Relaxed);
+}
+
 pub(crate) fn history_recording_revision() -> Option<u64> {
+    if crate::api::auth::is_guest() {
+        return None;
+    }
     let settings = settings_lock().read();
     settings.history_enabled.then(|| HISTORY_RECORDING_REVISION.load(Ordering::Relaxed))
 }
@@ -793,7 +826,7 @@ pub struct HistoryEntry {
 }
 
 pub fn history_add(v: &VideoItem) {
-    if !settings_snapshot().history_enabled {
+    if crate::api::auth::is_guest() || !settings_snapshot().history_enabled {
         return;
     }
     let result = (|| -> Result<()> {
@@ -846,7 +879,7 @@ fn write_local_progress(conn: &mut Connection, video_id: &str, progress: f64, du
 }
 
 pub fn history_progress(video_id: &str, progress: f64, duration: f64) {
-    if !settings_snapshot().history_enabled || !progress.is_finite() || progress < 0.0 || !duration.is_finite() || duration < 0.0 {
+    if crate::api::auth::is_guest() || !settings_snapshot().history_enabled || !progress.is_finite() || progress < 0.0 || !duration.is_finite() || duration < 0.0 {
         return;
     }
     let result = write_local_progress(&mut db().lock(), video_id, progress, duration, chrono::Utc::now().timestamp_millis());
@@ -1294,7 +1327,7 @@ mod history_merge_tests {
 // ───────────────────────── search history ─────────────────────────
 
 pub fn search_history_add(q: &str) {
-    if !settings_snapshot().search_history_enabled || q.trim().is_empty() {
+    if crate::api::auth::is_guest() || !settings_snapshot().search_history_enabled || q.trim().is_empty() {
         return;
     }
     let _ = db().lock().execute(
@@ -1317,7 +1350,7 @@ pub fn search_history(prefix: &str, limit: usize) -> Vec<String> {
 /// Adds searches made on other devices without moving existing entries;
 /// `at` is when they should sort (older than anything searched here).
 pub fn search_history_merge_remote(q: &str, at: i64) -> bool {
-    if !settings_snapshot().search_history_enabled || q.trim().is_empty() {
+    if crate::api::auth::is_guest() || !settings_snapshot().search_history_enabled || q.trim().is_empty() {
         return false;
     }
     db().lock().execute("INSERT OR IGNORE INTO search_history VALUES (?1, ?2)", params![q.trim(), at]).map(|n| n > 0).unwrap_or(false)

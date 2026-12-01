@@ -1376,8 +1376,10 @@ impl Player {
         let Some(mpv) = &self.mpv else { return };
         let s = store::settings_snapshot();
         mpv.set("sub-font-size", &s.caption_size.to_string());
-        mpv.set("sub-font", caption_font(&s.caption_font));
-        mpv.set("sub-bold", "no");
+        let font = caption_font(&s.caption_font);
+        mpv.set("sub-font", &font);
+        mpv.set("sub-bold", if s.caption_bold { "yes" } else { "no" });
+        mpv.set("sub-blur", &format!("{:.1}", s.caption_blur.clamp(0.0, 20.0)));
         mpv.set("sub-margin-y", &self.caption_margin.get().to_string());
         mpv.set("sub-color", &mpv_color(s.caption_color, s.caption_opacity));
         if s.caption_background {
@@ -1387,16 +1389,16 @@ impl Player {
             mpv.set("sub-shadow-offset", "0");
         } else {
             mpv.set("sub-border-style", "outline-and-shadow");
-            mpv.set("sub-border-color", "#FF000000");
-            mpv.set("sub-shadow-color", "#80000000");
+            mpv.set("sub-border-color", &mpv_color(s.caption_border_color, s.caption_border_opacity));
+            mpv.set("sub-shadow-color", &mpv_color(s.caption_shadow_color, s.caption_shadow_opacity));
             let (border, shadow) = match s.caption_edge.as_str() {
-                "outline" => ("2.5", "0"),
-                "shadow" => ("0", "2"),
-                "none" => ("0", "0"),
-                _ => ("2.5", "1"),
+                "outline" => (s.caption_border_size.clamp(0.0, 10.0), 0.0f32),
+                "shadow" => (0.0f32, s.caption_shadow_offset.clamp(0.0, 10.0).max(1.0)),
+                "none" => (0.0f32, 0.0f32),
+                _ => (s.caption_border_size.clamp(0.0, 10.0), s.caption_shadow_offset.clamp(0.0, 10.0)),
             };
-            mpv.set("sub-border-size", border);
-            mpv.set("sub-shadow-offset", shadow);
+            mpv.set("sub-border-size", &format!("{border:.1}"));
+            mpv.set("sub-shadow-offset", &format!("{shadow:.1}"));
         }
     }
 
@@ -2303,23 +2305,54 @@ pub const CAPTION_COLORS: &[(u32, &str)] = &[
 ];
 pub const CAPTION_OPACITIES: &[(u32, &str)] = &[(25, "25%"), (50, "50%"), (75, "75%"), (100, "100%")];
 pub const CAPTION_EDGES: &[(&str, &str)] = &[("outline-shadow", "Outline and shadow"), ("outline", "Outline"), ("shadow", "Drop shadow"), ("none", "None")];
+pub const CAPTION_BORDER_SIZES: &[(f32, &str)] = &[
+    (0.0, "0"),
+    (1.0, "1"),
+    (1.5, "1.5"),
+    (2.0, "2"),
+    (2.5, "2.5"),
+    (3.0, "3"),
+    (4.0, "4"),
+    (5.0, "5"),
+];
+pub const CAPTION_SHADOW_OFFSETS: &[(f32, &str)] = &[
+    (0.0, "0"),
+    (1.0, "1"),
+    (2.0, "2"),
+    (3.0, "3"),
+    (4.0, "4"),
+    (5.0, "5"),
+];
+pub const CAPTION_BLURS: &[(f32, &str)] = &[(0.0, "None"), (0.5, "0.5"), (1.0, "1"), (2.0, "2"), (3.0, "3")];
 
-pub fn caption_font(key: &str) -> &'static str {
+/// Resolves a caption font key ("sans", "serif", "mono", "casual") or returns a custom installed font name verbatim.
+pub fn caption_font(key: &str) -> String {
+    let trimmed = key.trim();
     if cfg!(windows) {
-        match key {
-            "serif" => "Georgia",
-            "mono" => "Consolas",
-            "casual" => "Comic Sans MS",
-            _ => "Segoe UI",
+        match trimmed {
+            "" | "sans" => "Segoe UI".into(),
+            "serif" => "Georgia".into(),
+            "mono" => "Consolas".into(),
+            "casual" => "Comic Sans MS".into(),
+            custom => custom.to_string(),
         }
     } else {
-        match key {
-            "serif" => "DejaVu Serif",
-            "mono" => "DejaVu Sans Mono",
-            "casual" => "Comic Neue",
-            _ => "DejaVu Sans",
+        match trimmed {
+            "" | "sans" => "DejaVu Sans".into(),
+            "serif" => "DejaVu Serif".into(),
+            "mono" => "DejaVu Sans Mono".into(),
+            "casual" => "Comic Neue".into(),
+            custom => custom.to_string(),
         }
     }
+}
+
+pub fn caption_font_label(key: &str) -> String {
+    CAPTION_FONTS
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map(|(_, l)| (*l).to_string())
+        .unwrap_or_else(|| if key.trim().is_empty() { "Sans-serif".into() } else { key.to_string() })
 }
 
 /// 0xRRGGBB plus an opacity in percent, as mpv's "#AARRGGBB".
@@ -2518,5 +2551,13 @@ mod queue_extend_tests {
         assert_eq!((q[0].id.as_str(), q[1].id.as_str(), q[2].id.as_str()), ("v0", "v1", "v2"));
         let unique: std::collections::HashSet<&str> = q.iter().map(|v| v.id.as_str()).collect();
         assert_eq!(unique.len(), 250);
+    }
+
+    #[::core::prelude::v1::test]
+    fn custom_system_caption_fonts_pass_through_verbatim() {
+        assert_eq!(caption_font("UVN Bay Buom"), "UVN Bay Buom");
+        assert_eq!(caption_font("UTM Avo"), "UTM Avo");
+        assert_eq!(caption_font_label("UVN Bay Buom"), "UVN Bay Buom");
+        assert_eq!(caption_font_label("sans"), "Sans-serif");
     }
 }
