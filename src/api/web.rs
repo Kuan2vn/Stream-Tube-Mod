@@ -61,9 +61,9 @@ fn has_login(c: &BTreeMap<String, String>) -> bool {
     (c.contains_key("SAPISID") || c.contains_key("__Secure-3PAPISID")) && (c.contains_key("SID") || c.contains_key("__Secure-3PSID"))
 }
 
-/// Whether the browser sign-in is connected.
+/// Whether the browser sign-in is connected (and not paused by Guest / Incognito mode).
 pub fn connected() -> bool {
-    session().lock().is_some()
+    !crate::api::auth::is_guest() && session().lock().is_some()
 }
 
 /// The account name the browser session belongs to.
@@ -95,6 +95,9 @@ fn connect(cookies: BTreeMap<String, String>, page_id: Option<String>) -> Result
 /// yt-dlp, in the private profile folder under a name of its own. The caller
 /// deletes it when yt-dlp is done. None when the browser sign-in isn't connected.
 pub fn write_cookies_file() -> Option<PathBuf> {
+    if crate::api::auth::is_guest() {
+        return None;
+    }
     use std::sync::atomic::AtomicU64;
     static N: AtomicU64 = AtomicU64::new(0);
     let text = {
@@ -231,6 +234,9 @@ fn fetch_account_name(session: &Session) -> Result<String> {
 }
 
 fn active_session() -> Option<Arc<Session>> {
+    if crate::api::auth::is_guest() {
+        return None;
+    }
     session().lock().clone()
 }
 
@@ -266,12 +272,21 @@ impl HistorySession {
     }
 }
 
-/// Regular videos of a page, without the Shorts shelf (its items carry no channel or length).
+/// Regular videos plus playlists/mixes of a Home page, without the Shorts shelf.
 fn long_videos(p: crate::api::types::Page) -> crate::api::types::Page {
     use crate::api::types::Item;
-    let mut seen = std::collections::HashSet::new();
+    let mut seen_videos = std::collections::HashSet::new();
+    let mut seen_playlists = std::collections::HashSet::new();
     crate::api::types::Page {
-        items: p.items.into_iter().filter(|i| matches!(i, Item::Video(v) if !v.is_short && !v.channel_name.is_empty() && seen.insert(v.id.clone()))).collect(),
+        items: p
+            .items
+            .into_iter()
+            .filter(|i| match i {
+                Item::Video(v) => !v.is_short && !v.channel_name.is_empty() && seen_videos.insert(v.id.clone()),
+                Item::Playlist(pl) => !pl.id.is_empty() && !pl.title.is_empty() && seen_playlists.insert(pl.id.clone()),
+                _ => false,
+            })
+            .collect(),
         continuation: p.continuation,
     }
 }

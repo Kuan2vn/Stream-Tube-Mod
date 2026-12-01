@@ -23,7 +23,11 @@ static LAST_TOP: parking_lot::Mutex<Vec<String>> = parking_lot::Mutex::new(Vec::
 fn freshen(items: Vec<Item>) -> Vec<Item> {
     use rand::seq::SliceRandom;
     let last: std::collections::HashSet<String> = LAST_TOP.lock().iter().cloned().collect();
-    let id = |i: &Item| if let Item::Video(v) = i { Some(v.id.clone()) } else { None };
+    let id = |i: &Item| match i {
+        Item::Video(v) => Some(v.id.clone()),
+        Item::Playlist(p) => Some(format!("pl:{}", p.id)),
+        _ => None,
+    };
     let (mut fresh, mut seen): (Vec<Item>, Vec<Item>) = items.into_iter().partition(|i| id(i).map(|x| !last.contains(&x)).unwrap_or(true));
     let mut rng = rand::rng();
     // keep the feed's rough order but mix it within small windows
@@ -36,27 +40,29 @@ fn freshen(items: Vec<Item>) -> Vec<Item> {
     fresh
 }
 
-/// Where the home feed comes from, so a cached feed is only shown for the same source.
-fn feed_source() -> &'static str {
-    if crate::api::web::connected() {
-        "web"
+/// Where the home feed comes from, so a cached feed is only shown for the same source/account.
+fn feed_source() -> String {
+    if crate::api::auth::is_guest() {
+        "guest".into()
+    } else if crate::api::web::connected() {
+        format!("web:{}", crate::api::web::account_name().unwrap_or_default())
     } else if crate::api::auth::signed_in() {
-        "account"
+        format!("account:{}", crate::api::auth::active_account_id().unwrap_or_default())
     } else {
-        "local"
+        "local".into()
     }
 }
 
 /// Bumped when the cached items change shape (a new field, a different reading of a
 /// tile), so a feed cached by an older version is not shown.
-const CACHE_VERSION: i64 = 2;
+const CACHE_VERSION: i64 = 3;
 
 /// The home feed from the last session, shown at once when the app starts while
 /// the new one loads. Kept for three days.
 fn cached_home() -> Option<Vec<Item>> {
     let v: serde_json::Value = serde_json::from_str(&store::kv_get("home_cache")?).ok()?;
     if v.get("version").and_then(serde_json::Value::as_i64) != Some(CACHE_VERSION)
-        || v.get("source")?.as_str()? != feed_source()
+        || v.get("source")?.as_str()? != feed_source().as_str()
         || crate::api::json::now() - v.get("at")?.as_i64()? > 3 * 24 * 3600
     {
         return None;
@@ -297,7 +303,7 @@ impl HomePage {
                         }
                     }
                 }
-                if chip == 0 && crate::recommend::available() {
+                if chip == 0 && !crate::api::auth::is_guest() && crate::recommend::available() {
                     // no account: videos related to what was watched and searched here,
                     // with new uploads from local subscriptions mixed in
                     let mut picks = crate::recommend::for_you();
@@ -321,7 +327,7 @@ impl HomePage {
                     return Ok((recently_uploaded()?, None));
                 }
                 if chip == 0 {
-                    let subs = store::subscriptions();
+                    let subs = if crate::api::auth::is_guest() { Vec::new() } else { store::subscriptions() };
                     if !subs.is_empty() {
                         let (mut feed, oldest) = crate::feed::cached_feed(None);
                         let stale = oldest.map(|o| crate::api::json::now() - o > 3600).unwrap_or(true);

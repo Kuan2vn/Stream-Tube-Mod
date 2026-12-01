@@ -76,9 +76,11 @@ fn walk_items(v: &Value, page: &mut Page, node: &mut impl FnMut(&VideoItem, &Val
                         }
                     }
                     "tileRenderer" => {
-                        if let Some(v) = parse_tile(c) {
-                            node(&v, c);
-                            page.items.push(Item::Video(v));
+                        if let Some(it) = parse_tile_item(c) {
+                            if let Item::Video(v) = &it {
+                                node(v, c);
+                            }
+                            page.items.push(it);
                         }
                     }
                     "nextContinuationData" => {
@@ -99,7 +101,8 @@ fn walk_items(v: &Value, page: &mut Page, node: &mut impl FnMut(&VideoItem, &Val
                             page.items.push(Item::Channel(ch));
                         }
                     }
-                    "playlistRenderer" | "gridPlaylistRenderer" | "radioRenderer" | "compactPlaylistRenderer" | "gridShowRenderer" => {
+                    "playlistRenderer" | "gridPlaylistRenderer" | "radioRenderer" | "gridRadioRenderer"
+                    | "compactPlaylistRenderer" | "compactRadioRenderer" | "gridShowRenderer" => {
                         if let Some(p) = parse_playlist_renderer(c) {
                             page.items.push(Item::Playlist(p));
                         }
@@ -138,6 +141,86 @@ pub fn continuation_token(c: &Value) -> Option<String> {
         .or_else(|| find(c, "continuationCommand").and_then(|x| x.get("token")))
         .and_then(Value::as_str)
         .map(str::to_string)
+}
+
+/// TV client tiles: supports both regular videos and playlists/mixes/radios.
+pub(crate) fn parse_tile_item(t: &Value) -> Option<Item> {
+    if is_ad(t) {
+        return None;
+    }
+    let ctype = t.get("contentType").and_then(Value::as_str).unwrap_or("");
+    let watch_ep = t.pointer("/onSelectCommand/watchEndpoint");
+    let watch_pl = watch_ep.and_then(|w| w.get("playlistId")).and_then(Value::as_str);
+    let browse_pl = t
+        .pointer("/onSelectCommand/browseEndpoint/browseId")
+        .and_then(Value::as_str)
+        .and_then(|b| b.strip_prefix("VL"))
+        .filter(|b| !b.is_empty());
+    let is_mix_or_playlist_tile = matches!(
+        ctype,
+        "TILE_CONTENT_TYPE_PLAYLIST" | "TILE_CONTENT_TYPE_RADIO" | "TILE_CONTENT_TYPE_MIX"
+    ) || watch_pl.is_some_and(|p| p.starts_with("RD"));
+
+    if is_mix_or_playlist_tile {
+        let content_id = t.get("contentId").and_then(Value::as_str);
+        let playlist_id = watch_pl
+            .or(browse_pl)
+            .or(content_id)
+            .filter(|id| !id.is_empty())?
+            .to_string();
+        let first_video_id = watch_ep
+            .and_then(|w| w.get("videoId"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| content_id.filter(|id| is_video_id(id)).map(str::to_string));
+        let meta = t.pointer("/metadata/tileMetadataRenderer")?;
+        let title = meta.get("title").map(text).unwrap_or_default();
+        let images = t.pointer("/header/tileHeaderRenderer/thumbnail");
+        let thumbnail = images
+            .and_then(best_thumb)
+            .or_else(|| first_video_id.as_deref().map(default_thumb));
+        let mut overlays = Vec::new();
+        find_all(t, "thumbnailOverlayTimeStatusRenderer", &mut overlays);
+        let mut count_overlays = Vec::new();
+        find_all(t, "thumbnailOverlayBottomPanelRenderer", &mut count_overlays);
+        let badge = overlays
+            .first()
+            .and_then(|o| o.get("text"))
+            .map(text)
+            .filter(|s| !s.is_empty() && !(playlist_id.starts_with("RD") && parse_duration(s).is_some()))
+            .or_else(|| count_overlays.first().and_then(|o| o.get("text")).map(text).filter(|s| !s.is_empty()))
+            .or_else(|| playlist_id.starts_with("RD").then(|| "Mix".to_string()));
+        let mut parts: Vec<String> = Vec::new();
+        let mut channel_id = None;
+        for line in meta.get("lines").and_then(Value::as_array).into_iter().flatten() {
+            for item in line.pointer("/lineRenderer/items").and_then(Value::as_array).into_iter().flatten() {
+                let r = item.get("lineItemRenderer").unwrap_or(item);
+                let tx = r.get("text").map(text).unwrap_or_default();
+                if channel_id.is_none() {
+                    channel_id = find(r, "browseEndpoint")
+                        .and_then(|b| b.get("browseId"))
+                        .and_then(Value::as_str)
+                        .filter(|b| b.starts_with("UC"))
+                        .map(str::to_string);
+                }
+                let tx = tx.trim().trim_matches('•').trim().to_string();
+                if !tx.is_empty() {
+                    parts.push(tx);
+                }
+            }
+        }
+        let channel_name = parts.into_iter().next();
+        return Some(Item::Playlist(PlaylistItem {
+            id: playlist_id,
+            title,
+            thumbnail,
+            channel_name,
+            channel_id,
+            video_count_text: badge,
+            first_video_id,
+        }));
+    }
+    parse_tile(t).map(Item::Video)
 }
 
 /// TV client tiles (home / subscriptions feeds of a signed-in account).
@@ -422,7 +505,22 @@ fn parse_lockup(l: &Value) -> Option<Item> {
     if channel_name.is_none() {
         channel_name = others.first().cloned();
     }
-    match ctype {
+    let is_collection = l.pointer("/contentImage/collectionThumbnailViewModel").is_some();
+    let watch_ep = find(l, "watchEndpoint");
+    let watch_pl = watch_ep.and_then(|w| w.get("playlistId")).and_then(Value::as_str);
+    let effective_ctype = if is_collection && watch_pl.is_some()
+        && !matches!(
+            ctype,
+            "LOCKUP_CONTENT_TYPE_PLAYLIST" | "LOCKUP_CONTENT_TYPE_PODCAST" | "LOCKUP_CONTENT_TYPE_ALBUM"
+            | "LOCKUP_CONTENT_TYPE_COURSE" | "LOCKUP_CONTENT_TYPE_SHOW"
+            | "LOCKUP_CONTENT_TYPE_MIX" | "LOCKUP_CONTENT_TYPE_RADIO"
+        )
+    {
+        "LOCKUP_CONTENT_TYPE_MIX"
+    } else {
+        ctype
+    };
+    match effective_ctype {
         "LOCKUP_CONTENT_TYPE_VIDEO" | "LOCKUP_CONTENT_TYPE_MUSIC" | "LOCKUP_CONTENT_TYPE_SHORT" => {
             let is_short = ctype == "LOCKUP_CONTENT_TYPE_SHORT";
             let is_live = badge_texts.iter().any(|b| b.eq_ignore_ascii_case("live"));
@@ -464,18 +562,33 @@ fn parse_lockup(l: &Value) -> Option<Item> {
                 ..Default::default()
             }))
         }
-        "LOCKUP_CONTENT_TYPE_PLAYLIST" | "LOCKUP_CONTENT_TYPE_PODCAST" | "LOCKUP_CONTENT_TYPE_ALBUM" | "LOCKUP_CONTENT_TYPE_COURSE" | "LOCKUP_CONTENT_TYPE_SHOW" => {
-            let first_video_id = find(l, "watchEndpoint")
+        "LOCKUP_CONTENT_TYPE_PLAYLIST"
+        | "LOCKUP_CONTENT_TYPE_PODCAST"
+        | "LOCKUP_CONTENT_TYPE_ALBUM"
+        | "LOCKUP_CONTENT_TYPE_COURSE"
+        | "LOCKUP_CONTENT_TYPE_SHOW"
+        | "LOCKUP_CONTENT_TYPE_MIX"
+        | "LOCKUP_CONTENT_TYPE_RADIO" => {
+            let first_video_id = watch_ep
                 .and_then(|w| w.get("videoId"))
                 .and_then(Value::as_str)
-                .map(str::to_string);
+                .map(str::to_string)
+                .or_else(|| is_video_id(&id).then(|| id.clone()));
+            let playlist_id = watch_pl
+                .filter(|p| p.starts_with("RD") || is_video_id(&id))
+                .map(str::to_string)
+                .unwrap_or(id);
+            let video_count_text = badge_texts
+                .first()
+                .cloned()
+                .or_else(|| playlist_id.starts_with("RD").then(|| "Mix".to_string()));
             Some(Item::Playlist(PlaylistItem {
-                id,
+                id: playlist_id,
                 title,
                 thumbnail,
                 channel_name,
                 channel_id,
-                video_count_text: badge_texts.first().cloned(),
+                video_count_text,
                 first_video_id,
             }))
         }
@@ -523,6 +636,7 @@ fn parse_playlist_renderer(r: &Value) -> Option<PlaylistItem> {
         .or_else(|| r.pointer("/thumbnailRenderer/playlistVideoThumbnailRenderer/thumbnail").and_then(best_thumb))
         .or_else(|| r.pointer("/thumbnailRenderer/showCustomThumbnailRenderer/thumbnail").and_then(best_thumb));
     let owner = r.get("longBylineText").or_else(|| r.get("shortBylineText"));
+    let is_mix = id.starts_with("RD");
     Some(PlaylistItem {
         id,
         title: opt_text(r.get("title")).unwrap_or_default(),
@@ -535,7 +649,8 @@ fn parse_playlist_renderer(r: &Value) -> Option<PlaylistItem> {
         video_count_text: opt_text(r.get("videoCountText"))
             .or_else(|| opt_text(r.get("videoCountShortText")))
             .or_else(|| opt_text(find(r.get("thumbnailOverlays")?, "thumbnailOverlayBottomPanelRenderer")?.get("text")))
-            .or_else(|| r.get("videoCount").and_then(Value::as_str).map(|c| format!("{c} videos"))),
+            .or_else(|| r.get("videoCount").and_then(Value::as_str).map(|c| format!("{c} videos")))
+            .or_else(|| is_mix.then(|| "Mix".to_string())),
         first_video_id: r
             .pointer("/navigationEndpoint/watchEndpoint/videoId")
             .and_then(Value::as_str)
@@ -2135,6 +2250,69 @@ mod channel_tab_tests {
         assert_eq!(show.channel_name.as_deref(), Some("Creator"));
         assert_eq!(show.video_count_text.as_deref(), Some("7 episodes"));
         assert_eq!(show.thumbnail.as_deref(), Some("https://i.ytimg.com/vi/example/hqdefault.jpg"));
+    }
+
+    #[test]
+    fn home_mix_and_playlist_items_parse_from_tv_tiles_and_web_lockups() {
+        let page = collect_items(&json!({
+            "items": [
+                {
+                    "tileRenderer": {
+                        "contentId": "dQw4w9WgXcQ",
+                        "contentType": "TILE_CONTENT_TYPE_PLAYLIST",
+                        "onSelectCommand": {
+                            "watchEndpoint": { "videoId": "dQw4w9WgXcQ", "playlistId": "RDdQw4w9WgXcQ" }
+                        },
+                        "metadata": {
+                            "tileMetadataRenderer": {
+                                "title": { "simpleText": "Mix - Music Classics" },
+                                "lines": [{ "lineRenderer": { "items": [{ "lineItemRenderer": { "text": { "simpleText": "YouTube" } } }] } }]
+                            }
+                        },
+                        "header": {
+                            "tileHeaderRenderer": {
+                                "thumbnail": { "thumbnails": [{ "url": "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg", "width": 480, "height": 360 }] }
+                            }
+                        }
+                    }
+                },
+                {
+                    "lockupViewModel": {
+                        "contentId": "RDMM12345678901",
+                        "contentType": "LOCKUP_CONTENT_TYPE_MIX",
+                        "contentImage": {
+                            "collectionThumbnailViewModel": {
+                                "primaryThumbnail": {
+                                    "thumbnailViewModel": {
+                                        "image": { "sources": [{ "url": "https://i.ytimg.com/vi/abc12345678/hqdefault.jpg", "width": 480, "height": 360 }] }
+                                    }
+                                }
+                            }
+                        },
+                        "metadata": {
+                            "lockupMetadataViewModel": {
+                                "title": { "content": "My Mix" },
+                                "metadata": { "contentMetadataViewModel": { "metadataRows": [] } }
+                            }
+                        },
+                        "rendererContext": {
+                            "commandContext": {
+                                "onTap": { "innertubeCommand": { "watchEndpoint": { "videoId": "abc12345678", "playlistId": "RDMM12345678901" } } }
+                            }
+                        }
+                    }
+                }
+            ]
+        }));
+        assert_eq!(page.items.len(), 2);
+        let Item::Playlist(tv_mix) = &page.items[0] else { panic!("expected TV mix playlist") };
+        assert_eq!(tv_mix.id, "RDdQw4w9WgXcQ");
+        assert_eq!(tv_mix.first_video_id.as_deref(), Some("dQw4w9WgXcQ"));
+        assert_eq!(tv_mix.video_count_text.as_deref(), Some("Mix"));
+        let Item::Playlist(web_mix) = &page.items[1] else { panic!("expected web mix playlist") };
+        assert_eq!(web_mix.id, "RDMM12345678901");
+        assert_eq!(web_mix.first_video_id.as_deref(), Some("abc12345678"));
+        assert_eq!(web_mix.video_count_text.as_deref(), Some("Mix"));
     }
 
     #[test]
