@@ -29,11 +29,14 @@ pub enum AppLanguage {
     ChineseSimplified,
     #[serde(rename = "zh-TW")]
     ChineseTraditional,
+    #[serde(rename = "vi")]
+    Vietnamese,
 }
 
 impl AppLanguage {
     pub const OPTIONS: &[(Self, &str)] = &[
         (Self::English, "English"),
+        (Self::Vietnamese, "Tiếng Việt"),
         (Self::Azerbaijani, "Azərbaycanca"),
         (Self::German, "Deutsch"),
         (Self::French, "Français"),
@@ -49,6 +52,7 @@ impl AppLanguage {
     pub fn code(self) -> &'static str {
         match self {
             Self::English => "en",
+            Self::Vietnamese => "vi",
             Self::Russian => "ru",
             Self::French => "fr",
             Self::Azerbaijani => "az",
@@ -63,6 +67,7 @@ impl AppLanguage {
     }
 
     fn catalog(self) -> Option<&'static Catalog> {
+        static VI: Catalog = Catalog::new(include_str!("i18n/locales/vi.json"));
         static RU: Catalog = Catalog::new(include_str!("i18n/locales/ru.json"));
         static FR: Catalog = Catalog::new(include_str!("i18n/locales/fr.json"));
         static AZ: Catalog = Catalog::new(include_str!("i18n/locales/az.json"));
@@ -76,6 +81,7 @@ impl AppLanguage {
 
         Some(match self {
             Self::English => return None,
+            Self::Vietnamese => &VI,
             Self::Russian => &RU,
             Self::French => &FR,
             Self::Azerbaijani => &AZ,
@@ -90,11 +96,57 @@ impl AppLanguage {
     }
 
     fn translate(self, source: &str) -> &str {
-        self.catalog()
-            .and_then(|catalog| catalog.messages().get(source))
-            .map(String::as_str)
-            .unwrap_or(source)
+        if let Some(found) = self.catalog().and_then(|catalog| catalog.messages().get(source)) {
+            return found.as_str();
+        }
+        if self == Self::Vietnamese {
+            if let Some(extra) = vi_custom_extra(source) {
+                return extra;
+            }
+        }
+        source
     }
+}
+
+/// Vietnamese translations for custom mod UI labels (kept separate so `vi.json`
+/// stays 1:1 with upstream's catalog keys for clean rebases).
+fn vi_custom_extra(source: &str) -> Option<&'static str> {
+    Some(match source {
+        "Play Mix" => "Phát danh sách tổng hợp (Mix)",
+        "Guest" => "Khách",
+        "Guest mode" => "Chế độ khách",
+        "Exit Guest" => "Thoát chế độ khách",
+        "Exit Guest mode" => "Thoát chế độ khách",
+        "Guest mode (Incognito)" => "Chế độ khách (Ẩn danh)",
+        "Guest mode enabled (history paused)" => "Đã bật chế độ khách (tạm dừng lưu lịch sử)",
+        "Exited guest mode" => "Đã thoát chế độ khách",
+        "Returned to {0}" => "Đã quay lại tài khoản {0}",
+        "Switched to {0}" => "Đã chuyển sang {0}",
+        "Removed {0}" => "Đã xóa {0}",
+        "Add account" => "Thêm tài khoản",
+        "YouTube accounts" => "Tài khoản YouTube",
+        "Saved accounts" => "Tài khoản đã lưu",
+        "Switch accounts anytime without signing out previous ones" => "Chuyển đổi tài khoản bất cứ lúc nào mà không đăng xuất tài khoản cũ",
+        "Switch" => "Chuyển",
+        "Active" => "Đang dùng",
+        "System default" => "Mặc định hệ thống",
+        "Preset" => "Có sẵn",
+        "Interface font" => "Phông chữ giao diện",
+        "Use any font installed on your computer (including UVN, UTM, etc.)" => "Dùng bất kỳ phông chữ nào đã cài trên máy (kể cả UVN, UTM...)",
+        "Presets or any font installed on your computer (UVN, UTM, etc.)" => "Phông có sẵn hoặc bất kỳ phông chữ nào đã cài trên máy (UVN, UTM...)",
+        "Caption bold" => "Phụ đề in đậm",
+        "Bold" => "In đậm",
+        "Outline thickness" => "Độ dày viền",
+        "Outline color" => "Màu viền",
+        "Outline opacity" => "Độ mờ viền",
+        "Shadow offset" => "Độ lệch đổ bóng",
+        "Shadow color" => "Màu đổ bóng",
+        "Shadow opacity" => "Độ mờ đổ bóng",
+        "Edge blur" => "Độ làm mềm viền/bóng",
+        "Soften outline and drop shadow edges" => "Làm mượt viền và đổ bóng của chữ phụ đề",
+        "Filter fonts (e.g. UVN, UTM, Segoe)..." => "Lọc phông chữ (vd: UVN, UTM, Segoe)...",
+        _ => return None,
+    })
 }
 
 struct Catalog {
