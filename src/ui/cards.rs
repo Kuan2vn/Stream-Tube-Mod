@@ -834,19 +834,37 @@ pub fn channel_card(c: &ChannelItem, width: Pixels, cx: &mut App) -> AnyElement 
         .into_any_element()
 }
 
+/// Resolves the navigation route for clicking a playlist or YouTube Mix card/row.
+/// Mixes (`RD...`) and playlists with a known first video start playing directly in
+/// Watch mode with their queue loaded, matching YouTube web.
+pub fn playlist_route(pl: &PlaylistItem) -> Route {
+    playlist_route_with_fallback(pl, None)
+}
+
+/// Like [`playlist_route`], using `fallback_video` as the seed if a Mix (e.g. `RDMM`)
+/// carries neither `first_video_id` nor an embedded video ID.
+pub fn playlist_route_with_fallback(pl: &PlaylistItem, fallback_video: Option<&str>) -> Route {
+    let is_mix = pl.id.starts_with("RD");
+    let first_video_id = pl
+        .first_video_id
+        .clone()
+        .or_else(|| crate::api::innertube::mix_seed_video_id(&pl.id))
+        .or_else(|| is_mix.then(|| fallback_video.map(str::to_string)).flatten());
+    if let Some(vid) = first_video_id {
+        Route::Watch { id: vid, playlist: Some(pl.id.clone()), start: None }
+    } else {
+        Route::Playlist(pl.id.clone())
+    }
+}
+
 pub fn playlist_card(pl: &PlaylistItem, width: Pixels, cx: &mut App) -> AnyElement {
     let p = pal(cx);
     let id = pl.id.clone();
     let is_mix = id.starts_with("RD");
-    let first_video_id = pl.first_video_id.clone().or_else(|| {
-        // Auto-generated YouTube Mix IDs like "RD<11-char-video-id>" embed the seed video ID.
-        let rest = id.strip_prefix("RD")?;
-        let candidate = rest.strip_prefix("AMVM").or_else(|| rest.strip_prefix("CM")).unwrap_or(rest);
-        (candidate.len() == 11 && candidate.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
-            .then(|| candidate.to_string())
-    });
+    let route = playlist_route(pl);
     let badge = pl.video_count_text.clone().or_else(|| is_mix.then(|| "Mix".to_string()));
     let h = width * (9. / 16.);
+    let full_id = id.clone();
     div()
         .id(SharedString::from(format!("pc-{}", pl.id)))
         .flex()
@@ -854,17 +872,12 @@ pub fn playlist_card(pl: &PlaylistItem, width: Pixels, cx: &mut App) -> AnyEleme
         .w(width)
         .gap_3()
         .cursor_pointer()
+        .on_aux_click(middle_click_tab(route.clone()))
         .on_click(move |_, window, cx| {
             if has_text_selection(window, cx) {
                 return;
             }
-            if is_mix {
-                if let Some(vid) = first_video_id.clone() {
-                    navigate(Route::Watch { id: vid, playlist: Some(id.clone()), start: None }, window, cx);
-                    return;
-                }
-            }
-            navigate(Route::Playlist(id.clone()), window, cx)
+            navigate(route.clone(), window, cx)
         })
         .child(playlist_thumb(pl.thumbnail.clone(), badge, width, h, cx))
         .child(
@@ -881,7 +894,20 @@ pub fn playlist_card(pl: &PlaylistItem, width: Pixels, cx: &mut App) -> AnyEleme
                         .child(gpui_kit::base::SelectableText::new(SharedString::from(format!("pct-{}", pl.id)), pl.title.clone())),
                 )
                 .when_some(pl.channel_name.clone(), |d, c| d.child(div().text_sm().text_color(p.text2).truncate().child(c)))
-                .child(div().text_sm().text_color(p.text2).child(if is_mix { t("Play Mix") } else { t("View full playlist") })),
+                .child(
+                    div()
+                        .id(SharedString::from(format!("pcf-{}", pl.id)))
+                        .text_sm()
+                        .text_color(p.text2)
+                        .hover(move |s| s.text_color(p.text))
+                        .on_click(move |_, window, cx| {
+                            if !is_mix {
+                                cx.stop_propagation();
+                                navigate(Route::Playlist(full_id.clone()), window, cx);
+                            }
+                        })
+                        .child(if is_mix { t("Play Mix") } else { t("View full playlist") }),
+                ),
         )
         .into_any_element()
 }
@@ -936,30 +962,21 @@ pub fn playlist_row(pl: &PlaylistItem, thumb_w: Pixels, cx: &mut App) -> AnyElem
     let p = pal(cx);
     let id = pl.id.clone();
     let is_mix = id.starts_with("RD");
-    let first_video_id = pl.first_video_id.clone().or_else(|| {
-        let rest = id.strip_prefix("RD")?;
-        let candidate = rest.strip_prefix("AMVM").or_else(|| rest.strip_prefix("CM")).unwrap_or(rest);
-        (candidate.len() == 11 && candidate.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
-            .then(|| candidate.to_string())
-    });
+    let route = playlist_route(pl);
     let badge = pl.video_count_text.clone().or_else(|| is_mix.then(|| "Mix".to_string()));
+    let full_id = id.clone();
     div()
         .id(SharedString::from(format!("pr-{}", pl.id)))
         .flex()
         .gap_4()
         .w_full()
         .cursor_pointer()
+        .on_aux_click(middle_click_tab(route.clone()))
         .on_click(move |_, window, cx| {
             if has_text_selection(window, cx) {
                 return;
             }
-            if is_mix {
-                if let Some(vid) = first_video_id.clone() {
-                    navigate(Route::Watch { id: vid, playlist: Some(id.clone()), start: None }, window, cx);
-                    return;
-                }
-            }
-            navigate(Route::Playlist(id.clone()), window, cx)
+            navigate(route.clone(), window, cx)
         })
         .child(playlist_thumb(pl.thumbnail.clone(), badge, thumb_w, thumb_w * (9. / 16.), cx))
         .child(
@@ -971,7 +988,21 @@ pub fn playlist_row(pl: &PlaylistItem, thumb_w: Pixels, cx: &mut App) -> AnyElem
                 .min_w_0()
                 .child(div().text_lg().text_color(p.text).text_ellipsis().line_clamp(2).child(gpui_kit::base::SelectableText::new(SharedString::from(format!("prt-{}", pl.id)), pl.title.clone())))
                 .when_some(pl.channel_name.clone(), |d, c| d.child(div().text_xs().text_color(p.text2).child(c)))
-                .child(div().text_xs().text_color(p.text2).font_weight(FontWeight::MEDIUM).child(if is_mix { t("Play Mix") } else { t("View full playlist") })),
+                .child(
+                    div()
+                        .id(SharedString::from(format!("prf-{}", pl.id)))
+                        .text_xs()
+                        .text_color(p.text2)
+                        .font_weight(FontWeight::MEDIUM)
+                        .hover(move |s| s.text_color(p.text))
+                        .on_click(move |_, window, cx| {
+                            if !is_mix {
+                                cx.stop_propagation();
+                                navigate(Route::Playlist(full_id.clone()), window, cx);
+                            }
+                        })
+                        .child(if is_mix { t("Play Mix") } else { t("View full playlist") }),
+                ),
         )
         .into_any_element()
 }

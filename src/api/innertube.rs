@@ -569,15 +569,16 @@ fn parse_lockup(l: &Value) -> Option<Item> {
         | "LOCKUP_CONTENT_TYPE_SHOW"
         | "LOCKUP_CONTENT_TYPE_MIX"
         | "LOCKUP_CONTENT_TYPE_RADIO" => {
+            let playlist_id = watch_pl
+                .filter(|p| p.starts_with("RD") || is_video_id(&id))
+                .map(str::to_string)
+                .unwrap_or_else(|| id.clone());
             let first_video_id = watch_ep
                 .and_then(|w| w.get("videoId"))
                 .and_then(Value::as_str)
                 .map(str::to_string)
-                .or_else(|| is_video_id(&id).then(|| id.clone()));
-            let playlist_id = watch_pl
-                .filter(|p| p.starts_with("RD") || is_video_id(&id))
-                .map(str::to_string)
-                .unwrap_or(id);
+                .or_else(|| is_video_id(&id).then(|| id.clone()))
+                .or_else(|| mix_seed_video_id(&playlist_id));
             let video_count_text = badge_texts
                 .first()
                 .cloned()
@@ -1092,7 +1093,40 @@ pub fn channel_search(channel_id: &str, query: &str) -> Result<Page> {
     Ok(collect_items(&r))
 }
 
+/// Extracts the 11-char seed video ID embedded in YouTube Mix playlist IDs
+/// such as `RD<vid>`, `RDAMVM<vid>`, `RDCM<vid>`, or `RDGMEM...VM<vid>`.
+pub fn mix_seed_video_id(playlist_id: &str) -> Option<String> {
+    let rest = playlist_id.strip_prefix("RD")?;
+    let candidate = rest
+        .rsplit_once("VM")
+        .map(|(_, tail)| tail)
+        .or_else(|| rest.strip_prefix("CM"))
+        .unwrap_or(rest);
+    is_video_id(candidate).then(|| candidate.to_string())
+}
+
 pub fn playlist(playlist_id: &str) -> Result<PlaylistPage> {
+    // YouTube's `browse` endpoint returns 0 videos for auto-generated Mixes (`RD...`);
+    // resolve them via `next` instead so opening a Mix as a playlist page always works.
+    if playlist_id.starts_with("RD") {
+        let seed = mix_seed_video_id(playlist_id).unwrap_or_default();
+        if !seed.is_empty() || super::web::connected() {
+            if let Ok(w) = watch_next(&seed, Some(playlist_id)) {
+                if let Some(wp) = w.playlist.filter(|p| !p.items.is_empty()) {
+                    let info = PlaylistItem {
+                        id: if wp.id.is_empty() { playlist_id.to_string() } else { wp.id },
+                        title: if wp.title.is_empty() { "Mix".into() } else { wp.title },
+                        thumbnail: wp.items.first().map(|v| v.thumbnail.clone()),
+                        channel_name: None,
+                        channel_id: None,
+                        video_count_text: Some(format!("{} videos", wp.items.len())),
+                        first_video_id: wp.items.first().map(|v| v.id.clone()),
+                    };
+                    return Ok(PlaylistPage { info, description: None, videos: wp.items, continuation: None });
+                }
+            }
+        }
+    }
     let r = browse(&format!("VL{playlist_id}"), None)?;
     let content = r.get("contents").cloned().unwrap_or(Value::Null);
     let page = collect_items(&content);
@@ -1276,11 +1310,21 @@ fn description_links(attributed: &Value, text: &str) -> Vec<DescriptionLink> {
 }
 
 pub fn watch_next(video_id: &str, playlist_id: Option<&str>) -> Result<WatchInfo> {
-    let mut body = json!({ "videoId": video_id, "contentCheckOk": true, "racyCheckOk": true });
+    let mut body = json!({ "contentCheckOk": true, "racyCheckOk": true });
+    if !video_id.is_empty() {
+        body["videoId"] = json!(video_id);
+    }
     if let Some(p) = playlist_id {
         body["playlistId"] = json!(p);
     }
-    let r = call("next", body)?;
+    let r = if playlist_id.is_some() && super::web::connected() {
+        match super::web::web_call("next", body.clone()) {
+            Ok(resp) if resp.pointer("/contents/twoColumnWatchNextResults/playlist/playlist").is_some() => resp,
+            _ => call("next", body)?,
+        }
+    } else {
+        call("next", body)?
+    };
     let mut w = WatchInfo { id: video_id.to_string(), ..Default::default() };
     let results = r.pointer("/contents/twoColumnWatchNextResults").cloned().unwrap_or(Value::Null);
     if let Some(p) = find(&results, "videoPrimaryInfoRenderer") {
@@ -2313,6 +2357,19 @@ mod channel_tab_tests {
         assert_eq!(web_mix.id, "RDMM12345678901");
         assert_eq!(web_mix.first_video_id.as_deref(), Some("abc12345678"));
         assert_eq!(web_mix.video_count_text.as_deref(), Some("Mix"));
+    }
+
+    #[test]
+    fn mix_seed_video_id_parses_all_rd_variants() {
+        assert_eq!(super::mix_seed_video_id("RDq4zljpr6ieE").as_deref(), Some("q4zljpr6ieE"));
+        assert_eq!(super::mix_seed_video_id("RDAMVMq4zljpr6ieE").as_deref(), Some("q4zljpr6ieE"));
+        assert_eq!(super::mix_seed_video_id("RDCMq4zljpr6ieE").as_deref(), Some("q4zljpr6ieE"));
+        assert_eq!(
+            super::mix_seed_video_id("RDGMEMHDXYb1_DDSgDsobPsOFxpAVM2FkpMI0jCAE").as_deref(),
+            Some("2FkpMI0jCAE")
+        );
+        assert_eq!(super::mix_seed_video_id("RDMM"), None);
+        assert_eq!(super::mix_seed_video_id("PL12345678901"), None);
     }
 
     #[test]
