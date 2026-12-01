@@ -138,7 +138,7 @@ fn vi_custom_extra(source: &str) -> Option<&'static str> {
         "Bold" => "In đậm",
         "Caption italic" => "Phụ đề in nghiêng",
         "Italic" => "In nghiêng",
-        "Solid box behind subtitles (turn off to use outline and drop shadow)" => "Khung nền đặc sau phụ đề (tắt để dùng viền chữ và đổ bóng)",
+        "Solid box behind subtitles (turn off to use drop shadow)" => "Khung nền đặc sau phụ đề (tắt để dùng đổ bóng)",
         "Caption outline" => "Viền chữ phụ đề",
         "Draw a border around subtitle letters" => "Vẽ viền bao quanh từng chữ phụ đề",
         "Outline thickness" => "Độ dày viền",

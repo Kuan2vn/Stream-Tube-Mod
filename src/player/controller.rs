@@ -388,7 +388,7 @@ impl Player {
             ("audio-client-name", "Stream Tube"),
             ("af", eq_filter(&s.eq_preset)),
             ("sub-font-size", "42"),
-            ("sub-border-size", "2.5"),
+            ("sub-outline-size", "0"),
             ("sub-auto", "no"),
             ("osd-level", "0"),
             // software render path: convert colors only, never scale on the CPU
@@ -1383,23 +1383,31 @@ impl Player {
         mpv.set("sub-blur", &format!("{:.1}", s.caption_blur.clamp(0.0, 20.0)));
         mpv.set("sub-margin-y", &self.caption_margin.get().to_string());
         mpv.set("sub-color", &mpv_color(s.caption_color, s.caption_opacity));
+        // In mpv >= 0.39, `sub-border-size` is an alias for `sub-outline-size` (text letter
+        // outline, NOT box padding). Must be set to 0 when outline is disabled so background-box
+        // mode renders crisp text without an unwanted black outline.
+        let outline_size = if s.caption_outline { s.caption_border_size.clamp(0.0, 10.0) } else { 0.0f32 };
+        let outline_color = if s.caption_outline {
+            mpv_color(s.caption_border_color, s.caption_border_opacity)
+        } else {
+            "#00000000".to_string()
+        };
+        mpv.set("sub-outline-size", &format!("{outline_size:.1}"));
+        mpv.set("sub-outline-color", &outline_color);
         if s.caption_background {
             mpv.set("sub-border-style", "background-box");
             mpv.set("sub-back-color", &mpv_color(s.caption_bg_color, s.caption_bg_opacity));
-            mpv.set("sub-border-size", "2");
             mpv.set("sub-shadow-offset", "0");
         } else {
             mpv.set("sub-border-style", "outline-and-shadow");
-            mpv.set("sub-border-color", &mpv_color(s.caption_border_color, s.caption_border_opacity));
-            mpv.set("sub-shadow-color", &mpv_color(s.caption_shadow_color, s.caption_shadow_opacity));
-            let (border, shadow) = match s.caption_edge.as_str() {
-                "outline" => (s.caption_border_size.clamp(0.0, 10.0), 0.0f32),
-                "shadow" => (0.0f32, s.caption_shadow_offset.clamp(0.0, 10.0)),
-                "none" => (0.0f32, 0.0f32),
-                _ => (s.caption_border_size.clamp(0.0, 10.0), s.caption_shadow_offset.clamp(0.0, 10.0)),
+            let shadow_offset = if s.caption_shadow { s.caption_shadow_offset.clamp(0.0, 10.0) } else { 0.0f32 };
+            let shadow_color = if s.caption_shadow {
+                mpv_color(s.caption_shadow_color, s.caption_shadow_opacity)
+            } else {
+                "#00000000".to_string()
             };
-            mpv.set("sub-border-size", &format!("{border:.1}"));
-            mpv.set("sub-shadow-offset", &format!("{shadow:.1}"));
+            mpv.set("sub-back-color", &shadow_color);
+            mpv.set("sub-shadow-offset", &format!("{shadow_offset:.1}"));
         }
     }
 

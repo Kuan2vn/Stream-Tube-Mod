@@ -257,29 +257,24 @@ fn caption_preview(s: &Settings) -> AnyElement {
             .text_color(color)
             .child(sample)
     };
-    let text: AnyElement = if s.caption_background {
-        make_layer(rgba(s.caption_color, s.caption_opacity))
-            .bg(rgba(s.caption_bg_color, s.caption_bg_opacity))
-            .into_any_element()
-    } else {
-        let show_outline = matches!(s.caption_edge.as_str(), "outline" | "outline-shadow") && s.caption_border_size > 0.05;
-        let show_shadow = matches!(s.caption_edge.as_str(), "shadow" | "outline-shadow")
-            && (s.caption_shadow_offset > 0.05 || s.caption_edge == "shadow");
-        let b_px = (s.caption_border_size * 0.55).clamp(0.5, 3.0);
-        let sh_px = (if s.caption_edge == "shadow" { s.caption_shadow_offset.max(1.0) } else { s.caption_shadow_offset } * 0.75).clamp(0.5, 4.0);
-        let mut stack = div().relative();
-        if show_shadow {
-            let sh = rgba(s.caption_shadow_color, s.caption_shadow_opacity);
-            stack = stack.child(make_layer(sh).absolute().top(px(sh_px)).left(px(sh_px)));
+    let show_outline = s.caption_outline && s.caption_border_size > 0.05;
+    let show_shadow = !s.caption_background && s.caption_shadow && s.caption_shadow_offset > 0.05;
+    let b_px = (s.caption_border_size * 0.55).clamp(0.5, 3.0);
+    let sh_px = (s.caption_shadow_offset * 0.75).clamp(0.5, 4.0);
+    let mut stack = div()
+        .relative()
+        .when(s.caption_background, |d| d.bg(rgba(s.caption_bg_color, s.caption_bg_opacity)));
+    if show_shadow {
+        let sh = rgba(s.caption_shadow_color, s.caption_shadow_opacity);
+        stack = stack.child(make_layer(sh).absolute().top(px(sh_px)).left(px(sh_px)));
+    }
+    if show_outline {
+        let bc = rgba(s.caption_border_color, s.caption_border_opacity);
+        for (dx, dy) in [(-b_px, 0.0), (b_px, 0.0), (0.0, -b_px), (0.0, b_px)] {
+            stack = stack.child(make_layer(bc).absolute().top(px(dy)).left(px(dx)));
         }
-        if show_outline {
-            let bc = rgba(s.caption_border_color, s.caption_border_opacity);
-            for (dx, dy) in [(-b_px, 0.0), (b_px, 0.0), (0.0, -b_px), (0.0, b_px)] {
-                stack = stack.child(make_layer(bc).absolute().top(px(dy)).left(px(dx)));
-            }
-        }
-        stack.child(make_layer(rgba(s.caption_color, s.caption_opacity)).relative()).into_any_element()
-    };
+    }
+    let text: AnyElement = stack.child(make_layer(rgba(s.caption_color, s.caption_opacity)).relative()).into_any_element();
     div()
         .w(px(320.))
         .h(px(90.))
@@ -1062,75 +1057,70 @@ impl SettingsPage {
             .child(row("Caption opacity", "", self.choice("capop", OPACITIES, s.caption_opacity, |s, v| s.caption_opacity = v, cx), cx))
             .child(row(
                 "Caption background",
-                "Solid box behind subtitles (turn off to use outline and drop shadow)",
-                switch("capbg", s.caption_background, |s, v| s.caption_background = v, cx),
+                "Solid box behind subtitles (turn off to use drop shadow)",
+                switch(
+                    "capbg",
+                    s.caption_background,
+                    |s, on| {
+                        s.caption_background = on;
+                        if on {
+                            s.caption_shadow = false;
+                        }
+                    },
+                    cx,
+                ),
                 cx,
             ))
             .when(s.caption_background, |d| {
                 d.child(row("Background color", "", self.choice("capbgc", CAPTION_COLORS, s.caption_bg_color, |s, v| s.caption_bg_color = v, cx), cx))
                     .child(row("Background opacity", "", self.choice("capbgo", OPACITIES, s.caption_bg_opacity, |s, v| s.caption_bg_opacity = v, cx), cx))
             })
-            .child({
-                let outline_on = !s.caption_background && matches!(s.caption_edge.as_str(), "outline" | "outline-shadow");
-                row(
-                    "Caption outline",
-                    "Draw a border around subtitle letters",
-                    switch(
-                        "capoutline",
-                        outline_on,
-                        |s, on| {
-                            let sh = !s.caption_background && matches!(s.caption_edge.as_str(), "shadow" | "outline-shadow");
-                            if on {
-                                s.caption_background = false;
-                                if s.caption_border_size < 0.5 {
-                                    s.caption_border_size = 2.5;
-                                }
-                                s.caption_edge = if sh { "outline-shadow".into() } else { "outline".into() };
-                            } else {
-                                s.caption_edge = if sh { "shadow".into() } else { "none".into() };
-                            }
-                        },
-                        cx,
-                    ),
+            .child(row(
+                "Caption outline",
+                "Draw a border around subtitle letters",
+                switch(
+                    "capoutline",
+                    s.caption_outline,
+                    |s, on| {
+                        s.caption_outline = on;
+                        if on && s.caption_border_size < 0.5 {
+                            s.caption_border_size = 2.5;
+                        }
+                    },
                     cx,
-                )
-            })
-            .when(!s.caption_background && matches!(s.caption_edge.as_str(), "outline" | "outline-shadow"), |d| {
+                ),
+                cx,
+            ))
+            .when(s.caption_outline, |d| {
                 d.child(row("Outline thickness", "", self.choice("capbsize", CAPTION_BORDER_SIZES, s.caption_border_size, |s, v| s.caption_border_size = v, cx), cx))
                     .child(row("Outline color", "", self.choice("capbcol", CAPTION_COLORS, s.caption_border_color, |s, v| s.caption_border_color = v, cx), cx))
                     .child(row("Outline opacity", "", self.choice("capbop", OPACITIES, s.caption_border_opacity, |s, v| s.caption_border_opacity = v, cx), cx))
             })
-            .child({
-                let shadow_on = !s.caption_background && matches!(s.caption_edge.as_str(), "shadow" | "outline-shadow");
-                row(
-                    "Caption drop shadow",
-                    "Draw a drop shadow behind subtitle letters",
-                    switch(
-                        "capshadow",
-                        shadow_on,
-                        |s, on| {
-                            let ol = !s.caption_background && matches!(s.caption_edge.as_str(), "outline" | "outline-shadow");
-                            if on {
-                                s.caption_background = false;
-                                if s.caption_shadow_offset < 0.5 {
-                                    s.caption_shadow_offset = 2.0;
-                                }
-                                s.caption_edge = if ol { "outline-shadow".into() } else { "shadow".into() };
-                            } else {
-                                s.caption_edge = if ol { "outline".into() } else { "none".into() };
+            .child(row(
+                "Caption drop shadow",
+                "Draw a drop shadow behind subtitle letters",
+                switch(
+                    "capshadow",
+                    !s.caption_background && s.caption_shadow,
+                    |s, on| {
+                        s.caption_shadow = on;
+                        if on {
+                            s.caption_background = false;
+                            if s.caption_shadow_offset < 0.5 {
+                                s.caption_shadow_offset = 2.0;
                             }
-                        },
-                        cx,
-                    ),
+                        }
+                    },
                     cx,
-                )
-            })
-            .when(!s.caption_background && matches!(s.caption_edge.as_str(), "shadow" | "outline-shadow"), |d| {
+                ),
+                cx,
+            ))
+            .when(!s.caption_background && s.caption_shadow, |d| {
                 d.child(row("Shadow offset", "", self.choice("capsoff", CAPTION_SHADOW_OFFSETS, s.caption_shadow_offset, |s, v| s.caption_shadow_offset = v, cx), cx))
                     .child(row("Shadow color", "", self.choice("capscol", CAPTION_COLORS, s.caption_shadow_color, |s, v| s.caption_shadow_color = v, cx), cx))
                     .child(row("Shadow opacity", "", self.choice("capsop", OPACITIES, s.caption_shadow_opacity, |s, v| s.caption_shadow_opacity = v, cx), cx))
             })
-            .when(!s.caption_background && s.caption_edge != "none", |d| {
+            .when(s.caption_outline || (!s.caption_background && s.caption_shadow), |d| {
                 d.child(row("Edge blur", "Soften outline and drop shadow edges", self.choice("capblur", CAPTION_BLURS, s.caption_blur, |s, v| s.caption_blur = v, cx), cx))
             })
             .child(row("Preview", "", caption_preview(&s), cx))

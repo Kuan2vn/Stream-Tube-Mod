@@ -117,12 +117,16 @@ pub struct Settings {
     /// edge around the text when there's no background:
     /// "outline-shadow", "outline", "shadow" or "none"
     pub caption_edge: String,
-    /// Outline thickness (mpv sub-border-size)
+    /// Explicitly draw an outline around subtitle letters (works with or without background box)
+    pub caption_outline: bool,
+    /// Outline thickness (mpv sub-outline-size)
     pub caption_border_size: f32,
     /// Outline color 0xRRGGBB
     pub caption_border_color: u32,
     /// Outline opacity percent (0..=100)
     pub caption_border_opacity: u32,
+    /// Explicitly draw a drop shadow behind subtitle letters (when background box is off)
+    pub caption_shadow: bool,
     /// Drop shadow offset (mpv sub-shadow-offset)
     pub caption_shadow_offset: f32,
     /// Drop shadow color 0xRRGGBB
@@ -276,10 +280,12 @@ impl Default for Settings {
             caption_bg_color: 0x000000,
             caption_bg_opacity: 75,
             caption_edge: "outline-shadow".into(),
+            caption_outline: false,
             caption_border_size: 2.5,
             caption_border_color: 0x000000,
             caption_border_opacity: 100,
-            caption_shadow_offset: 1.0,
+            caption_shadow: false,
+            caption_shadow_offset: 2.0,
             caption_shadow_color: 0x000000,
             caption_shadow_opacity: 50,
             caption_blur: 0.0,
