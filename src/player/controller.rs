@@ -90,6 +90,8 @@ pub struct Player {
     /// when the ambient colour last changed (see `MpvEvent::Frame`)
     ambient_at: std::time::Instant,
     pub caption: Option<usize>,
+    /// Current subtitle text from mpv's `sub-text` property, rendered natively by GPUI at full monitor DPI.
+    pub sub_text: String,
     pub queue: Vec<VideoItem>,
     pub queue_pos: Option<usize>,
     pub(crate) autoplay_next: Option<VideoItem>,
@@ -244,6 +246,7 @@ impl Player {
             muted_by_sb: false,
             ambient_at: std::time::Instant::now(),
             caption: None,
+            sub_text: String::new(),
             queue: Vec::new(),
             queue_pos: None,
             autoplay_next: None,
@@ -389,6 +392,9 @@ impl Player {
             ("af", eq_filter(&s.eq_preset)),
             ("sub-font-size", "42"),
             ("sub-outline-size", "0"),
+            // Render captions natively in GPUI at full monitor HiDPI resolution via `sub-text`
+            // instead of burning low-resolution subtitles into mpv's software video buffer.
+            ("sub-visibility", "no"),
             ("sub-auto", "no"),
             ("osd-level", "0"),
             // software render path: convert colors only, never scale on the CPU
@@ -649,6 +655,7 @@ impl Player {
                     ("mute", PropValue::Flag(m)) if !self.muted_by_sb => self.muted = m,
                     ("dwidth", PropValue::Double(w)) => self.video_size.0 = w,
                     ("dheight", PropValue::Double(h)) => self.video_size.1 = h,
+                    ("sub-text", PropValue::Str(t)) => self.sub_text = t,
                     _ => {}
                 }
                 if !quiet {
@@ -1061,6 +1068,7 @@ impl Player {
         self.auto_crop = Default::default();
         self.channel_id = video.channel_id.clone();
         self.audio_track = None;
+        self.sub_text.clear();
         if let Some(old) = self.frame.take() {
             cx.drop_image(old, None);
         }
@@ -1374,41 +1382,9 @@ impl Player {
     /// Applies caption styling settings to mpv (see [`caption_font`] and [`mpv_color`]).
     fn apply_caption_style(&self) {
         let Some(mpv) = &self.mpv else { return };
-        let s = store::settings_snapshot();
-        mpv.set("sub-font-size", &s.caption_size.to_string());
-        let font = caption_font(&s.caption_font);
-        mpv.set("sub-font", &font);
-        mpv.set("sub-bold", if s.caption_bold { "yes" } else { "no" });
-        mpv.set("sub-italic", if s.caption_italic { "yes" } else { "no" });
-        mpv.set("sub-blur", &format!("{:.1}", s.caption_blur.clamp(0.0, 20.0)));
-        mpv.set("sub-margin-y", &self.caption_margin.get().to_string());
-        mpv.set("sub-color", &mpv_color(s.caption_color, s.caption_opacity));
-        // In mpv >= 0.39, `sub-border-size` is an alias for `sub-outline-size` (text letter
-        // outline, NOT box padding). Must be set to 0 when outline is disabled so background-box
-        // mode renders crisp text without an unwanted black outline.
-        let outline_size = if s.caption_outline { s.caption_border_size.clamp(0.0, 10.0) } else { 0.0f32 };
-        let outline_color = if s.caption_outline {
-            mpv_color(s.caption_border_color, s.caption_border_opacity)
-        } else {
-            "#00000000".to_string()
-        };
-        mpv.set("sub-outline-size", &format!("{outline_size:.1}"));
-        mpv.set("sub-outline-color", &outline_color);
-        if s.caption_background {
-            mpv.set("sub-border-style", "background-box");
-            mpv.set("sub-back-color", &mpv_color(s.caption_bg_color, s.caption_bg_opacity));
-            mpv.set("sub-shadow-offset", "0");
-        } else {
-            mpv.set("sub-border-style", "outline-and-shadow");
-            let shadow_offset = if s.caption_shadow { s.caption_shadow_offset.clamp(0.0, 10.0) } else { 0.0f32 };
-            let shadow_color = if s.caption_shadow {
-                mpv_color(s.caption_shadow_color, s.caption_shadow_opacity)
-            } else {
-                "#00000000".to_string()
-            };
-            mpv.set("sub-back-color", &shadow_color);
-            mpv.set("sub-shadow-offset", &format!("{shadow_offset:.1}"));
-        }
+        // Subtitles are drawn natively by GPUI at full monitor DPI from `sub-text`;
+        // keep mpv's internal software subtitle renderer hidden so it never draws blurry duplicates.
+        mpv.set("sub-visibility", "no");
     }
 
     /// Re-applies the caption look after a caption setting changed.
@@ -1445,6 +1421,7 @@ impl Player {
 
     fn apply_caption(&mut self) {
         self.apply_caption_style();
+        self.sub_text.clear();
         let (Some(mpv), Some(info)) = (&self.mpv, &self.streams) else { return };
         let _ = mpv.command(&["sub-remove"]);
         if let Some(c) = self.caption.and_then(|i| info.captions.get(i)) {
@@ -1885,6 +1862,7 @@ impl Player {
         self.video = None;
         self.streams = None;
         self.loading = false;
+        self.sub_text.clear();
         self.autoplay_next = None;
         self.played_before.clear();
         self.reset_queue();
@@ -2313,6 +2291,7 @@ pub const CAPTION_COLORS: &[(u32, &str)] = &[
     (0x000000, "Black"),
 ];
 pub const CAPTION_OPACITIES: &[(u32, &str)] = &[(25, "25%"), (50, "50%"), (75, "75%"), (100, "100%")];
+#[allow(dead_code)]
 pub const CAPTION_EDGES: &[(&str, &str)] = &[("outline-shadow", "Outline and shadow"), ("outline", "Outline"), ("shadow", "Drop shadow"), ("none", "None")];
 pub const CAPTION_BORDER_SIZES: &[(f32, &str)] = &[
     (0.0, "0"),
@@ -2332,6 +2311,7 @@ pub const CAPTION_SHADOW_OFFSETS: &[(f32, &str)] = &[
     (4.0, "4"),
     (5.0, "5"),
 ];
+#[allow(dead_code)]
 pub const CAPTION_BLURS: &[(f32, &str)] = &[(0.0, "None"), (0.5, "0.5"), (1.0, "1"), (2.0, "2"), (3.0, "3")];
 
 /// Resolves a caption font key ("sans", "serif", "mono", "casual") or returns a custom installed font name verbatim.

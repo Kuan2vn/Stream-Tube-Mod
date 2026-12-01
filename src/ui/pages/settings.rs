@@ -232,7 +232,7 @@ thread_local! {
 }
 
 use crate::player::controller::{
-    CAPTION_BLURS, CAPTION_BORDER_SIZES, CAPTION_COLORS, CAPTION_FONTS, CAPTION_OPACITIES as OPACITIES,
+    CAPTION_BORDER_SIZES, CAPTION_COLORS, CAPTION_FONTS, CAPTION_OPACITIES as OPACITIES,
     CAPTION_SHADOW_OFFSETS, CAPTION_SIZES, caption_font_label,
 };
 
@@ -258,11 +258,12 @@ fn caption_preview(s: &Settings) -> AnyElement {
             .child(sample)
     };
     let show_outline = s.caption_outline && s.caption_border_size > 0.05;
-    let show_shadow = !s.caption_background && s.caption_shadow && s.caption_shadow_offset > 0.05;
+    let show_shadow = s.caption_shadow && s.caption_shadow_offset > 0.05;
     let b_px = (s.caption_border_size * 0.55).clamp(0.5, 3.0);
     let sh_px = (s.caption_shadow_offset * 0.75).clamp(0.5, 4.0);
     let mut stack = div()
         .relative()
+        .rounded(px(4.0))
         .when(s.caption_background, |d| d.bg(rgba(s.caption_bg_color, s.caption_bg_opacity)));
     if show_shadow {
         let sh = rgba(s.caption_shadow_color, s.caption_shadow_opacity);
@@ -270,7 +271,11 @@ fn caption_preview(s: &Settings) -> AnyElement {
     }
     if show_outline {
         let bc = rgba(s.caption_border_color, s.caption_border_opacity);
-        for (dx, dy) in [(-b_px, 0.0), (b_px, 0.0), (0.0, -b_px), (0.0, b_px)] {
+        let diag = b_px * 0.707;
+        for (dx, dy) in [
+            (-b_px, 0.0), (b_px, 0.0), (0.0, -b_px), (0.0, b_px),
+            (-diag, -diag), (diag, -diag), (-diag, diag), (diag, diag),
+        ] {
             stack = stack.child(make_layer(bc).absolute().top(px(dy)).left(px(dx)));
         }
     }
@@ -1057,18 +1062,8 @@ impl SettingsPage {
             .child(row("Caption opacity", "", self.choice("capop", OPACITIES, s.caption_opacity, |s, v| s.caption_opacity = v, cx), cx))
             .child(row(
                 "Caption background",
-                "Solid box behind subtitles (turn off to use drop shadow)",
-                switch(
-                    "capbg",
-                    s.caption_background,
-                    |s, on| {
-                        s.caption_background = on;
-                        if on {
-                            s.caption_shadow = false;
-                        }
-                    },
-                    cx,
-                ),
+                "Solid box behind subtitles",
+                switch("capbg", s.caption_background, |s, on| s.caption_background = on, cx),
                 cx,
             ))
             .when(s.caption_background, |d| {
@@ -1101,27 +1096,21 @@ impl SettingsPage {
                 "Draw a drop shadow behind subtitle letters",
                 switch(
                     "capshadow",
-                    !s.caption_background && s.caption_shadow,
+                    s.caption_shadow,
                     |s, on| {
                         s.caption_shadow = on;
-                        if on {
-                            s.caption_background = false;
-                            if s.caption_shadow_offset < 0.5 {
-                                s.caption_shadow_offset = 2.0;
-                            }
+                        if on && s.caption_shadow_offset < 0.5 {
+                            s.caption_shadow_offset = 2.0;
                         }
                     },
                     cx,
                 ),
                 cx,
             ))
-            .when(!s.caption_background && s.caption_shadow, |d| {
+            .when(s.caption_shadow, |d| {
                 d.child(row("Shadow offset", "", self.choice("capsoff", CAPTION_SHADOW_OFFSETS, s.caption_shadow_offset, |s, v| s.caption_shadow_offset = v, cx), cx))
                     .child(row("Shadow color", "", self.choice("capscol", CAPTION_COLORS, s.caption_shadow_color, |s, v| s.caption_shadow_color = v, cx), cx))
                     .child(row("Shadow opacity", "", self.choice("capsop", OPACITIES, s.caption_shadow_opacity, |s, v| s.caption_shadow_opacity = v, cx), cx))
-            })
-            .when(s.caption_outline || (!s.caption_background && s.caption_shadow), |d| {
-                d.child(row("Edge blur", "Soften outline and drop shadow edges", self.choice("capblur", CAPTION_BLURS, s.caption_blur, |s, v| s.caption_blur = v, cx), cx))
             })
             .child(row("Preview", "", caption_preview(&s), cx))
             .child(row("Hide controls after", "", self.choice("hide", &[(1500u64, "1.5s"), (2500, "2.5s"), (4000, "4s"), (8000, "8s")], s.controls_hide_ms, |s, v| s.controls_hide_ms = v, cx), cx))

@@ -441,6 +441,7 @@ const OBSERVED: &[(&str, c_int)] = &[
     ("dwidth", MPV_FORMAT_DOUBLE),
     ("dheight", MPV_FORMAT_DOUBLE),
     ("core-idle", MPV_FORMAT_FLAG),
+    ("sub-text", MPV_FORMAT_STRING),
 ];
 
 #[cfg(windows)]
@@ -615,6 +616,7 @@ impl Mpv {
                                     }
                                     _ => {}
                                 }
+                                let val = val.or_else(|| (name == "sub-text").then(|| PropValue::Str(String::new())));
                                 if let Some(v) = val {
                                     ev_cb(MpvEvent::Prop(name, v));
                                 }
