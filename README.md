@@ -87,7 +87,7 @@ Download the latest release from the [Releases page](https://github.com/Kuan2vn/
 Every release asset is built publicly on GitHub Actions by [`.github/workflows/release.yml`](.github/workflows/release.yml) with `SHA256SUMS.txt` and signed Sigstore build provenance attestations:
 
 ```sh
-gh attestation verify StreamTubeMod-1.0.3-mod.1-setup.exe --repo Kuan2vn/Stream-Tube-Mod
+gh attestation verify StreamTubeMod-1.0.3-mod.2-setup.exe --repo Kuan2vn/Stream-Tube-Mod
 ```
 
 ## Building from Source
@@ -105,7 +105,7 @@ cargo build --release --locked
 The binary is built at `target\release\streamtube.exe`. To build the Windows installer with [Inno Setup 6](https://jrsoftware.org/isinfo.php):
 
 ```powershell
-ISCC.exe /DAppVersion=1.0.3-mod.1 installer\streamtube.iss
+ISCC.exe /DAppVersion=1.0.3-mod.2 installer\streamtube.iss
 ```
 
 ### Keeping Up with Upstream
