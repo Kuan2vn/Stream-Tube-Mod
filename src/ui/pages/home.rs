@@ -20,6 +20,27 @@ const WEB: &str = "web:";
 /// actually shows something new (YouTube returns much the same first page).
 static LAST_TOP: parking_lot::Mutex<Vec<String>> = parking_lot::Mutex::new(Vec::new());
 
+fn append_unique_home(dst: &mut Vec<Item>, incoming: Vec<Item>) {
+    let mut seen: std::collections::HashSet<String> = dst
+        .iter()
+        .filter_map(|i| match i {
+            Item::Video(v) => Some(format!("v:{}", v.id)),
+            Item::Playlist(p) => Some(format!("p:{}", p.id)),
+            _ => None,
+        })
+        .collect();
+    for item in incoming {
+        let key = match &item {
+            Item::Video(v) => format!("v:{}", v.id),
+            Item::Playlist(p) => format!("p:{}", p.id),
+            _ => continue,
+        };
+        if seen.insert(key) {
+            dst.push(item);
+        }
+    }
+}
+
 fn freshen(items: Vec<Item>) -> Vec<Item> {
     use rand::seq::SliceRandom;
     let last: std::collections::HashSet<String> = LAST_TOP.lock().iter().cloned().collect();
@@ -280,26 +301,41 @@ impl HomePage {
         cx.spawn(async move |this, cx| {
             let res = blocking(move || -> anyhow::Result<(Vec<Item>, Option<String>)> {
                 if chip == 0 && crate::api::web::connected() {
-                    // the account's home feed exactly as youtube.com builds it
+                    // the account's home feed in exact youtube.com web order (no random shuffle)
                     for _ in 0..2 {
                         match crate::api::web::home() {
-                            Ok(p) if !p.items.is_empty() => return Ok((freshen(p.items), p.continuation.map(|c| format!("{WEB}{c}")))),
+                            Ok(mut p) if !p.items.is_empty() => {
+                                if p.items.len() < 18 {
+                                    if let Some(tok) = p.continuation.clone() {
+                                        if let Ok(next) = crate::api::web::browse_continue(&tok) {
+                                            append_unique_home(&mut p.items, next.items);
+                                            p.continuation = next.continuation;
+                                        }
+                                    }
+                                }
+                                return Ok((p.items, p.continuation.map(|c| format!("{WEB}{c}"))));
+                            }
                             _ => std::thread::sleep(std::time::Duration::from_millis(400)),
                         }
                     }
                 }
                 if chip == 0 && crate::api::auth::signed_in() {
-                    // YouTube's own recommendations for the account (a failed request is
-                    // retried once before falling back, so the feed stays personal)
+                    // YouTube's own recommendations for the account in YouTube's original order
                     let home = crate::api::auth::home().ok().filter(|p| !p.items.is_empty()).or_else(|| {
                         std::thread::sleep(std::time::Duration::from_millis(400));
                         crate::api::auth::home().ok()
                     });
-                    if let Some(p) = home {
+                    if let Some(mut p) = home {
                         if !p.items.is_empty() {
-                            // shown as soon as the first page is in; the next page loads
-                            // when scrolling, instead of making the start wait for it
-                            return Ok((freshen(p.items), p.continuation.map(|c| format!("{ACCOUNT}{c}"))));
+                            if p.items.len() < 18 {
+                                if let Some(tok) = p.continuation.clone() {
+                                    if let Ok(next) = crate::api::auth::browse_continue(&tok) {
+                                        append_unique_home(&mut p.items, next.items);
+                                        p.continuation = next.continuation;
+                                    }
+                                }
+                            }
+                            return Ok((p.items, p.continuation.map(|c| format!("{ACCOUNT}{c}"))));
                         }
                     }
                 }

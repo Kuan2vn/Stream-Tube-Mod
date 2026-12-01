@@ -1379,6 +1379,7 @@ impl Player {
         let font = caption_font(&s.caption_font);
         mpv.set("sub-font", &font);
         mpv.set("sub-bold", if s.caption_bold { "yes" } else { "no" });
+        mpv.set("sub-italic", if s.caption_italic { "yes" } else { "no" });
         mpv.set("sub-blur", &format!("{:.1}", s.caption_blur.clamp(0.0, 20.0)));
         mpv.set("sub-margin-y", &self.caption_margin.get().to_string());
         mpv.set("sub-color", &mpv_color(s.caption_color, s.caption_opacity));
@@ -1393,7 +1394,7 @@ impl Player {
             mpv.set("sub-shadow-color", &mpv_color(s.caption_shadow_color, s.caption_shadow_opacity));
             let (border, shadow) = match s.caption_edge.as_str() {
                 "outline" => (s.caption_border_size.clamp(0.0, 10.0), 0.0f32),
-                "shadow" => (0.0f32, s.caption_shadow_offset.clamp(0.0, 10.0).max(1.0)),
+                "shadow" => (0.0f32, s.caption_shadow_offset.clamp(0.0, 10.0)),
                 "none" => (0.0f32, 0.0f32),
                 _ => (s.caption_border_size.clamp(0.0, 10.0), s.caption_shadow_offset.clamp(0.0, 10.0)),
             };

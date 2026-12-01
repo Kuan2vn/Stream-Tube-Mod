@@ -232,7 +232,7 @@ thread_local! {
 }
 
 use crate::player::controller::{
-    CAPTION_BLURS, CAPTION_BORDER_SIZES, CAPTION_COLORS, CAPTION_EDGES, CAPTION_FONTS, CAPTION_OPACITIES as OPACITIES,
+    CAPTION_BLURS, CAPTION_BORDER_SIZES, CAPTION_COLORS, CAPTION_FONTS, CAPTION_OPACITIES as OPACITIES,
     CAPTION_SHADOW_OFFSETS, CAPTION_SIZES, caption_font_label,
 };
 
@@ -253,6 +253,7 @@ fn caption_preview(s: &Settings) -> AnyElement {
             .font_family(font.clone())
             .text_size(size)
             .when(s.caption_bold, |d| d.font_weight(FontWeight::BOLD))
+            .when(s.caption_italic, |d| d.italic())
             .text_color(color)
             .child(sample)
     };
@@ -1056,41 +1057,81 @@ impl SettingsPage {
                 cx,
             ))
             .child(row("Caption bold", "", switch("capbold", s.caption_bold, |s, v| s.caption_bold = v, cx), cx))
+            .child(row("Caption italic", "", switch("capitalic", s.caption_italic, |s, v| s.caption_italic = v, cx), cx))
             .child(row("Caption color", "", self.choice("capcolor", CAPTION_COLORS, s.caption_color, |s, v| s.caption_color = v, cx), cx))
             .child(row("Caption opacity", "", self.choice("capop", OPACITIES, s.caption_opacity, |s, v| s.caption_opacity = v, cx), cx))
-            .child(row("Caption background", "", switch("capbg", s.caption_background, |s, v| s.caption_background = v, cx), cx))
+            .child(row(
+                "Caption background",
+                "Solid box behind subtitles (turn off to use outline and drop shadow)",
+                switch("capbg", s.caption_background, |s, v| s.caption_background = v, cx),
+                cx,
+            ))
             .when(s.caption_background, |d| {
                 d.child(row("Background color", "", self.choice("capbgc", CAPTION_COLORS, s.caption_bg_color, |s, v| s.caption_bg_color = v, cx), cx))
                     .child(row("Background opacity", "", self.choice("capbgo", OPACITIES, s.caption_bg_opacity, |s, v| s.caption_bg_opacity = v, cx), cx))
             })
-            .when(!s.caption_background, |d| {
-                let has_outline = matches!(s.caption_edge.as_str(), "outline" | "outline-shadow");
-                let has_shadow = matches!(s.caption_edge.as_str(), "shadow" | "outline-shadow");
-                d.child(row(
-                    "Character edge",
-                    "Around the text when there's no background",
-                    self.choice(
-                        "capedge",
-                        &CAPTION_EDGES.iter().map(|&(v, l)| (v.to_string(), l)).collect::<Vec<_>>(),
-                        s.caption_edge.clone(),
-                        |s, v| s.caption_edge = v,
+            .child({
+                let outline_on = !s.caption_background && matches!(s.caption_edge.as_str(), "outline" | "outline-shadow");
+                row(
+                    "Caption outline",
+                    "Draw a border around subtitle letters",
+                    switch(
+                        "capoutline",
+                        outline_on,
+                        |s, on| {
+                            let sh = !s.caption_background && matches!(s.caption_edge.as_str(), "shadow" | "outline-shadow");
+                            if on {
+                                s.caption_background = false;
+                                if s.caption_border_size < 0.5 {
+                                    s.caption_border_size = 2.5;
+                                }
+                                s.caption_edge = if sh { "outline-shadow".into() } else { "outline".into() };
+                            } else {
+                                s.caption_edge = if sh { "shadow".into() } else { "none".into() };
+                            }
+                        },
                         cx,
                     ),
                     cx,
-                ))
-                .when(has_outline, |d| {
-                    d.child(row("Outline thickness", "", self.choice("capbsize", CAPTION_BORDER_SIZES, s.caption_border_size, |s, v| s.caption_border_size = v, cx), cx))
-                        .child(row("Outline color", "", self.choice("capbcol", CAPTION_COLORS, s.caption_border_color, |s, v| s.caption_border_color = v, cx), cx))
-                        .child(row("Outline opacity", "", self.choice("capbop", OPACITIES, s.caption_border_opacity, |s, v| s.caption_border_opacity = v, cx), cx))
-                })
-                .when(has_shadow, |d| {
-                    d.child(row("Shadow offset", "", self.choice("capsoff", CAPTION_SHADOW_OFFSETS, s.caption_shadow_offset, |s, v| s.caption_shadow_offset = v, cx), cx))
-                        .child(row("Shadow color", "", self.choice("capscol", CAPTION_COLORS, s.caption_shadow_color, |s, v| s.caption_shadow_color = v, cx), cx))
-                        .child(row("Shadow opacity", "", self.choice("capsop", OPACITIES, s.caption_shadow_opacity, |s, v| s.caption_shadow_opacity = v, cx), cx))
-                })
-                .when(s.caption_edge != "none", |d| {
-                    d.child(row("Edge blur", "Soften outline and drop shadow edges", self.choice("capblur", CAPTION_BLURS, s.caption_blur, |s, v| s.caption_blur = v, cx), cx))
-                })
+                )
+            })
+            .when(!s.caption_background && matches!(s.caption_edge.as_str(), "outline" | "outline-shadow"), |d| {
+                d.child(row("Outline thickness", "", self.choice("capbsize", CAPTION_BORDER_SIZES, s.caption_border_size, |s, v| s.caption_border_size = v, cx), cx))
+                    .child(row("Outline color", "", self.choice("capbcol", CAPTION_COLORS, s.caption_border_color, |s, v| s.caption_border_color = v, cx), cx))
+                    .child(row("Outline opacity", "", self.choice("capbop", OPACITIES, s.caption_border_opacity, |s, v| s.caption_border_opacity = v, cx), cx))
+            })
+            .child({
+                let shadow_on = !s.caption_background && matches!(s.caption_edge.as_str(), "shadow" | "outline-shadow");
+                row(
+                    "Caption drop shadow",
+                    "Draw a drop shadow behind subtitle letters",
+                    switch(
+                        "capshadow",
+                        shadow_on,
+                        |s, on| {
+                            let ol = !s.caption_background && matches!(s.caption_edge.as_str(), "outline" | "outline-shadow");
+                            if on {
+                                s.caption_background = false;
+                                if s.caption_shadow_offset < 0.5 {
+                                    s.caption_shadow_offset = 2.0;
+                                }
+                                s.caption_edge = if ol { "outline-shadow".into() } else { "shadow".into() };
+                            } else {
+                                s.caption_edge = if ol { "outline".into() } else { "none".into() };
+                            }
+                        },
+                        cx,
+                    ),
+                    cx,
+                )
+            })
+            .when(!s.caption_background && matches!(s.caption_edge.as_str(), "shadow" | "outline-shadow"), |d| {
+                d.child(row("Shadow offset", "", self.choice("capsoff", CAPTION_SHADOW_OFFSETS, s.caption_shadow_offset, |s, v| s.caption_shadow_offset = v, cx), cx))
+                    .child(row("Shadow color", "", self.choice("capscol", CAPTION_COLORS, s.caption_shadow_color, |s, v| s.caption_shadow_color = v, cx), cx))
+                    .child(row("Shadow opacity", "", self.choice("capsop", OPACITIES, s.caption_shadow_opacity, |s, v| s.caption_shadow_opacity = v, cx), cx))
+            })
+            .when(!s.caption_background && s.caption_edge != "none", |d| {
+                d.child(row("Edge blur", "Soften outline and drop shadow edges", self.choice("capblur", CAPTION_BLURS, s.caption_blur, |s, v| s.caption_blur = v, cx), cx))
             })
             .child(row("Preview", "", caption_preview(&s), cx))
             .child(row("Hide controls after", "", self.choice("hide", &[(1500u64, "1.5s"), (2500, "2.5s"), (4000, "4s"), (8000, "8s")], s.controls_hide_ms, |s, v| s.controls_hide_ms = v, cx), cx))

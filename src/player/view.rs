@@ -85,16 +85,18 @@ enum Menu {
 enum CapField {
     Font,
     Bold,
+    Italic,
     Color,
     Size,
     Opacity,
     Background,
     BgColor,
     BgOpacity,
-    Edge,
+    Outline,
     BorderSize,
     BorderColor,
     BorderOpacity,
+    Shadow,
     ShadowOffset,
     ShadowColor,
     ShadowOpacity,
@@ -2099,7 +2101,7 @@ impl PlayerView {
             }
             Menu::CaptionOptions => {
                 use crate::player::controller::{
-                    CAPTION_BLURS, CAPTION_BORDER_SIZES, CAPTION_COLORS, CAPTION_EDGES, CAPTION_OPACITIES, CAPTION_SHADOW_OFFSETS, CAPTION_SIZES,
+                    CAPTION_BLURS, CAPTION_BORDER_SIZES, CAPTION_COLORS, CAPTION_OPACITIES, CAPTION_SHADOW_OFFSETS, CAPTION_SIZES,
                     caption_font_label,
                 };
                 let s = store::settings_snapshot();
@@ -2113,10 +2115,12 @@ impl PlayerView {
                         .unwrap_or_else(|| format!("{v:.1}"))
                 }
                 let font = caption_font_label(&s.caption_font);
-                let edge = CAPTION_EDGES.iter().find(|(k, _)| *k == s.caption_edge).map(|(_, l)| *l).unwrap_or("Outline and shadow");
+                let outline_on = !s.caption_background && matches!(s.caption_edge.as_str(), "outline" | "outline-shadow");
+                let shadow_on = !s.caption_background && matches!(s.caption_edge.as_str(), "shadow" | "outline-shadow");
                 let mut rows = vec![
                     (CapField::Font, "Font family", font),
                     (CapField::Bold, "Bold", translate(if s.caption_bold { "On" } else { "Off" }).to_string()),
+                    (CapField::Italic, "Italic", translate(if s.caption_italic { "On" } else { "Off" }).to_string()),
                     (CapField::Color, "Font color", name(CAPTION_COLORS, &s.caption_color)),
                     (CapField::Size, "Font size", name(CAPTION_SIZES, &s.caption_size)),
                     (CapField::Opacity, "Font opacity", name(CAPTION_OPACITIES, &s.caption_opacity)),
@@ -2125,21 +2129,21 @@ impl PlayerView {
                 if s.caption_background {
                     rows.push((CapField::BgColor, "Background color", name(CAPTION_COLORS, &s.caption_bg_color)));
                     rows.push((CapField::BgOpacity, "Background opacity", name(CAPTION_OPACITIES, &s.caption_bg_opacity)));
-                } else {
-                    rows.push((CapField::Edge, "Character edge style", translate(edge).to_string()));
-                    if matches!(s.caption_edge.as_str(), "outline" | "outline-shadow") {
-                        rows.push((CapField::BorderSize, "Outline thickness", fname(CAPTION_BORDER_SIZES, s.caption_border_size)));
-                        rows.push((CapField::BorderColor, "Outline color", name(CAPTION_COLORS, &s.caption_border_color)));
-                        rows.push((CapField::BorderOpacity, "Outline opacity", name(CAPTION_OPACITIES, &s.caption_border_opacity)));
-                    }
-                    if matches!(s.caption_edge.as_str(), "shadow" | "outline-shadow") {
-                        rows.push((CapField::ShadowOffset, "Shadow offset", fname(CAPTION_SHADOW_OFFSETS, s.caption_shadow_offset)));
-                        rows.push((CapField::ShadowColor, "Shadow color", name(CAPTION_COLORS, &s.caption_shadow_color)));
-                        rows.push((CapField::ShadowOpacity, "Shadow opacity", name(CAPTION_OPACITIES, &s.caption_shadow_opacity)));
-                    }
-                    if s.caption_edge != "none" {
-                        rows.push((CapField::Blur, "Edge blur", fname(CAPTION_BLURS, s.caption_blur)));
-                    }
+                }
+                rows.push((CapField::Outline, "Caption outline", translate(if outline_on { "On" } else { "Off" }).to_string()));
+                if outline_on {
+                    rows.push((CapField::BorderSize, "Outline thickness", fname(CAPTION_BORDER_SIZES, s.caption_border_size)));
+                    rows.push((CapField::BorderColor, "Outline color", name(CAPTION_COLORS, &s.caption_border_color)));
+                    rows.push((CapField::BorderOpacity, "Outline opacity", name(CAPTION_OPACITIES, &s.caption_border_opacity)));
+                }
+                rows.push((CapField::Shadow, "Caption drop shadow", translate(if shadow_on { "On" } else { "Off" }).to_string()));
+                if shadow_on {
+                    rows.push((CapField::ShadowOffset, "Shadow offset", fname(CAPTION_SHADOW_OFFSETS, s.caption_shadow_offset)));
+                    rows.push((CapField::ShadowColor, "Shadow color", name(CAPTION_COLORS, &s.caption_shadow_color)));
+                    rows.push((CapField::ShadowOpacity, "Shadow opacity", name(CAPTION_OPACITIES, &s.caption_shadow_opacity)));
+                }
+                if outline_on || shadow_on {
+                    rows.push((CapField::Blur, "Edge blur", fname(CAPTION_BLURS, s.caption_blur)));
                 }
                 panel = panel.child(header("Options", Menu::Captions, cx));
                 for (i, (field, label, value)) in rows.into_iter().enumerate() {
@@ -2153,6 +2157,7 @@ impl PlayerView {
                     store::update_settings(|s| {
                         s.caption_font = d.caption_font;
                         s.caption_bold = d.caption_bold;
+                        s.caption_italic = d.caption_italic;
                         s.caption_color = d.caption_color;
                         s.caption_size = d.caption_size;
                         s.caption_opacity = d.caption_opacity;
@@ -2174,7 +2179,7 @@ impl PlayerView {
             }
             Menu::CaptionPick(field) => {
                 use crate::player::controller::{
-                    CAPTION_BLURS, CAPTION_BORDER_SIZES, CAPTION_COLORS, CAPTION_EDGES, CAPTION_FONTS, CAPTION_OPACITIES, CAPTION_SHADOW_OFFSETS,
+                    CAPTION_BLURS, CAPTION_BORDER_SIZES, CAPTION_COLORS, CAPTION_FONTS, CAPTION_OPACITIES, CAPTION_SHADOW_OFFSETS,
                     CAPTION_SIZES,
                 };
                 type Set = Rc<dyn Fn(&mut store::Settings)>;
@@ -2188,6 +2193,8 @@ impl PlayerView {
                     list.iter().map(|&(v, l)| (translate(l).to_string(), v == cur, Rc::new(move |s: &mut store::Settings| set(s, v)) as Set)).collect()
                 }
                 let s = store::settings_snapshot();
+                let outline_on = !s.caption_background && matches!(s.caption_edge.as_str(), "outline" | "outline-shadow");
+                let shadow_on = !s.caption_background && matches!(s.caption_edge.as_str(), "shadow" | "outline-shadow");
                 let (title, choices) = match field {
                     CapField::Font => {
                         let mut c = text(CAPTION_FONTS, &s.caption_font, |s, v| s.caption_font = v.into());
@@ -2199,16 +2206,36 @@ impl PlayerView {
                         ("Font family", c)
                     }
                     CapField::Bold => ("Bold", num(&[(0, "Off"), (1, "On")], s.caption_bold as u32, |s, v| s.caption_bold = v == 1)),
+                    CapField::Italic => ("Italic", num(&[(0, "Off"), (1, "On")], s.caption_italic as u32, |s, v| s.caption_italic = v == 1)),
                     CapField::Color => ("Font color", num(CAPTION_COLORS, s.caption_color, |s, v| s.caption_color = v)),
                     CapField::Size => ("Font size", num(CAPTION_SIZES, s.caption_size, |s, v| s.caption_size = v)),
                     CapField::Opacity => ("Font opacity", num(CAPTION_OPACITIES, s.caption_opacity, |s, v| s.caption_opacity = v)),
                     CapField::Background => ("Background", num(&[(0, "Off"), (1, "On")], s.caption_background as u32, |s, v| s.caption_background = v == 1)),
                     CapField::BgColor => ("Background color", num(CAPTION_COLORS, s.caption_bg_color, |s, v| s.caption_bg_color = v)),
                     CapField::BgOpacity => ("Background opacity", num(CAPTION_OPACITIES, s.caption_bg_opacity, |s, v| s.caption_bg_opacity = v)),
-                    CapField::Edge => ("Character edge style", text(CAPTION_EDGES, &s.caption_edge, |s, v| s.caption_edge = v.into())),
+                    CapField::Outline => ("Caption outline", num(&[(0, "Off"), (1, "On")], outline_on as u32, |s, v| {
+                        let sh = !s.caption_background && matches!(s.caption_edge.as_str(), "shadow" | "outline-shadow");
+                        if v == 1 {
+                            s.caption_background = false;
+                            if s.caption_border_size < 0.5 { s.caption_border_size = 2.5; }
+                            s.caption_edge = if sh { "outline-shadow".into() } else { "outline".into() };
+                        } else {
+                            s.caption_edge = if sh { "shadow".into() } else { "none".into() };
+                        }
+                    })),
                     CapField::BorderSize => ("Outline thickness", fnum(CAPTION_BORDER_SIZES, s.caption_border_size, |s, v| s.caption_border_size = v)),
                     CapField::BorderColor => ("Outline color", num(CAPTION_COLORS, s.caption_border_color, |s, v| s.caption_border_color = v)),
                     CapField::BorderOpacity => ("Outline opacity", num(CAPTION_OPACITIES, s.caption_border_opacity, |s, v| s.caption_border_opacity = v)),
+                    CapField::Shadow => ("Caption drop shadow", num(&[(0, "Off"), (1, "On")], shadow_on as u32, |s, v| {
+                        let ol = !s.caption_background && matches!(s.caption_edge.as_str(), "outline" | "outline-shadow");
+                        if v == 1 {
+                            s.caption_background = false;
+                            if s.caption_shadow_offset < 0.5 { s.caption_shadow_offset = 2.0; }
+                            s.caption_edge = if ol { "outline-shadow".into() } else { "shadow".into() };
+                        } else {
+                            s.caption_edge = if ol { "outline".into() } else { "none".into() };
+                        }
+                    })),
                     CapField::ShadowOffset => ("Shadow offset", fnum(CAPTION_SHADOW_OFFSETS, s.caption_shadow_offset, |s, v| s.caption_shadow_offset = v)),
                     CapField::ShadowColor => ("Shadow color", num(CAPTION_COLORS, s.caption_shadow_color, |s, v| s.caption_shadow_color = v)),
                     CapField::ShadowOpacity => ("Shadow opacity", num(CAPTION_OPACITIES, s.caption_shadow_opacity, |s, v| s.caption_shadow_opacity = v)),

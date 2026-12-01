@@ -107,6 +107,7 @@ pub struct Settings {
     /// "sans", "serif", "mono", "casual", or any installed system font family name
     pub caption_font: String,
     pub caption_bold: bool,
+    pub caption_italic: bool,
     /// 0xRRGGBB
     pub caption_color: u32,
     /// percent
@@ -269,6 +270,7 @@ impl Default for Settings {
             caption_background: true,
             caption_font: "sans".into(),
             caption_bold: false,
+            caption_italic: false,
             caption_color: 0xFFFFFF,
             caption_opacity: 100,
             caption_bg_color: 0x000000,
