@@ -103,6 +103,8 @@ pub struct Player {
     pub caption: Option<usize>,
     pub queue: Vec<VideoItem>,
     pub queue_pos: Option<usize>,
+    /// Playlist or Mix ID that populated the current queue, so switching to a different list replaces it cleanly.
+    pub queue_playlist_id: Option<String>,
     pub(crate) autoplay_next: Option<VideoItem>,
     /// Videos played before the current one in this session, newest last,
     /// for "previous" when there is no queue to step back through.
@@ -258,6 +260,7 @@ impl Player {
             caption: None,
             queue: Vec::new(),
             queue_pos: None,
+            queue_playlist_id: None,
             autoplay_next: None,
             played_before: Vec::new(),
             going_back: None,
@@ -807,6 +810,7 @@ impl Player {
         self.queue_serial += 1;
         self.queue = queue;
         self.queue_pos = pos;
+        self.queue_playlist_id = None;
         self.queue_shuffle = false;
         self.queue_scroll_y = None;
     }

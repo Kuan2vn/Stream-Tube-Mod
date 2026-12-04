@@ -20,10 +20,35 @@ const WEB: &str = "web:";
 /// actually shows something new (YouTube returns much the same first page).
 static LAST_TOP: parking_lot::Mutex<Vec<String>> = parking_lot::Mutex::new(Vec::new());
 
+fn append_unique_home(dst: &mut Vec<Item>, incoming: Vec<Item>) {
+    let mut seen: std::collections::HashSet<String> = dst
+        .iter()
+        .filter_map(|i| match i {
+            Item::Video(v) => Some(format!("v:{}", v.id)),
+            Item::Playlist(p) => Some(format!("p:{}", p.id)),
+            _ => None,
+        })
+        .collect();
+    for item in incoming {
+        let key = match &item {
+            Item::Video(v) => format!("v:{}", v.id),
+            Item::Playlist(p) => format!("p:{}", p.id),
+            _ => continue,
+        };
+        if seen.insert(key) {
+            dst.push(item);
+        }
+    }
+}
+
 fn freshen(items: Vec<Item>) -> Vec<Item> {
     use rand::seq::SliceRandom;
     let last: std::collections::HashSet<String> = LAST_TOP.lock().iter().cloned().collect();
-    let id = |i: &Item| if let Item::Video(v) = i { Some(v.id.clone()) } else { None };
+    let id = |i: &Item| match i {
+        Item::Video(v) => Some(v.id.clone()),
+        Item::Playlist(p) => Some(format!("pl:{}", p.id)),
+        _ => None,
+    };
     let (mut fresh, mut seen): (Vec<Item>, Vec<Item>) = items.into_iter().partition(|i| id(i).map(|x| !last.contains(&x)).unwrap_or(true));
     let mut rng = rand::rng();
     // keep the feed's rough order but mix it within small windows
@@ -36,27 +61,29 @@ fn freshen(items: Vec<Item>) -> Vec<Item> {
     fresh
 }
 
-/// Where the home feed comes from, so a cached feed is only shown for the same source.
-fn feed_source() -> &'static str {
-    if crate::api::web::connected() {
-        "web"
+/// Where the home feed comes from, so a cached feed is only shown for the same source/account.
+fn feed_source() -> String {
+    if crate::api::auth::is_guest() {
+        "guest".into()
+    } else if crate::api::web::connected() {
+        format!("web:{}", crate::api::web::account_name().unwrap_or_default())
     } else if crate::api::auth::signed_in() {
-        "account"
+        format!("account:{}", crate::api::auth::active_account_id().unwrap_or_default())
     } else {
-        "local"
+        "local".into()
     }
 }
 
 /// Bumped when the cached items change shape (a new field, a different reading of a
 /// tile), so a feed cached by an older version is not shown.
-const CACHE_VERSION: i64 = 2;
+const CACHE_VERSION: i64 = 3;
 
 /// The home feed from the last session, shown at once when the app starts while
 /// the new one loads. Kept for three days.
 fn cached_home() -> Option<Vec<Item>> {
     let v: serde_json::Value = serde_json::from_str(&store::kv_get("home_cache")?).ok()?;
     if v.get("version").and_then(serde_json::Value::as_i64) != Some(CACHE_VERSION)
-        || v.get("source")?.as_str()? != feed_source()
+        || v.get("source")?.as_str()? != feed_source().as_str()
         || crate::api::json::now() - v.get("at")?.as_i64()? > 3 * 24 * 3600
     {
         return None;
@@ -276,30 +303,45 @@ impl HomePage {
         cx.spawn(async move |this, cx| {
             let res = blocking(move || -> anyhow::Result<(Vec<Item>, Option<String>)> {
                 if chip == 0 && crate::api::web::connected() {
-                    // the account's home feed exactly as youtube.com builds it
+                    // the account's home feed in exact youtube.com web order (no random shuffle)
                     for _ in 0..2 {
                         match crate::api::web::home() {
-                            Ok(p) if !p.items.is_empty() => return Ok((freshen(p.items), p.continuation.map(|c| format!("{WEB}{c}")))),
+                            Ok(mut p) if !p.items.is_empty() => {
+                                if p.items.len() < 18 {
+                                    if let Some(tok) = p.continuation.clone() {
+                                        if let Ok(next) = crate::api::web::browse_continue(&tok) {
+                                            append_unique_home(&mut p.items, next.items);
+                                            p.continuation = next.continuation;
+                                        }
+                                    }
+                                }
+                                return Ok((p.items, p.continuation.map(|c| format!("{WEB}{c}"))));
+                            }
                             _ => std::thread::sleep(std::time::Duration::from_millis(400)),
                         }
                     }
                 }
                 if chip == 0 && crate::api::auth::signed_in() {
-                    // YouTube's own recommendations for the account (a failed request is
-                    // retried once before falling back, so the feed stays personal)
+                    // YouTube's own recommendations for the account in YouTube's original order
                     let home = crate::api::auth::home().ok().filter(|p| !p.items.is_empty()).or_else(|| {
                         std::thread::sleep(std::time::Duration::from_millis(400));
                         crate::api::auth::home().ok()
                     });
-                    if let Some(p) = home {
+                    if let Some(mut p) = home {
                         if !p.items.is_empty() {
-                            // shown as soon as the first page is in; the next page loads
-                            // when scrolling, instead of making the start wait for it
-                            return Ok((freshen(p.items), p.continuation.map(|c| format!("{ACCOUNT}{c}"))));
+                            if p.items.len() < 18 {
+                                if let Some(tok) = p.continuation.clone() {
+                                    if let Ok(next) = crate::api::auth::browse_continue(&tok) {
+                                        append_unique_home(&mut p.items, next.items);
+                                        p.continuation = next.continuation;
+                                    }
+                                }
+                            }
+                            return Ok((p.items, p.continuation.map(|c| format!("{ACCOUNT}{c}"))));
                         }
                     }
                 }
-                if chip == 0 && crate::recommend::available() {
+                if chip == 0 && !crate::api::auth::is_guest() && crate::recommend::available() {
                     // no account: videos related to what was watched and searched here,
                     // with new uploads from local subscriptions mixed in
                     let mut picks = crate::recommend::for_you();
@@ -323,7 +365,7 @@ impl HomePage {
                     return Ok((recently_uploaded()?, None));
                 }
                 if chip == 0 {
-                    let subs = store::subscriptions();
+                    let subs = if crate::api::auth::is_guest() { Vec::new() } else { store::subscriptions() };
                     if !subs.is_empty() {
                         let (mut feed, oldest) = crate::feed::cached_feed(None);
                         let stale = oldest.map(|o| crate::api::json::now() - o > 3600).unwrap_or(true);

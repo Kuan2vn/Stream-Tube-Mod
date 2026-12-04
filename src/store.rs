@@ -377,7 +377,14 @@ pub fn settings_snapshot() -> Arc<Settings> {
 
 static HISTORY_RECORDING_REVISION: AtomicU64 = AtomicU64::new(0);
 
+pub(crate) fn bump_history_recording_revision() {
+    HISTORY_RECORDING_REVISION.fetch_add(1, Ordering::Relaxed);
+}
+
 pub(crate) fn history_recording_revision() -> Option<u64> {
+    if crate::api::auth::is_guest() {
+        return None;
+    }
     let settings = settings_lock().read();
     settings.history_enabled.then(|| HISTORY_RECORDING_REVISION.load(Ordering::Relaxed))
 }
@@ -812,7 +819,7 @@ pub struct HistoryEntry {
 }
 
 pub fn history_add(v: &VideoItem) {
-    if !settings_snapshot().history_enabled {
+    if crate::api::auth::is_guest() || !settings_snapshot().history_enabled {
         return;
     }
     let result = (|| -> Result<()> {
@@ -837,7 +844,7 @@ pub fn history_add(v: &VideoItem) {
 /// the Shorts feed has no title until its page loads), keeping when it was
 /// watched. Entries that already have a title are left alone.
 pub fn history_fill_details(v: &VideoItem) {
-    if !settings_snapshot().history_enabled || v.title.is_empty() {
+    if crate::api::auth::is_guest() || !settings_snapshot().history_enabled || v.title.is_empty() {
         return;
     }
     let Ok(j) = serde_json::to_string(v) else { return };
@@ -882,7 +889,7 @@ fn write_local_progress(conn: &mut Connection, video_id: &str, progress: f64, du
 }
 
 pub fn history_progress(video_id: &str, progress: f64, duration: f64) {
-    if !settings_snapshot().history_enabled || !progress.is_finite() || progress < 0.0 || !duration.is_finite() || duration < 0.0 {
+    if crate::api::auth::is_guest() || !settings_snapshot().history_enabled || !progress.is_finite() || progress < 0.0 || !duration.is_finite() || duration < 0.0 {
         return;
     }
     let result = write_local_progress(&mut db().lock(), video_id, progress, duration, chrono::Utc::now().timestamp_millis());
@@ -1333,7 +1340,7 @@ mod history_merge_tests {
 // ───────────────────────── search history ─────────────────────────
 
 pub fn search_history_add(q: &str) {
-    if !settings_snapshot().search_history_enabled || q.trim().is_empty() {
+    if crate::api::auth::is_guest() || !settings_snapshot().search_history_enabled || q.trim().is_empty() {
         return;
     }
     let _ = db().lock().execute(
@@ -1356,7 +1363,7 @@ pub fn search_history(prefix: &str, limit: usize) -> Vec<String> {
 /// Adds searches made on other devices without moving existing entries;
 /// `at` is when they should sort (older than anything searched here).
 pub fn search_history_merge_remote(q: &str, at: i64) -> bool {
-    if !settings_snapshot().search_history_enabled || q.trim().is_empty() {
+    if crate::api::auth::is_guest() || !settings_snapshot().search_history_enabled || q.trim().is_empty() {
         return false;
     }
     db().lock().execute("INSERT OR IGNORE INTO search_history VALUES (?1, ?2)", params![q.trim(), at]).map(|n| n > 0).unwrap_or(false)

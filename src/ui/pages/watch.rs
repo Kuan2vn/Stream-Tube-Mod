@@ -128,23 +128,39 @@ impl WatchPage {
             local_playlist = Some((lp, name, store::playlist_items(lp)));
         }
         let playing = pl.read(cx).video.as_ref().map(|v| v.id.clone());
+        let switching_playlist = playlist_id.is_some() && pl.read(cx).queue_playlist_id != playlist_id;
         if playing.as_deref() != Some(id.as_str()) {
             let stub = VideoItem { id: id.clone(), thumbnail: innertube::default_thumb(&id), ..Default::default() };
             pl.update(cx, |p, cx| {
-                // keep queue if this video is in it
-                if p.queue_pos.and_then(|pos| p.queue.get(pos)).is_some_and(|v| v.id == id) {
+                // keep queue if this video is in it AND we didn't explicitly switch to a different playlist
+                if !switching_playlist && p.queue_pos.and_then(|pos| p.queue.get(pos)).is_some_and(|v| v.id == id) {
                     // keep current queue position
-                } else if let Some(pos) = p.queue.iter().position(|v| v.id == id) {
+                } else if !switching_playlist && let Some(pos) = p.queue.iter().position(|v| v.id == id) {
                     p.queue_pos = Some(pos);
                 } else if let Some((_, _, items)) = &local_playlist {
                     p.replace_queue(items.clone(), items.iter().position(|v| v.id == id));
+                    p.queue_playlist_id = playlist_id.clone();
                 } else {
                     p.reset_queue();
                 }
                 p.play(stub, start, cx);
             });
-        } else if let Some(t) = start {
-            pl.update(cx, |p, _| p.seek_to(t));
+        } else {
+            if switching_playlist {
+                pl.update(cx, |p, cx| {
+                    if let Some((_, _, items)) = &local_playlist {
+                        p.replace_queue(items.clone(), items.iter().position(|v| v.id == id));
+                        p.queue_playlist_id = playlist_id.clone();
+                    } else {
+                        p.reset_queue();
+                    }
+                    cx.emit(PlayerEvent::QueueChanged);
+                    cx.notify();
+                });
+            }
+            if let Some(t) = start {
+                pl.update(cx, |p, _| p.seek_to(t));
+            }
         }
         let (queue_scroll, queue_scrolled_to) = {
             let scroll = ScrollHandle::new();
@@ -488,9 +504,20 @@ impl WatchPage {
                                 // playlist queue
                                 if let Some(wp) = &w.playlist
                                     && !wp.items.is_empty()
-                                    && merge_playlist_window(&mut p.queue, &mut p.queue_pos, &wp.items, &full.id)
                                 {
-                                    p.on_queue_replaced();
+                                    let target_pid = this.playlist_id.clone().or_else(|| (!wp.id.is_empty()).then(|| wp.id.clone()));
+                                    let replaced = if p.queue_playlist_id != target_pid {
+                                        p.queue = wp.items.clone();
+                                        p.queue_pos = p.queue.iter().position(|v| v.id == full.id).or(Some(0));
+                                        true
+                                    } else {
+                                        merge_playlist_window(&mut p.queue, &mut p.queue_pos, &wp.items, &full.id)
+                                    };
+                                    p.queue_playlist_id = target_pid;
+                                    if replaced {
+                                        p.on_queue_replaced();
+                                    }
+                                    cx.emit(PlayerEvent::QueueChanged);
                                 }
                                 cx.notify();
                             }
@@ -1877,16 +1904,29 @@ impl WatchPage {
                 Item::Video(v) if v.is_short => shorts.push(v.clone()),
                 Item::Video(v) => col = col.child(compact_row(v, thumb_size, false, None, Vec::new(), cx)),
                 Item::Playlist(pl) => {
-                    let id = pl.id.clone();
+                    let route = playlist_route_with_fallback(pl, Some(&self.id));
+                    let badge = pl.video_count_text.clone().or_else(|| pl.id.starts_with("RD").then(|| "Mix".to_string()));
+                    let aux_route = route.clone();
                     col = col.child(
                         div()
                             .id(SharedString::from(format!("rp-{}", pl.id)))
                             .flex()
                             .gap_2()
                             .p_1()
+                            .rounded_lg()
                             .cursor_pointer()
-                            .on_click(move |_, window, cx| navigate(Route::Playlist(id.clone()), window, cx))
-                            .child(playlist_thumb(pl.thumbnail.clone(), pl.video_count_text.clone(), thumb_size.width, thumb_size.height, cx).flex_none())
+                            .hover(move |s| s.bg(p.surface))
+                            .on_aux_click(move |event, window, cx| {
+                                if let ClickEvent::Mouse(click) = event
+                                    && click.down.button == MouseButton::Middle
+                                    && click.up.button == MouseButton::Middle
+                                {
+                                    cx.stop_propagation();
+                                    crate::ui::app::open_in_new_tab(aux_route.clone(), false, window, cx);
+                                }
+                            })
+                            .on_click(move |_, window, cx| navigate(route.clone(), window, cx))
+                            .child(playlist_thumb(pl.thumbnail.clone(), badge, thumb_size.width, thumb_size.height, cx).flex_none())
                             .child(
                                 div()
                                     .flex()

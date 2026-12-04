@@ -10,8 +10,15 @@ use anyhow::{Result, anyhow};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use url::Url;
+
+/// Lock-free mirror of `AccountStore.guest` so `is_guest()` can safely be called
+/// from anywhere (including inside `HistorySession::if_current` or UI render frames)
+/// without ever touching `state().lock()`.
+static GUEST_MODE: AtomicBool = AtomicBool::new(false);
+static GUEST_INIT: AtomicBool = AtomicBool::new(false);
 
 // Public OAuth client of the YouTube TV app.
 const CLIENT_ID: &str = "861556708454-d6dlm3lh05idd8npek18k6be8ba3oc68.apps.googleusercontent.com";
@@ -68,35 +75,181 @@ fn sign_in_url(user_code: &str) -> Url {
     url
 }
 
-fn state() -> &'static Mutex<Option<Stored>> {
-    static S: std::sync::OnceLock<Mutex<Option<Stored>>> = std::sync::OnceLock::new();
-    S.get_or_init(|| {
-        let mut stored: Option<Stored> = crate::store::kv_get("auth").and_then(|s| serde_json::from_str(&s).ok());
-        if let Some(s) = stored.as_mut().filter(|s| s.history_key.is_none()) {
-            s.history_key = Some(rand::random());
-            persist(&stored);
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct AccountStore {
+    accounts: Vec<Stored>,
+    active: Option<usize>,
+    #[serde(default)]
+    guest: bool,
+}
+
+impl AccountStore {
+    fn active_entry(&self) -> Option<&Stored> {
+        if self.guest {
+            return None;
         }
-        Mutex::new(stored)
+        self.active.and_then(|i| self.accounts.get(i)).filter(|s| !s.refresh_token.is_empty())
+    }
+
+    fn active_entry_mut(&mut self) -> Option<&mut Stored> {
+        if self.guest {
+            return None;
+        }
+        self.active.and_then(|i| self.accounts.get_mut(i)).filter(|s| !s.refresh_token.is_empty())
+    }
+}
+
+fn state() -> &'static Mutex<AccountStore> {
+    static S: std::sync::OnceLock<Mutex<AccountStore>> = std::sync::OnceLock::new();
+    S.get_or_init(|| {
+        let mut store: AccountStore = crate::store::kv_get("auth_accounts")
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_else(|| {
+                // Migrate legacy single-account "auth" entry transparently.
+                let legacy: Option<Stored> = crate::store::kv_get("auth").and_then(|s| serde_json::from_str(&s).ok());
+                match legacy.filter(|s| !s.refresh_token.is_empty()) {
+                    Some(s) => AccountStore { accounts: vec![s], active: Some(0), guest: false },
+                    None => AccountStore::default(),
+                }
+            });
+        let mut dirty = false;
+        for acc in &mut store.accounts {
+            if acc.history_key.is_none() {
+                acc.history_key = Some(rand::random());
+                dirty = true;
+            }
+        }
+        if store.active.is_some_and(|i| i >= store.accounts.len()) {
+            store.active = if store.accounts.is_empty() { None } else { Some(0) };
+            dirty = true;
+        }
+        if dirty || (!store.accounts.is_empty() && crate::store::kv_get("auth_accounts").is_none()) {
+            persist(&store);
+        }
+        GUEST_MODE.store(store.guest, Ordering::Relaxed);
+        GUEST_INIT.store(true, Ordering::Release);
+        Mutex::new(store)
     })
 }
 
-fn persist(s: &Option<Stored>) {
-    match s {
+fn persist(store: &AccountStore) {
+    GUEST_MODE.store(store.guest, Ordering::Relaxed);
+    crate::store::kv_set("auth_accounts", &serde_json::to_string(store).unwrap_or_default());
+    // Keep legacy "auth" key in sync with the active non-guest entry for compatibility.
+    match store.active_entry() {
         Some(v) => crate::store::kv_set("auth", &serde_json::to_string(v).unwrap_or_default()),
         None => crate::store::kv_set("auth", ""),
     }
 }
 
 pub fn signed_in() -> bool {
-    state().lock().as_ref().map(|s| !s.refresh_token.is_empty()).unwrap_or(false)
+    state().lock().active_entry().is_some()
+}
+
+pub fn is_guest() -> bool {
+    if !GUEST_INIT.load(Ordering::Acquire) {
+        let _ = state();
+    }
+    GUEST_MODE.load(Ordering::Relaxed)
+}
+
+pub fn set_guest(on: bool) {
+    let mut store = state().lock();
+    if store.guest == on {
+        return;
+    }
+    store.guest = on;
+    if !on {
+        if store.active.is_none() && !store.accounts.is_empty() {
+            store.active = Some(0);
+        }
+        if let Some(a) = store.active_entry_mut() {
+            a.session = Arc::new(());
+        }
+    }
+    persist(&store);
+    drop(store);
+    crate::store::bump_history_recording_revision();
+    crate::api::streams::clear_cache();
+}
+
+/// All saved accounts as `(index, Account, is_active_now)`.
+pub fn saved_accounts() -> Vec<(usize, Account, bool)> {
+    let store = state().lock();
+    store
+        .accounts
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let acc = s.account.clone().unwrap_or_else(|| Account { name: "YouTube account".into(), ..Default::default() });
+            let active = !store.guest && store.active == Some(i);
+            (i, acc, active)
+        })
+        .collect()
+}
+
+pub fn active_account_id() -> Option<String> {
+    let store = state().lock();
+    let entry = store.active_entry()?;
+    if let Some(acc) = &entry.account {
+        if let Some(h) = &acc.handle {
+            if !h.is_empty() {
+                return Some(h.clone());
+            }
+        }
+        if !acc.name.is_empty() {
+            return Some(acc.name.clone());
+        }
+    }
+    entry.history_key.map(|k| k.to_string())
+}
+
+/// Switches to a previously saved account without signing out any others.
+pub fn switch_account(index: usize) -> Option<Account> {
+    let mut store = state().lock();
+    if index >= store.accounts.len() {
+        return None;
+    }
+    store.guest = false;
+    store.active = Some(index);
+    store.accounts[index].session = Arc::new(());
+    let acc = store.accounts[index]
+        .account
+        .clone()
+        .unwrap_or_else(|| Account { name: "YouTube account".into(), ..Default::default() });
+    persist(&store);
+    drop(store);
+    crate::api::streams::clear_cache();
+    Some(acc)
+}
+
+/// Explicitly removes one saved account. Other saved accounts stay signed in.
+pub fn remove_account(index: usize) -> Option<Account> {
+    let mut store = state().lock();
+    if index >= store.accounts.len() {
+        return None;
+    }
+    let removed = store.accounts.remove(index);
+    match store.active {
+        Some(a) if a == index => {
+            store.active = if store.accounts.is_empty() { None } else { Some(0) };
+            if let Some(next) = store.active_entry_mut() {
+                next.session = Arc::new(());
+            }
+        }
+        Some(a) if a > index => {
+            store.active = Some(a - 1);
+        }
+        _ => {}
+    }
+    persist(&store);
+    drop(store);
+    crate::api::streams::clear_cache();
+    removed.account
 }
 
 pub(crate) fn session_identity() -> Option<Arc<()>> {
-    state()
-        .lock()
-        .as_ref()
-        .filter(|s| !s.refresh_token.is_empty())
-        .map(|s| s.session.clone())
+    state().lock().active_entry().map(|s| s.session.clone())
 }
 
 pub(crate) fn is_current_session(session: &Arc<()>) -> bool {
@@ -104,13 +257,22 @@ pub(crate) fn is_current_session(session: &Arc<()>) -> bool {
 }
 
 pub fn account() -> Option<Account> {
-    state().lock().as_ref().and_then(|s| s.account.clone())
+    state().lock().active_entry().and_then(|s| s.account.clone())
 }
 
+/// Signs out the currently active account (leaving any other saved accounts intact).
 pub fn sign_out() {
-    let mut s = state().lock();
-    *s = None;
-    persist(&s);
+    let mut store = state().lock();
+    if let Some(i) = store.active {
+        if i < store.accounts.len() {
+            store.accounts.remove(i);
+        }
+    }
+    store.active = None;
+    store.guest = false;
+    persist(&store);
+    drop(store);
+    crate::store::bump_history_recording_revision();
     crate::api::streams::clear_cache();
 }
 
@@ -165,17 +327,42 @@ pub struct LoginGrant {
 
 impl LoginGrant {
     /// Activate only after the caller confirms this sign-in attempt is still open.
+    /// Adds or updates the account in the saved list without signing out existing accounts.
     pub fn activate(self) -> Account {
-        let mut active = state().lock();
-        *active = Some(Stored {
-            access_token: self.access_token,
-            refresh_token: self.refresh_token,
-            expires_at: self.expires_at,
-            account: Some(self.account.clone()),
-            session: Arc::new(()),
-            history_key: Some(rand::random()),
+        let mut store = state().lock();
+        let existing_idx = store.accounts.iter().position(|s| {
+            let Some(a) = &s.account else { return false };
+            match (&a.handle, &self.account.handle) {
+                (Some(h1), Some(h2)) if !h1.is_empty() && !h2.is_empty() => h1.eq_ignore_ascii_case(h2),
+                _ => !a.name.is_empty() && a.name == self.account.name,
+            }
         });
-        persist(&active);
+        let idx = if let Some(i) = existing_idx {
+            let key = store.accounts[i].history_key.unwrap_or_else(rand::random);
+            store.accounts[i] = Stored {
+                access_token: self.access_token,
+                refresh_token: self.refresh_token,
+                expires_at: self.expires_at,
+                account: Some(self.account.clone()),
+                session: Arc::new(()),
+                history_key: Some(key),
+            };
+            i
+        } else {
+            store.accounts.push(Stored {
+                access_token: self.access_token,
+                refresh_token: self.refresh_token,
+                expires_at: self.expires_at,
+                account: Some(self.account.clone()),
+                session: Arc::new(()),
+                history_key: Some(rand::random()),
+            });
+            store.accounts.len() - 1
+        };
+        store.active = Some(idx);
+        store.guest = false;
+        persist(&store);
+        drop(store);
         crate::api::streams::clear_cache();
         self.account
     }
@@ -218,7 +405,7 @@ pub fn poll_login(dc: &DeviceCode) -> Result<PollResult> {
 
 /// A valid access token, refreshed when needed.
 pub fn access_token() -> Option<String> {
-    let cur = state().lock().clone()?;
+    let cur = state().lock().active_entry().cloned()?;
     access_token_for(cur)
 }
 
@@ -236,19 +423,24 @@ fn access_token_for(cur: Stored) -> Option<String> {
     .ok()?;
     if let Some(tok) = v.get("access_token").and_then(Value::as_str) {
         let exp = v.get("expires_in").and_then(Value::as_i64).unwrap_or(3600);
-        let mut s = state().lock();
-        let st = s.as_mut().filter(|st| Arc::ptr_eq(&st.session, &cur.session))?;
+        let mut store = state().lock();
+        let st = store.accounts.iter_mut().find(|st| Arc::ptr_eq(&st.session, &cur.session))?;
         st.access_token = tok.to_string();
         st.expires_at = crate::api::json::now() + exp - 60;
-        persist(&s);
+        persist(&store);
         return Some(tok.to_string());
     }
     // the grant was revoked from the Google account page
     if status == 400 || status == 401 {
-        let mut s = state().lock();
-        if s.as_ref().is_some_and(|st| Arc::ptr_eq(&st.session, &cur.session)) {
-            *s = None;
-            persist(&s);
+        let mut store = state().lock();
+        if let Some(idx) = store.accounts.iter().position(|st| Arc::ptr_eq(&st.session, &cur.session)) {
+            store.accounts.remove(idx);
+            match store.active {
+                Some(a) if a == idx => store.active = None,
+                Some(a) if a > idx => store.active = Some(a - 1),
+                _ => {}
+            }
+            persist(&store);
         }
     }
     None
@@ -264,7 +456,7 @@ pub fn tv_call(endpoint: &str, body: Value) -> Result<Value> {
     tv_call_for_session(endpoint, body, None)
 }
 
-fn tv_call_for_session(endpoint: &str, mut body: Value, session: Option<&Arc<()>>) -> Result<Value> {
+fn tv_call_for_session(endpoint: &str, body: Value, session: Option<&Arc<()>>) -> Result<Value> {
     anyhow::ensure!(session.is_none_or(is_current_session), "YouTube account changed");
     let token = access_token().ok_or_else(|| anyhow!("not signed in"))?;
     anyhow::ensure!(session.is_none_or(is_current_session), "YouTube account changed");
@@ -295,18 +487,18 @@ pub(super) struct HistorySession {
 
 impl HistorySession {
     pub(super) fn current() -> Option<Self> {
-        let active = state().lock();
-        let s = active.as_ref().filter(|s| !s.refresh_token.is_empty())?;
+        let store = state().lock();
+        let s = store.active_entry()?;
         Some(Self { identity: s.session.clone(), key: s.history_key? })
     }
 
     pub(super) fn if_current<T>(&self, f: impl FnOnce() -> T) -> Option<T> {
-        let active = state().lock();
-        active.as_ref().filter(|s| Arc::ptr_eq(&s.session, &self.identity)).map(|_| f())
+        let store = state().lock();
+        store.active_entry().filter(|s| Arc::ptr_eq(&s.session, &self.identity)).map(|_| f())
     }
 
     pub(super) fn access_token(&self) -> Result<String> {
-        let session = state().lock().as_ref().filter(|s| Arc::ptr_eq(&s.session, &self.identity)).cloned();
+        let session = state().lock().active_entry().filter(|s| Arc::ptr_eq(&s.session, &self.identity)).cloned();
         session.and_then(access_token_for).ok_or_else(|| anyhow!("not signed in"))
     }
 
@@ -448,10 +640,37 @@ fn videos_only(page: Page) -> Page {
     }
 }
 
-/// The signed-in user's personal home feed (YouTube's own recommendations).
+/// Videos + Playlists/Mixes for the Home feed, deduplicated, with channel avatars filled in.
+fn home_items(page: Page) -> Page {
+    let mut seen_videos = std::collections::HashSet::new();
+    let mut seen_playlists = std::collections::HashSet::new();
+    let mut page = Page {
+        items: page
+            .items
+            .into_iter()
+            .filter_map(|i| match i {
+                Item::Video(mut v) if seen_videos.insert(v.id.clone()) => {
+                    if v.published_ts.is_none() {
+                        v.published_ts = v.published_text.as_deref().and_then(crate::api::json::parse_relative_time);
+                    }
+                    Some(Item::Video(v))
+                }
+                Item::Playlist(p) if !p.id.is_empty() && !p.title.is_empty() && seen_playlists.insert(p.id.clone()) => {
+                    Some(Item::Playlist(p))
+                }
+                _ => None,
+            })
+            .collect(),
+        continuation: page.continuation,
+    };
+    fill_avatars(&mut page);
+    page
+}
+
+/// The signed-in user's personal home feed (YouTube's own recommendations, including playlists & mixes).
 pub fn home() -> Result<Page> {
     let r = tv_call("browse", json!({ "browseId": "FEwhat_to_watch" }))?;
-    Ok(videos(collect_items(&r)))
+    Ok(home_items(collect_items(&r)))
 }
 
 /// Brings the account's recent searches (made on the phone, TV or web) into the
@@ -516,7 +735,7 @@ fn as_mixes(mut page: Page) -> Page {
 
 pub fn browse_continue(token: &str) -> Result<Page> {
     let r = tv_call("browse", json!({ "continuation": token }))?;
-    Ok(videos(collect_items(&r)))
+    Ok(home_items(collect_items(&r)))
 }
 
 /// Pulls a "UC…" channel id out of base64 protobuf browse params.
