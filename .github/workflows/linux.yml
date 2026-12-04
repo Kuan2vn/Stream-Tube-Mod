@@ -2,7 +2,7 @@ name: Linux build
 
 on:
   push:
-    branches: [main]
+    branches: [main, custom]
     paths: ["src/**", "Cargo.toml", "Cargo.lock", "build.rs", "packaging/linux/**", ".github/workflows/linux.yml"]
   # every pull request is built and its packages checked (no path filter, so the
   # required check always reports)
@@ -19,7 +19,7 @@ jobs:
     # the oldest supported Ubuntu keeps the binary compatible with older glibc
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: System libraries
         run: |
@@ -40,7 +40,7 @@ jobs:
         id: pkg
         run: |
           version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
-          name="StreamTube-${version}-linux-x86_64"
+          name="StreamTubeMod-${version}-linux-x86_64"
           mkdir -p "dist/$name"
           cp target/release/streamtube "dist/$name/"
           strip "dist/$name/streamtube"
@@ -78,9 +78,9 @@ jobs:
 
           common=(
             -s dir -C "$root" -n streamtube -v "$pkgver" -a x86_64
-            --license MIT --url "https://github.com/Avaneesh-Inamdar/Stream-Tube-Desktop"
-            --maintainer "Stream Tube <noreply@github.com>"
-            --description "Stream Tube - a fast native YouTube client with SponsorBlock, DeArrow and Return YouTube Dislike"
+            --license MIT --url "https://github.com/Kuan2vn/Stream-Tube-Mod"
+            --maintainer "Kuan2vn <noreply@github.com>"
+            --description "Stream Tube Mod - community fork of Stream Tube with Home playlists/mixes, multi-account, guest mode, system fonts, HiDPI captions and Vietnamese fixes"
             --category video
             --after-install packaging/linux/postinst.sh --after-remove packaging/linux/postinst.sh
           )
@@ -199,7 +199,7 @@ jobs:
           # plays video on any distribution without installing anything
           sudo apt-get install -y --no-install-recommends file desktop-file-utils appstream
           version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
-          out="dist/StreamTube-${version}-x86_64.AppImage"
+          out="dist/StreamTubeMod-${version}-x86_64.AppImage"
           wget -q -O linuxdeploy https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
           chmod +x linuxdeploy
 

@@ -5,7 +5,7 @@ name: Release
 # for each file. Publishing the draft is left to a maintainer; once published,
 # immutable releases keep the files from being changed.
 #
-# Start it by pushing a version tag (git tag v1.0.4 && git push origin v1.0.4)
+# Start it by pushing a version tag (git tag v1.0.4-mod.1 && git push origin v1.0.4-mod.1)
 # or from the Actions tab, choosing the tag under "Use workflow from".
 
 on:
@@ -27,7 +27,7 @@ jobs:
       tag: ${{ steps.v.outputs.tag }}
       version: ${{ steps.v.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Tag matches Cargo.toml
         id: v
@@ -89,7 +89,7 @@ jobs:
           VERSION: ${{ needs.check.outputs.version }}
         run: |
           pre=()
-          case "$VERSION" in *-*) pre=(--prerelease) ;; esac
+          case "$VERSION" in *-alpha*|*-beta*|*-rc*) pre=(--prerelease) ;; esac
           if state=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null); then
             if [ "$state" != "true" ]; then
               echo "::error::release $TAG is already published; its files can't be replaced"
@@ -99,7 +99,7 @@ jobs:
             gh release upload "$TAG" dist/* --clobber
           else
             gh release create "$TAG" dist/* --draft --verify-tag "${pre[@]}" \
-              --title "Stream Tube $VERSION" --generate-notes
+              --title "Stream Tube Mod $VERSION" --generate-notes
           fi
 
           {
