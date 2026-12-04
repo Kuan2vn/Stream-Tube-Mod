@@ -350,14 +350,15 @@ fn parse_video_renderer(r: &Value) -> Option<VideoItem> {
         .and_then(Value::as_str)
         .map(str::to_string);
     let mut duration_text = opt_text(r.get("lengthText"));
+    let mut ov = Vec::new();
+    find_all(r, "thumbnailOverlayTimeStatusRenderer", &mut ov);
+    let overlay_live = ov.iter().any(|o| o.get("style").and_then(Value::as_str) == Some("LIVE"));
     if duration_text.is_none() {
-        // overlay time status
-        let mut ov = Vec::new();
-        find_all(r, "thumbnailOverlayTimeStatusRenderer", &mut ov);
         duration_text = ov.first().and_then(|o| opt_text(o.get("text")));
     }
     let badges = r.get("badges").map(|b| b.to_string()).unwrap_or_default();
-    let is_live = badges.contains("LIVE_NOW")
+    let is_live = overlay_live
+        || badges.contains("LIVE_NOW")
         || badges.contains("\"LIVE\"")
         || duration_text.as_deref().map(|d| d.eq_ignore_ascii_case("live")).unwrap_or(false);
     let is_upcoming = r.get("upcomingEventData").is_some();
@@ -457,11 +458,27 @@ fn parse_lockup(l: &Value) -> Option<Item> {
     let thumbnail = images.and_then(best_thumb);
     // badges (duration / LIVE / "N videos")
     let mut badge_texts = Vec::new();
+    let mut badge_live = false;
+    let mut badge_upcoming = false;
     if let Some(t) = thumb_vm {
         let mut found = Vec::new();
         find_all(t, "thumbnailBadgeViewModel", &mut found);
         for b in found {
-            if let Some(tx) = b.get("text").and_then(Value::as_str) {
+            let style = b.get("badgeStyle").and_then(Value::as_str).unwrap_or("");
+            let icon_name = b.pointer("/icon/sources/0/clientResource/imageName").and_then(Value::as_str).unwrap_or("");
+            let tx = b.get("text").and_then(Value::as_str);
+            if style == "THUMBNAIL_OVERLAY_BADGE_STYLE_LIVE"
+                || icon_name == "LIVE"
+                || tx.is_some_and(|s| s.eq_ignore_ascii_case("live"))
+            {
+                badge_live = true;
+            }
+            if style == "THUMBNAIL_OVERLAY_BADGE_STYLE_UPCOMING"
+                || tx.is_some_and(|s| s.eq_ignore_ascii_case("upcoming"))
+            {
+                badge_upcoming = true;
+            }
+            if let Some(tx) = tx {
                 badge_texts.push(tx.to_string());
             }
         }
@@ -471,13 +488,17 @@ fn parse_lockup(l: &Value) -> Option<Item> {
     let mut channel_id = None;
     let mut views = None;
     let mut published = None;
-    let mut others = Vec::new();
+    let mut others: Vec<(usize, usize, String)> = Vec::new();
+    let mut row_count = 0usize;
     if let Some(rows) = meta
         .pointer("/metadata/contentMetadataViewModel/metadataRows")
         .and_then(Value::as_array)
     {
-        for row in rows {
-            for part in row.get("metadataParts").and_then(Value::as_array).into_iter().flatten() {
+        row_count = rows.len();
+        for (row_idx, row) in rows.iter().enumerate() {
+            let parts = row.get("metadataParts").and_then(Value::as_array);
+            let part_count = parts.map(|p| p.len()).unwrap_or(0);
+            for part in parts.into_iter().flatten() {
                 let Some(tx) = part.pointer("/text/content").and_then(Value::as_str) else { continue };
                 let tx = tx.trim().to_string();
                 if tx.is_empty() {
@@ -490,12 +511,22 @@ fn parse_lockup(l: &Value) -> Option<Item> {
                 if let Some(b) = browse.filter(|b| b.starts_with("UC")) {
                     channel_name = Some(tx);
                     channel_id = Some(b.to_string());
-                } else if low.contains("view") || low.contains("watching") || low.contains("waiting") {
+                } else if low.contains("view")
+                    || low.contains("watching")
+                    || low.contains("waiting")
+                    || low.contains("lượt xem")
+                    || low.contains("người đang xem")
+                    || low.contains("đang chờ")
+                {
                     views = Some(tx);
-                } else if low.contains("ago") || low.contains("streamed") || low.contains("premiere") || low.contains("scheduled") {
+                } else if low.contains("ago")
+                    || low.contains("streamed")
+                    || low.contains("premiere")
+                    || low.contains("scheduled")
+                {
                     published = Some(tx);
                 } else {
-                    others.push(tx);
+                    others.push((row_idx, part_count, tx));
                 }
             }
         }
@@ -519,9 +550,6 @@ fn parse_lockup(l: &Value) -> Option<Item> {
             .find(|b| b.starts_with("UC"))
             .map(str::to_string);
     }
-    if channel_name.is_none() {
-        channel_name = others.first().cloned();
-    }
     let is_collection = l.pointer("/contentImage/collectionThumbnailViewModel").is_some();
     let watch_ep = find(l, "watchEndpoint");
     let watch_pl = watch_ep.and_then(|w| w.get("playlistId")).and_then(Value::as_str);
@@ -540,18 +568,49 @@ fn parse_lockup(l: &Value) -> Option<Item> {
     match effective_ctype {
         "LOCKUP_CONTENT_TYPE_VIDEO" | "LOCKUP_CONTENT_TYPE_MUSIC" | "LOCKUP_CONTENT_TYPE_SHORT" => {
             let is_short = ctype == "LOCKUP_CONTENT_TYPE_SHORT";
-            let is_live = badge_texts.iter().any(|b| b.eq_ignore_ascii_case("live"));
-            let is_upcoming = badge_texts.iter().any(|b| b.eq_ignore_ascii_case("upcoming"));
-            let duration_text = badge_texts.iter().find(|b| parse_duration(b).is_some()).cloned();
-            let published = published.or_else(|| others.iter().find(|o| parse_relative_time(o).is_some()).cloned());
+            let is_live = badge_live;
+            let is_upcoming = badge_upcoming;
+            let duration_text = if is_live {
+                None
+            } else {
+                badge_texts.iter().find(|b| parse_duration(b).is_some()).cloned()
+            };
+            if channel_name.is_none() && row_count >= 2 {
+                // On multi-row Home/Search lockups, row 0 is the channel name even if it
+                // starts with a digit+letter like "7dnight" (which would otherwise match
+                // compact relative-time parsing).
+                channel_name = others
+                    .iter()
+                    .find(|(row_idx, _, _)| *row_idx == 0)
+                    .map(|(_, _, o)| o.clone());
+            }
+            let published = published.or_else(|| {
+                others
+                    .iter()
+                    .filter(|(_, _, o)| Some(o) != channel_name.as_ref())
+                    .find(|(_, _, o)| parse_relative_time(o).is_some())
+                    .map(|(_, _, o)| o.clone())
+            });
+            if channel_name.is_none() {
+                // On Channel Videos/Live tabs there is only one metadata row (`[views, date]`,
+                // no channel name); avoid stealing localized view counts as `channel_name`.
+                channel_name = others
+                    .iter()
+                    .find(|(_, part_count, o)| {
+                        Some(o) != published.as_ref()
+                            && *part_count == 1
+                            && !o.chars().next().is_some_and(|c| c.is_ascii_digit())
+                    })
+                    .map(|(_, _, o)| o.clone());
+            }
             let views = views.or_else(|| {
                 // compact form "1B" with PLAY_ARROW icon, or another language: no "views" word;
                 // pick the numeric-ish part that isn't the date or the channel
                 others
                     .iter()
-                    .filter(|o| Some(*o) != published.as_ref() && Some(*o) != channel_name.as_ref())
-                    .find(|o| o.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false))
-                    .cloned()
+                    .filter(|(_, _, o)| Some(o) != published.as_ref() && Some(o) != channel_name.as_ref())
+                    .find(|(_, _, o)| o.chars().next().is_some_and(|c| c.is_ascii_digit()))
+                    .map(|(_, _, o)| o.clone())
             });
             let views = views.map(|v| {
                 if v.chars().all(|c| c.is_ascii_digit() || c == '.' || c == ',' || "KMB".contains(c)) {
@@ -587,6 +646,9 @@ fn parse_lockup(l: &Value) -> Option<Item> {
         | "LOCKUP_CONTENT_TYPE_SHOW"
         | "LOCKUP_CONTENT_TYPE_MIX"
         | "LOCKUP_CONTENT_TYPE_RADIO" => {
+            if channel_name.is_none() {
+                channel_name = others.first().map(|(_, _, o)| o.clone());
+            }
             let playlist_id = watch_pl
                 .filter(|p| p.starts_with("RD") || is_video_id(&id))
                 .map(str::to_string)
@@ -2475,6 +2537,120 @@ mod channel_tab_tests {
         );
         assert_eq!(super::mix_seed_video_id("RDMM"), None);
         assert_eq!(super::mix_seed_video_id("PL12345678901"), None);
+    }
+
+    #[test]
+    fn vietnamese_live_lockup_sets_is_live_and_views() {
+        let page = collect_items(&json!({
+            "lockupViewModel": {
+                "contentId": "4t4AQ15yj1M",
+                "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+                "contentImage": {
+                    "thumbnailViewModel": {
+                        "overlays": [{
+                            "thumbnailBottomOverlayViewModel": {
+                                "badges": [{
+                                    "thumbnailBadgeViewModel": {
+                                        "icon": { "sources": [{ "clientResource": { "imageName": "LIVE" } }] },
+                                        "text": "TRỰC TIẾP",
+                                        "badgeStyle": "THUMBNAIL_OVERLAY_BADGE_STYLE_LIVE"
+                                    }
+                                }]
+                            }
+                        }]
+                    }
+                },
+                "metadata": {
+                    "lockupMetadataViewModel": {
+                        "title": { "content": "lofi hip hop radio" },
+                        "metadata": {
+                            "contentMetadataViewModel": {
+                                "metadataRows": [
+                                    { "metadataParts": [{ "text": { "content": "Lofi Girl" } }] },
+                                    { "metadataParts": [{ "text": { "content": "5,1 N người đang xem" } }] }
+                                ]
+                            }
+                        }
+                    }
+                }
+            }
+        }));
+        let [Item::Video(v)] = page.items.as_slice() else { panic!("expected video lockup") };
+        assert!(v.is_live);
+        assert_eq!(v.channel_name, "Lofi Girl");
+        assert_eq!(v.views_text.as_deref(), Some("5,1 N người đang xem"));
+    }
+
+    #[test]
+    fn vietnamese_channel_video_lockup_preserves_views() {
+        let page = collect_items(&json!({
+            "lockupViewModel": {
+                "contentId": "abc12345678",
+                "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+                "contentImage": {
+                    "thumbnailViewModel": {
+                        "overlays": [{
+                            "thumbnailBottomOverlayViewModel": {
+                                "badges": [{ "thumbnailBadgeViewModel": { "text": "11:49" } }]
+                            }
+                        }]
+                    }
+                },
+                "metadata": {
+                    "lockupMetadataViewModel": {
+                        "title": { "content": "Channel Video" },
+                        "metadata": {
+                            "contentMetadataViewModel": {
+                                "metadataRows": [
+                                    {
+                                        "metadataParts": [
+                                            { "text": { "content": "9,1 N lượt xem" } },
+                                            { "text": { "content": "15 giờ trước" } }
+                                        ]
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                }
+            }
+        }));
+        let [Item::Video(v)] = page.items.as_slice() else { panic!("expected channel video") };
+        assert_eq!(v.views_text.as_deref(), Some("9,1 N lượt xem"));
+        assert_eq!(v.published_text.as_deref(), Some("15 giờ trước"));
+        assert!(v.channel_name.is_empty());
+    }
+
+    #[test]
+    fn numeric_channel_name_on_home_lockup_stays_channel_name() {
+        let page = collect_items(&json!({
+            "lockupViewModel": {
+                "contentId": "def12345678",
+                "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+                "metadata": {
+                    "lockupMetadataViewModel": {
+                        "title": { "content": "Track 8" },
+                        "metadata": {
+                            "contentMetadataViewModel": {
+                                "metadataRows": [
+                                    { "metadataParts": [{ "text": { "content": "7dnight" } }] },
+                                    {
+                                        "metadataParts": [
+                                            { "text": { "content": "285 N" } },
+                                            { "text": { "content": "2 tuần trước" } }
+                                        ]
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                }
+            }
+        }));
+        let [Item::Video(v)] = page.items.as_slice() else { panic!("expected home video") };
+        assert_eq!(v.channel_name, "7dnight");
+        assert_eq!(v.views_text.as_deref(), Some("285 N"));
+        assert_eq!(v.published_text.as_deref(), Some("2 tuần trước"));
     }
 
     #[test]
