@@ -51,6 +51,9 @@ pub struct SettingsPage {
     open_dd: Option<&'static str>,
     dd_closed_at: std::time::Instant,
     search: Entity<InputState>,
+    font_search: Entity<InputState>,
+    /// Sorted unique font family names installed on this OS (cached once).
+    system_fonts: Vec<String>,
     /// SponsorBlock contribution stats for the private ID (None while loading)
     sb_stats: Option<Result<crate::api::services::SbUserInfo, String>>,
     sb_serial: u64,
@@ -119,6 +122,20 @@ impl SettingsPage {
                 cx.notify();
             }
         }));
+        let font_search = cx.new(|cx| InputState::new(window, cx).placeholder(t("Filter fonts (e.g. UVN, UTM, Segoe)...")));
+        subs.push(cx.subscribe_in(&font_search, window, |_, _, ev: &InputEvent, _, cx| {
+            if matches!(ev, InputEvent::Change) {
+                cx.notify();
+            }
+        }));
+        let mut system_fonts: Vec<String> = cx
+            .text_system()
+            .all_font_names()
+            .into_iter()
+            .filter(|f| !f.is_empty() && !f.starts_with('.') && !f.starts_with('@'))
+            .collect();
+        system_fonts.sort_by_key(|a| a.to_lowercase());
+        system_fonts.dedup();
         let mut page = Self {
             section: Section::General,
             scroll: ScrollHandle::new(),
@@ -130,6 +147,8 @@ impl SettingsPage {
             open_dd: None,
             dd_closed_at: std::time::Instant::now() - std::time::Duration::from_secs(5),
             search,
+            font_search,
+            system_fonts,
             sb_stats: None,
             sb_serial: 0,
             _subs: subs,
@@ -212,7 +231,10 @@ thread_local! {
     static QUERY: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
 }
 
-use crate::player::controller::{CAPTION_COLORS, CAPTION_EDGES, CAPTION_FONTS, CAPTION_OPACITIES as OPACITIES, CAPTION_SIZES};
+use crate::player::controller::{
+    CAPTION_BORDER_SIZES, CAPTION_COLORS, CAPTION_FONTS, CAPTION_OPACITIES as OPACITIES,
+    CAPTION_SHADOW_OFFSETS, CAPTION_SIZES, caption_font_label,
+};
 
 /// How captions will look with the current settings, over a stand-in for video.
 fn caption_preview(s: &Settings) -> AnyElement {
@@ -221,15 +243,43 @@ fn caption_preview(s: &Settings) -> AnyElement {
         c.a = pct.min(100) as f32 / 100.0;
         c
     };
-    let text = div()
-        .px_2()
-        .py_0p5()
-        .font_family(crate::player::controller::caption_font(&s.caption_font))
-        // the player's caption size is for a 720p frame; this box is about a third of that
-        .text_size(px(s.caption_size as f32 * 0.45))
-        .text_color(rgba(s.caption_color, s.caption_opacity))
-        .when(s.caption_background, |d| d.bg(rgba(s.caption_bg_color, s.caption_bg_opacity)))
-        .child(t("Captions look like this"));
+    let font = crate::player::controller::caption_font(&s.caption_font);
+    let size = px(s.caption_size as f32 * 0.45);
+    let sample = t("Captions look like this");
+    let make_layer = |color: Hsla| {
+        div()
+            .px_2()
+            .py_0p5()
+            .font_family(font.clone())
+            .text_size(size)
+            .when(s.caption_bold, |d| d.font_weight(FontWeight::BOLD))
+            .when(s.caption_italic, |d| d.italic())
+            .text_color(color)
+            .child(sample)
+    };
+    let show_outline = s.caption_outline && s.caption_border_size > 0.05;
+    let show_shadow = s.caption_shadow && s.caption_shadow_offset > 0.05;
+    let b_px = (s.caption_border_size * 0.55).clamp(0.5, 3.0);
+    let sh_px = (s.caption_shadow_offset * 0.75).clamp(0.5, 4.0);
+    let mut stack = div()
+        .relative()
+        .rounded(px(4.0))
+        .when(s.caption_background, |d| d.bg(rgba(s.caption_bg_color, s.caption_bg_opacity)));
+    if show_shadow {
+        let sh = rgba(s.caption_shadow_color, s.caption_shadow_opacity);
+        stack = stack.child(make_layer(sh).absolute().top(px(sh_px)).left(px(sh_px)));
+    }
+    if show_outline {
+        let bc = rgba(s.caption_border_color, s.caption_border_opacity);
+        let diag = b_px * 0.707;
+        for (dx, dy) in [
+            (-b_px, 0.0), (b_px, 0.0), (0.0, -b_px), (0.0, b_px),
+            (-diag, -diag), (diag, -diag), (-diag, diag), (diag, diag),
+        ] {
+            stack = stack.child(make_layer(bc).absolute().top(px(dy)).left(px(dx)));
+        }
+    }
+    let text: AnyElement = stack.child(make_layer(rgba(s.caption_color, s.caption_opacity)).relative()).into_any_element();
     div()
         .w(px(320.))
         .h(px(90.))
@@ -542,6 +592,155 @@ impl SettingsPage {
         self.select(id, label, 280., items, set, cx)
     }
 
+    /// Searchable dropdown for picking any installed system font (UVN, UTM, Segoe, etc.).
+    fn font_picker(&self, id: &'static str, cur: &str, is_app_font: bool, set: fn(&mut Settings, String), cx: &mut Context<Self>) -> AnyElement {
+        let p = pal(cx);
+        let open = self.open_dd == Some(id);
+        let label = if is_app_font {
+            if cur.trim().is_empty() { t("System default").to_string() } else { cur.to_string() }
+        } else {
+            caption_font_label(cur)
+        };
+        let width = 280.0f32;
+        let mut el = div().relative().flex_none().w(px(width)).child(
+            div()
+                .id(id)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .px_3()
+                .h_9()
+                .rounded_lg()
+                .border_1()
+                .border_color(if open { p.accent } else { p.border })
+                .bg(p.bg)
+                .cursor_pointer()
+                .hover(move |s| s.bg(p.hover))
+                .child(div().flex_1().min_w_0().truncate().text_sm().text_color(p.text).child(label))
+                .child(icon(if open { "chevron-up" } else { "chevron-down" }).size_4().text_color(p.text2))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    let just_closed = this.dd_closed_at.elapsed() < std::time::Duration::from_millis(300);
+                    let opening = !(this.open_dd == Some(id) || just_closed);
+                    this.open_dd = if opening { Some(id) } else { None };
+                    if opening {
+                        this.font_search.update(cx, |i, cx| i.set_value("", window, cx));
+                    }
+                    cx.notify();
+                })),
+        );
+        if open {
+            let q = self.font_search.read(cx).value().trim().to_lowercase();
+            let mut entries: Vec<(String, String, bool, String)> = Vec::new();
+            if is_app_font {
+                let def_label = t("System default").to_string();
+                if q.is_empty() || def_label.to_lowercase().contains(&q) || "default".contains(&q) {
+                    entries.push((def_label, t("Default").to_string(), cur.trim().is_empty(), String::new()));
+                }
+            } else {
+                for &(k, l) in CAPTION_FONTS {
+                    let tl = t(l).to_string();
+                    if q.is_empty() || tl.to_lowercase().contains(&q) || k.contains(&q) {
+                        entries.push((tl, t("Preset").to_string(), cur == k, k.to_string()));
+                    }
+                }
+            }
+            let matching_sys: Vec<&String> = self
+                .system_fonts
+                .iter()
+                .filter(|f| q.is_empty() || f.to_lowercase().contains(&q))
+                .collect();
+            let total_matching = matching_sys.len();
+            const MAX_SHOW: usize = 80;
+            for f in matching_sys.into_iter().take(MAX_SHOW) {
+                entries.push((f.clone(), String::new(), cur == f.as_str(), f.clone()));
+            }
+            let mut list = div()
+                .id(SharedString::from(format!("{id}-list")))
+                .occlude()
+                .flex()
+                .flex_col()
+                .max_h(px(380f32.min(f32::from(cx.global::<crate::ui::app::UiState>().viewport.height) * 0.55 - 48.).max(160.)))
+                .overflow_y_scroll()
+                .py_1()
+                .rounded_lg()
+                .bg(p.surface2)
+                .border_1()
+                .border_color(p.border)
+                .shadow_lg()
+                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                    this.open_dd = None;
+                    this.dd_closed_at = std::time::Instant::now();
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .px_2()
+                        .py_1p5()
+                        .border_b_1()
+                        .border_color(p.border)
+                        .child(
+                            div()
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .bg(p.bg)
+                                .border_1()
+                                .border_color(p.border)
+                                .child(Input::new(&self.font_search).appearance(false)),
+                        ),
+                );
+            for (i, (name, detail, active, val)) in entries.into_iter().enumerate() {
+                list = list.child(
+                    div()
+                        .id(SharedString::from(format!("{id}-fopt{i}")))
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .px_3()
+                        .py_1p5()
+                        .cursor_pointer()
+                        .text_sm()
+                        .text_color(p.text)
+                        .when(active, |d| d.bg(p.hover).font_weight(FontWeight::MEDIUM))
+                        .hover(move |s| s.bg(p.hover))
+                        .child(div().w_4().child(if active { icon("check").size_4().text_color(p.accent).into_any_element() } else { div().into_any_element() }))
+                        .child(div().flex_1().min_w_0().truncate().child(name))
+                        .when(!detail.is_empty(), |d| d.child(div().text_xs().text_color(p.text2).child(detail)))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            let val = val.clone();
+                            store::update_settings(|s| set(s, val));
+                            this.open_dd = None;
+                            after_change(id, window, cx);
+                            cx.notify();
+                        })),
+                );
+            }
+            if total_matching > MAX_SHOW {
+                list = list.child(
+                    div()
+                        .px_3()
+                        .py_1p5()
+                        .text_xs()
+                        .text_color(p.text2)
+                        .child(format!("Showing {MAX_SHOW} of {total_matching} fonts — type above to filter")),
+                );
+            }
+            let list = list.with_animation(
+                SharedString::from(format!("{id}-in")),
+                Animation::new(std::time::Duration::from_millis(140)).with_easing(ease_out_quint()),
+                |d, t| d.opacity(t).mt(px((1. - t) * -6.)),
+            );
+            el = el.child(
+                div().absolute().top_0().left_0().w_full().child(
+                    deferred(anchored().child(div().w(px(width)).pt(px(40.)).child(nested_scroll(SharedString::from(format!("{id}-wrap")), list))))
+                        .with_priority(5),
+                ),
+            );
+        }
+        el.into_any_element()
+    }
+
     fn premium(&self, cx: &mut Context<Self>) -> Div {
         let s = store::settings_snapshot();
         let p = pal(cx);
@@ -631,15 +830,92 @@ impl SettingsPage {
 
     fn general(&self, cx: &mut Context<Self>) -> Div {
         let s = store::settings_snapshot();
-        let account = crate::api::auth::account().filter(|_| crate::api::auth::signed_in());
-        let account_ctl = if account.is_some() {
-            pill("acct-out", Some("log-out"), "Sign out", cx).on_click(|_, _, cx| crate::ui::app::sign_out(cx))
+        let saved_accounts = crate::api::auth::saved_accounts();
+        let is_guest = crate::api::auth::is_guest();
+        let account_ctl = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(
+                pill(
+                    "acct-guest",
+                    Some(if is_guest { "eye" } else { "eye-off" }),
+                    if is_guest { "Exit Guest" } else { "Guest mode" },
+                    cx,
+                )
+                .on_click(|_, _, cx| crate::ui::app::toggle_guest(cx)),
+            )
+            .child(
+                pill("acct-add", Some("user-plus"), if saved_accounts.is_empty() { "Sign in" } else { "Add account" }, cx)
+                    .on_click(|_, window, cx| crate::ui::app::open_sign_in(window, cx)),
+            );
+        let account_desc = if is_guest {
+            "Guest / Incognito mode is active (browsing signed out, watch & search history paused)".to_string()
+        } else if let Some((_, acc, _)) = saved_accounts.iter().find(|(_, _, active)| *active) {
+            match &acc.handle {
+                Some(h) => format!("Active: {} ({})", acc.name, h),
+                None => format!("Active: {}", acc.name),
+            }
         } else {
-            pill("acct-in", Some("circle-user"), "Sign in", cx).on_click(|_, window, cx| crate::ui::app::open_sign_in(window, cx))
+            t("Personal recommendations, subscriptions, likes and history").into()
         };
-        let account_desc = account.map(|a| a.name).unwrap_or_else(|| t("Personal recommendations, subscriptions, likes and history").into());
-        card(cx)
-            .child(row_text(t("YouTube account"), &account_desc, account_ctl, cx))
+        let mut c = card(cx)
+            .child(row_text(t("YouTube accounts"), &account_desc, account_ctl, cx));
+        if !saved_accounts.is_empty() {
+            let p = pal(cx);
+            let mut acct_list = div().flex().flex_col().gap_1p5().w_full();
+            for (idx, acc, active) in saved_accounts {
+                let title = match &acc.handle {
+                    Some(h) => format!("{}  ·  {}", acc.name, h),
+                    None => acc.name.clone(),
+                };
+                acct_list = acct_list.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .px_3()
+                        .py_2()
+                        .rounded_lg()
+                        .bg(p.bg)
+                        .border_1()
+                        .border_color(if active { p.accent } else { p.border })
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .min_w_0()
+                                .child(crate::ui::avatar(acc.avatar.as_deref(), px(24.), &acc.name, cx))
+                                .child(div().text_sm().text_color(p.text).truncate().child(title)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .gap_2()
+                                .when(!active, |d| {
+                                    d.child(
+                                        pill(SharedString::from(format!("acct-sw-{idx}")), Some("users"), "Switch", cx)
+                                            .on_click(move |_, _, cx| crate::ui::app::switch_account(idx, cx)),
+                                    )
+                                })
+                                .when(active, |d| {
+                                    d.child(div().px_2().py_0p5().rounded_full().bg(p.accent).text_xs().text_color(white()).child(t("Active")))
+                                })
+                                .child(
+                                    pill(SharedString::from(format!("acct-rm-{idx}")), Some("x"), "Remove", cx)
+                                        .on_click(move |_, _, cx| crate::ui::app::remove_account(idx, cx)),
+                                ),
+                        ),
+                );
+            }
+            c = c.child(stacked_row("Saved accounts", "Switch accounts anytime without signing out previous ones", acct_list, cx));
+        }
+        c
             .child({
                 let (desc, ctl) = match crate::api::web::account_name().filter(|_| crate::api::web::connected()) {
                     Some(name) => (
@@ -664,6 +940,12 @@ impl SettingsPage {
                 cx,
             ))
             .child(row("Theme", "", self.choice("theme", &[("dark".to_string(), "Dark"), ("light".to_string(), "Light"), ("system".to_string(), "System")], s.theme.clone(), |s, v| s.theme = v, cx), cx))
+            .child(row(
+                "Interface font",
+                "Use any font installed on your computer (including UVN, UTM, etc.)",
+                self.font_picker("app-font", &s.app_font, true, |s, v| s.app_font = v, cx),
+                cx,
+            ))
             .child(row("Accent color", "Switches, highlights, progress and the seek bar", accent_swatches(s.accent, cx), cx))
             .child(row("Start page", "", self.choice("start", &[("home".to_string(), "Home"), ("subscriptions".to_string(), "Subscriptions"), ("history".to_string(), "History")], s.start_page.clone(), |s, v| s.start_page = v, cx), cx))
             .child(row(
@@ -771,30 +1053,65 @@ impl SettingsPage {
             .child(row("Caption size", "", self.choice("capsize", CAPTION_SIZES, s.caption_size, |s, v| s.caption_size = v, cx), cx))
             .child(row(
                 "Caption font",
-                "",
-                self.choice("capfont", &CAPTION_FONTS.iter().map(|&(v, l)| (v.to_string(), l)).collect::<Vec<_>>(), s.caption_font.clone(), |s, v| s.caption_font = v, cx),
+                "Presets or any font installed on your computer (UVN, UTM, etc.)",
+                self.font_picker("capfont", &s.caption_font, false, |s, v| s.caption_font = v, cx),
                 cx,
             ))
+            .child(row("Caption bold", "", switch("capbold", s.caption_bold, |s, v| s.caption_bold = v, cx), cx))
+            .child(row("Caption italic", "", switch("capitalic", s.caption_italic, |s, v| s.caption_italic = v, cx), cx))
             .child(row("Caption color", "", self.choice("capcolor", CAPTION_COLORS, s.caption_color, |s, v| s.caption_color = v, cx), cx))
             .child(row("Caption opacity", "", self.choice("capop", OPACITIES, s.caption_opacity, |s, v| s.caption_opacity = v, cx), cx))
-            .child(row("Caption background", "", switch("capbg", s.caption_background, |s, v| s.caption_background = v, cx), cx))
+            .child(row(
+                "Caption background",
+                "Solid box behind subtitles",
+                switch("capbg", s.caption_background, |s, on| s.caption_background = on, cx),
+                cx,
+            ))
             .when(s.caption_background, |d| {
                 d.child(row("Background color", "", self.choice("capbgc", CAPTION_COLORS, s.caption_bg_color, |s, v| s.caption_bg_color = v, cx), cx))
                     .child(row("Background opacity", "", self.choice("capbgo", OPACITIES, s.caption_bg_opacity, |s, v| s.caption_bg_opacity = v, cx), cx))
             })
-            .when(!s.caption_background, |d| {
-                d.child(row(
-                    "Character edge",
-                    "Around the text when there's no background",
-                    self.choice(
-                        "capedge",
-                        &CAPTION_EDGES.iter().map(|&(v, l)| (v.to_string(), l)).collect::<Vec<_>>(),
-                        s.caption_edge.clone(),
-                        |s, v| s.caption_edge = v,
-                        cx,
-                    ),
+            .child(row(
+                "Caption outline",
+                "Draw a border around subtitle letters",
+                switch(
+                    "capoutline",
+                    s.caption_outline,
+                    |s, on| {
+                        s.caption_outline = on;
+                        if on && s.caption_border_size < 0.5 {
+                            s.caption_border_size = 2.5;
+                        }
+                    },
                     cx,
-                ))
+                ),
+                cx,
+            ))
+            .when(s.caption_outline, |d| {
+                d.child(row("Outline thickness", "", self.choice("capbsize", CAPTION_BORDER_SIZES, s.caption_border_size, |s, v| s.caption_border_size = v, cx), cx))
+                    .child(row("Outline color", "", self.choice("capbcol", CAPTION_COLORS, s.caption_border_color, |s, v| s.caption_border_color = v, cx), cx))
+                    .child(row("Outline opacity", "", self.choice("capbop", OPACITIES, s.caption_border_opacity, |s, v| s.caption_border_opacity = v, cx), cx))
+            })
+            .child(row(
+                "Caption drop shadow",
+                "Draw a drop shadow behind subtitle letters",
+                switch(
+                    "capshadow",
+                    s.caption_shadow,
+                    |s, on| {
+                        s.caption_shadow = on;
+                        if on && s.caption_shadow_offset < 0.5 {
+                            s.caption_shadow_offset = 2.0;
+                        }
+                    },
+                    cx,
+                ),
+                cx,
+            ))
+            .when(s.caption_shadow, |d| {
+                d.child(row("Shadow offset", "", self.choice("capsoff", CAPTION_SHADOW_OFFSETS, s.caption_shadow_offset, |s, v| s.caption_shadow_offset = v, cx), cx))
+                    .child(row("Shadow color", "", self.choice("capscol", CAPTION_COLORS, s.caption_shadow_color, |s, v| s.caption_shadow_color = v, cx), cx))
+                    .child(row("Shadow opacity", "", self.choice("capsop", OPACITIES, s.caption_shadow_opacity, |s, v| s.caption_shadow_opacity = v, cx), cx))
             })
             .child(row("Preview", "", caption_preview(&s), cx))
             .child(row("Hide controls after", "", self.choice("hide", &[(1500u64, "1.5s"), (2500, "2.5s"), (4000, "4s"), (8000, "8s")], s.controls_hide_ms, |s, v| s.controls_hide_ms = v, cx), cx))

@@ -534,6 +534,62 @@ pub fn sign_out(cx: &mut App) {
     toast(cx, t("Signed out"));
     if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
         app.update(cx, |a, cx| {
+            a.yt_playlists = None;
+            a.reload_page = true;
+            cx.notify();
+        });
+    }
+}
+
+pub fn switch_account(index: usize, cx: &mut App) {
+    let Some(acc) = crate::api::auth::switch_account(index) else {
+        return;
+    };
+    super::history::refresh_current(cx, false);
+    toast(cx, tf!("Switched to {0}", acc.name));
+    if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
+        app.update(cx, |a, cx| {
+            a.yt_playlists = None;
+            a.reload_page = true;
+            cx.notify();
+        });
+    }
+    cx.spawn(async move |cx| {
+        let _ = blocking(auth::sync_subscriptions).await;
+        let _ = cx.update(|cx| cx.refresh_windows());
+    })
+    .detach();
+}
+
+pub fn remove_account(index: usize, cx: &mut App) {
+    let removed = crate::api::auth::remove_account(index);
+    super::history::refresh_current(cx, false);
+    if let Some(acc) = removed {
+        toast(cx, tf!("Removed {0}", acc.name));
+    }
+    if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
+        app.update(cx, |a, cx| {
+            a.yt_playlists = None;
+            a.reload_page = true;
+            cx.notify();
+        });
+    }
+}
+
+pub fn toggle_guest(cx: &mut App) {
+    let next = !crate::api::auth::is_guest();
+    crate::api::auth::set_guest(next);
+    super::history::refresh_current(cx, false);
+    if next {
+        toast(cx, t("Guest mode enabled (history paused)"));
+    } else if let Some(acc) = crate::api::auth::account() {
+        toast(cx, tf!("Returned to {0}", acc.name));
+    } else {
+        toast(cx, t("Exited guest mode"));
+    }
+    if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
+        app.update(cx, |a, cx| {
+            a.yt_playlists = None;
             a.reload_page = true;
             cx.notify();
         });
@@ -1594,9 +1650,50 @@ impl AppView {
         col.into_any_element()
     }
 
-    /// The account's avatar, or the "Sign in" button (just its icon when `compact`).
+    /// The account's avatar, or the "Sign in" / "Guest" button (just its icon when `compact`).
     fn account_button(&mut self, compact: bool, cx: &mut Context<Self>) -> AnyElement {
         let p = pal(cx);
+        if crate::api::auth::is_guest() {
+            return div()
+                .id("guest-mode")
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .h_9()
+                .when(compact, |d| d.w_9())
+                .when(!compact, |d| d.px_3())
+                .ml_2()
+                .rounded_full()
+                .border_1()
+                .border_color(p.accent)
+                .bg(p.surface)
+                .text_sm()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.text)
+                .cursor_pointer()
+                .hover(move |s| s.bg(p.hover))
+                .child(icon("eye-off").size_4().text_color(p.accent))
+                .when(!compact, |d| d.child(t("Guest")))
+                .when(compact, |d| d.tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new(t("Guest")).build(window, cx)))
+                .on_click(|ev, window, cx| {
+                    let mut items = vec![
+                        MenuItem::new("eye", t("Exit Guest mode"), |_, cx| toggle_guest(cx)),
+                    ];
+                    for (idx, acc, _) in crate::api::auth::saved_accounts() {
+                        let label = match &acc.handle {
+                            Some(h) => format!("{} ({})", acc.name, h),
+                            None => acc.name.clone(),
+                        };
+                        items.push(MenuItem::new("users", label, move |_, cx| switch_account(idx, cx)));
+                    }
+                    items.push(MenuItem::new("user-plus", t("Add account"), |window, cx| open_sign_in(window, cx)));
+                    items.push(MenuItem::new("settings", t("Settings"), |window, cx| navigate(Route::Settings, window, cx)));
+                    open_menu(ev.position(), items, window, cx);
+                })
+                .into_any_element();
+        }
         if !crate::api::auth::signed_in() {
             return div()
                 .id("sign-in")
@@ -1620,7 +1717,19 @@ impl AppView {
                 .child(icon("circle-user").size_5().text_color(p.link))
                 .when(!compact, |d| d.child(t("Sign in")))
                 .when(compact, |d| d.tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new(t("Sign in")).build(window, cx)))
-                .on_click(cx.listener(|this, _, _, cx| this.start_sign_in(cx)))
+                .on_click(|ev, window, cx| {
+                    let mut items = Vec::new();
+                    for (idx, acc, _) in crate::api::auth::saved_accounts() {
+                        let label = match &acc.handle {
+                            Some(h) => format!("{} ({})", acc.name, h),
+                            None => acc.name.clone(),
+                        };
+                        items.push(MenuItem::new("users", label, move |_, cx| switch_account(idx, cx)));
+                    }
+                    items.push(MenuItem::new("user-plus", t("Add account"), |window, cx| open_sign_in(window, cx)));
+                    items.push(MenuItem::new("eye-off", t("Guest mode (Incognito)"), |_, cx| toggle_guest(cx)));
+                    open_menu(ev.position(), items, window, cx);
+                })
                 .into_any_element();
         }
         let acc = crate::api::auth::account().unwrap_or_default();
@@ -1642,7 +1751,7 @@ impl AppView {
                     None => acc.name.clone(),
                 };
                 let handle = acc.handle.clone();
-                let items = vec![
+                let mut items = vec![
                     MenuItem::new("circle-user", label, |_, _| {}),
                     MenuItem::new("square-user", t("Your channel"), move |_, cx| {
                         let Some(h) = handle.clone() else {
@@ -1682,14 +1791,20 @@ impl AppView {
                         })
                         .detach();
                     }),
-                    MenuItem::new("users", t("Switch account"), |_, cx| {
-                        sign_out(cx);
-                        if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
-                            app.update(cx, |a, cx| a.start_sign_in(cx));
-                        }
-                    }),
-                    MenuItem::new("log-out", t("Sign out"), |_, cx| sign_out(cx)),
                 ];
+                for (idx, other, is_active) in crate::api::auth::saved_accounts() {
+                    if is_active {
+                        continue;
+                    }
+                    let other_label = match &other.handle {
+                        Some(h) => format!("{} ({})", other.name, h),
+                        None => other.name.clone(),
+                    };
+                    items.push(MenuItem::new("users", format!("Switch: {other_label}"), move |_, cx| switch_account(idx, cx)));
+                }
+                items.push(MenuItem::new("user-plus", t("Add account"), |window, cx| open_sign_in(window, cx)));
+                items.push(MenuItem::new("eye-off", t("Guest mode (Incognito)"), |_, cx| toggle_guest(cx)));
+                items.push(MenuItem::new("log-out", t("Sign out"), |_, cx| sign_out(cx)));
                 open_menu(ev.position(), items, window, cx);
             })
             .into_any_element()
@@ -4126,6 +4241,12 @@ impl Render for AppView {
             ui.tab_bar_open = tab_bar_open;
             ui.drawer_open = drawer_open;
         }
+        let app_font = store::settings_snapshot().app_font.clone();
+        let root_font: SharedString = if app_font.trim().is_empty() {
+            ".SystemUIFont".into()
+        } else {
+            app_font.into()
+        };
         let fullscreen = ui.fullscreen && (is_watch || is_shorts);
         let mut root = div()
             .image_cache(self.images.clone())
@@ -4138,7 +4259,7 @@ impl Render for AppView {
             .flex_col()
             .bg(p.bg)
             .text_color(p.text)
-            .font_family(".SystemUIFont")
+            .font_family(root_font)
             .capture_key_down(cx.listener(Self::capture_fullscreen_escape))
             .on_key_down(cx.listener(Self::on_key))
             .on_key_up(cx.listener(Self::on_key_up))

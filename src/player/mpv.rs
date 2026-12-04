@@ -615,6 +615,7 @@ impl Mpv {
                                     }
                                     _ => {}
                                 }
+                                let val = val.or_else(|| (name == "sub-text").then(|| PropValue::Str(String::new())));
                                 if let Some(v) = val {
                                     ev_cb(MpvEvent::Prop(name, v));
                                 }
