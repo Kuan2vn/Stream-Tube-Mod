@@ -534,6 +534,50 @@ pub fn sign_out(cx: &mut App) {
     toast(cx, t("Signed out"));
     if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
         app.update(cx, |a, cx| {
+            a.yt_playlists = None;
+            a.yt_playlist_session = None;
+            a.reload_page = true;
+            cx.notify();
+        });
+    }
+}
+
+pub fn switch_account(index: usize, cx: &mut App) {
+    if crate::incognito::active() {
+        if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
+            app.update(cx, |a, cx| a.set_incognito_mode(false, cx));
+        }
+    }
+    let Some(acc) = crate::api::auth::switch_account(index) else {
+        return;
+    };
+    super::history::refresh_current(cx, false);
+    toast(cx, tf!("Switched to {0}", acc.name));
+    if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
+        app.update(cx, |a, cx| {
+            a.yt_playlists = None;
+            a.yt_playlist_session = None;
+            a.reload_page = true;
+            cx.notify();
+        });
+    }
+    cx.spawn(async move |cx| {
+        let _ = blocking(auth::sync_subscriptions).await;
+        let _ = cx.update(|cx| cx.refresh_windows());
+    })
+    .detach();
+}
+
+pub fn remove_account(index: usize, cx: &mut App) {
+    let removed = crate::api::auth::remove_account(index);
+    super::history::refresh_current(cx, false);
+    if let Some(acc) = removed {
+        toast(cx, tf!("Removed {0}", acc.name));
+    }
+    if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
+        app.update(cx, |a, cx| {
+            a.yt_playlists = None;
+            a.yt_playlist_session = None;
             a.reload_page = true;
             cx.notify();
         });
@@ -1685,11 +1729,19 @@ impl AppView {
                 .hover(move |s| s.bg(p.hover))
                 .child(icon("incognito").size_5().text_color(p.text))
                 .on_click(|ev, window, cx| {
-                    let items = vec![
+                    let mut items = vec![
                         MenuItem::new("incognito", t("You're incognito"), |_, _| {}),
-                        MenuItem::new("settings", t("Settings"), |window, cx| navigate(Route::Settings, window, cx)),
-                        MenuItem::new("incognito", t("Turn off Incognito"), |_, cx| set_incognito(false, cx)),
                     ];
+                    for (idx, acc, _) in crate::api::auth::saved_accounts() {
+                        let label = match &acc.handle {
+                            Some(h) => format!("{} ({})", acc.name, h),
+                            None => acc.name.clone(),
+                        };
+                        items.push(MenuItem::new("users", label, move |_, cx| switch_account(idx, cx)));
+                    }
+                    items.push(MenuItem::new("user-plus", t("Add account"), |window, cx| open_sign_in(window, cx)));
+                    items.push(MenuItem::new("settings", t("Settings"), |window, cx| navigate(Route::Settings, window, cx)));
+                    items.push(MenuItem::new("incognito", t("Turn off Incognito"), |_, cx| set_incognito(false, cx)));
                     open_menu(ev.position(), items, window, cx);
                 })
                 .into_any_element();
@@ -1717,7 +1769,21 @@ impl AppView {
                 .child(icon("circle-user").size_5().text_color(p.link))
                 .when(!compact, |d| d.child(t("Sign in")))
                 .when(compact, |d| d.tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new(t("Sign in")).build(window, cx)))
-                .on_click(cx.listener(|this, _, _, cx| this.start_sign_in(cx)))
+                .on_click(|ev, window, cx| {
+                    let saved = crate::api::auth::saved_accounts();
+                    let has_saved = !saved.is_empty();
+                    let mut items = Vec::new();
+                    for (idx, acc, _) in saved {
+                        let label = match &acc.handle {
+                            Some(h) => format!("{} ({})", acc.name, h),
+                            None => acc.name.clone(),
+                        };
+                        items.push(MenuItem::new("users", label, move |_, cx| switch_account(idx, cx)));
+                    }
+                    items.push(MenuItem::new("user-plus", if has_saved { t("Add account") } else { t("Sign in") }, |window, cx| open_sign_in(window, cx)));
+                    items.push(MenuItem::new("incognito", t("Turn on Incognito"), |_, cx| set_incognito(true, cx)));
+                    open_menu(ev.position(), items, window, cx);
+                })
                 .into_any_element();
         }
         let acc = crate::api::auth::account().unwrap_or_default();
@@ -1739,7 +1805,7 @@ impl AppView {
                     None => acc.name.clone(),
                 };
                 let handle = acc.handle.clone();
-                let items = vec![
+                let mut items = vec![
                     MenuItem::new("circle-user", label, |_, _| {}),
                     MenuItem::new("square-user", t("Your channel"), move |_, cx| {
                         let Some(h) = handle.clone() else {
@@ -1780,14 +1846,19 @@ impl AppView {
                         .detach();
                     }),
                     MenuItem::new("incognito", t("Turn on Incognito"), |_, cx| set_incognito(true, cx)),
-                    MenuItem::new("users", t("Switch account"), |_, cx| {
-                        sign_out(cx);
-                        if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
-                            app.update(cx, |a, cx| a.start_sign_in(cx));
-                        }
-                    }),
-                    MenuItem::new("log-out", t("Sign out"), |_, cx| sign_out(cx)),
                 ];
+                for (idx, other, is_active) in crate::api::auth::saved_accounts() {
+                    if is_active {
+                        continue;
+                    }
+                    let other_label = match &other.handle {
+                        Some(h) => format!("{} ({})", other.name, h),
+                        None => other.name.clone(),
+                    };
+                    items.push(MenuItem::new("users", format!("{}: {other_label}", t("Switch")), move |_, cx| switch_account(idx, cx)));
+                }
+                items.push(MenuItem::new("user-plus", t("Add account"), |window, cx| open_sign_in(window, cx)));
+                items.push(MenuItem::new("log-out", t("Sign out"), |_, cx| sign_out(cx)));
                 open_menu(ev.position(), items, window, cx);
             })
             .into_any_element()
@@ -4242,6 +4313,12 @@ impl Render for AppView {
             ui.tab_bar_open = tab_bar_open;
             ui.drawer_open = drawer_open;
         }
+        let app_font = store::settings_snapshot().app_font.clone();
+        let root_font: SharedString = if app_font.trim().is_empty() {
+            ".SystemUIFont".into()
+        } else {
+            app_font.into()
+        };
         let fullscreen = ui.fullscreen && (is_watch || is_shorts);
         let mut root = div()
             .image_cache(self.images.clone())
@@ -4254,7 +4331,7 @@ impl Render for AppView {
             .flex_col()
             .bg(p.bg)
             .text_color(p.text)
-            .font_family(".SystemUIFont")
+            .font_family(root_font)
             .capture_key_down(cx.listener(Self::capture_fullscreen_escape))
             .on_key_down(cx.listener(Self::on_key))
             .on_key_up(cx.listener(Self::on_key_up))

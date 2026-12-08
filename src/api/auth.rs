@@ -72,6 +72,7 @@ fn sign_in_url(user_code: &str) -> Url {
 struct AccountStore {
     accounts: Vec<Stored>,
     active: Option<usize>,
+    #[allow(dead_code)]
     #[serde(default, skip_serializing)]
     guest: bool,
 }

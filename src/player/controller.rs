@@ -104,6 +104,8 @@ pub struct Player {
     /// when the ambient colour last changed (see `MpvEvent::Frame`)
     ambient_at: std::time::Instant,
     pub caption: Option<usize>,
+    /// Current subtitle text from mpv (`sub-text`), rendered crisply in GPUI at native HiDPI
+    pub sub_text: String,
     pub queue: Vec<VideoItem>,
     pub queue_pos: Option<usize>,
     /// Playlist or Mix ID associated with the current queue (prevents unrelated queues from sticking).
@@ -322,6 +324,7 @@ impl Player {
             muted_by_sb: false,
             ambient_at: std::time::Instant::now(),
             caption: None,
+            sub_text: String::new(),
             queue: Vec::new(),
             queue_pos: None,
             queue_playlist_id: None,
@@ -495,6 +498,7 @@ impl Player {
             ("sub-font-size", "42"),
             ("sub-border-size", "2.5"),
             ("sub-auto", "no"),
+            ("sub-visibility", "no"),
             ("osd-level", "0"),
             // software render path: convert colors only, never scale on the CPU
             ("zimg-fast", "yes"),
@@ -768,6 +772,7 @@ impl Player {
                     ("mute", PropValue::Flag(m)) if !self.muted_by_sb => self.muted = m,
                     ("dwidth", PropValue::Double(w)) => self.video_size.0 = w,
                     ("dheight", PropValue::Double(h)) => self.video_size.1 = h,
+                    ("sub-text", PropValue::Str(t)) => self.sub_text = t,
                     _ => {}
                 }
                 if !quiet {
@@ -1234,6 +1239,7 @@ impl Player {
         self.auto_crop = Default::default();
         self.channel_id = video.channel_id.clone();
         self.audio_track = None;
+        self.sub_text.clear();
         if let Some(old) = self.frame.take() {
             cx.drop_image(old, None);
         }
@@ -1581,30 +1587,9 @@ impl Player {
     /// Applies caption styling settings to mpv (see [`caption_font`] and [`mpv_color`]).
     fn apply_caption_style(&self) {
         let Some(mpv) = &self.mpv else { return };
-        let s = store::settings_snapshot();
-        mpv.set("sub-font-size", &s.caption_size.to_string());
-        mpv.set("sub-font", caption_font(&s.caption_font));
-        mpv.set("sub-bold", "no");
-        mpv.set("sub-margin-y", &self.caption_margin.get().to_string());
-        mpv.set("sub-color", &mpv_color(s.caption_color, s.caption_opacity));
-        if s.caption_background {
-            mpv.set("sub-border-style", "background-box");
-            mpv.set("sub-back-color", &mpv_color(s.caption_bg_color, s.caption_bg_opacity));
-            mpv.set("sub-border-size", "2");
-            mpv.set("sub-shadow-offset", "0");
-        } else {
-            mpv.set("sub-border-style", "outline-and-shadow");
-            mpv.set("sub-border-color", "#FF000000");
-            mpv.set("sub-shadow-color", "#80000000");
-            let (border, shadow) = match s.caption_edge.as_str() {
-                "outline" => ("2.5", "0"),
-                "shadow" => ("0", "2"),
-                "none" => ("0", "0"),
-                _ => ("2.5", "1"),
-            };
-            mpv.set("sub-border-size", border);
-            mpv.set("sub-shadow-offset", shadow);
-        }
+        // Subtitles are drawn directly in GPUI at native window HiDPI using mpv's `sub-text`
+        // so text is never blurred or upscaled inside mpv's software video buffer.
+        mpv.set("sub-visibility", "no");
     }
 
     /// Re-applies the caption look after a caption setting changed.
@@ -1645,6 +1630,7 @@ impl Player {
 
     fn apply_caption(&mut self) {
         self.apply_caption_style();
+        self.sub_text.clear();
         let (Some(mpv), Some(info)) = (&self.mpv, &self.streams) else { return };
         let _ = mpv.command(&["sub-remove"]);
         if let Some(c) = self.caption.and_then(|i| info.captions.get(i)) {
@@ -2232,6 +2218,7 @@ impl Player {
         }
         self.video = None;
         self.streams = None;
+        self.sub_text.clear();
         self.loading = false;
         self.autoplay_next = None;
         self.played_before.clear();
@@ -2661,27 +2648,39 @@ pub const CAPTION_COLORS: &[(u32, &str)] = &[
     (0x000000, "Black"),
 ];
 pub const CAPTION_OPACITIES: &[(u32, &str)] = &[(25, "25%"), (50, "50%"), (75, "75%"), (100, "100%")];
+#[allow(dead_code)]
 pub const CAPTION_EDGES: &[(&str, &str)] = &[("outline-shadow", "Outline and shadow"), ("outline", "Outline"), ("shadow", "Drop shadow"), ("none", "None")];
+pub const CAPTION_BORDER_SIZES: &[(f32, &str)] = &[(1.0, "1.0"), (2.0, "2.0"), (2.5, "2.5"), (3.5, "3.5"), (5.0, "5.0")];
+pub const CAPTION_SHADOW_OFFSETS: &[(f32, &str)] = &[(1.0, "1.0"), (2.0, "2.0"), (3.0, "3.0"), (4.0, "4.0")];
+#[allow(dead_code)]
+pub const CAPTION_BLURS: &[(f32, &str)] = &[(0.0, "0.0"), (0.5, "0.5"), (1.0, "1.0"), (2.0, "2.0"), (4.0, "4.0")];
 
-pub fn caption_font(key: &str) -> &'static str {
-    if cfg!(windows) {
-        match key {
-            "serif" => "Georgia",
-            "mono" => "Consolas",
-            "casual" => "Comic Sans MS",
-            _ => "Segoe UI",
-        }
-    } else {
-        match key {
-            "serif" => "DejaVu Serif",
-            "mono" => "DejaVu Sans Mono",
-            "casual" => "Comic Neue",
-            _ => "DejaVu Sans",
-        }
+pub fn caption_font(key: &str) -> String {
+    let trimmed = key.trim();
+    if trimmed.is_empty() || trimmed == "sans" {
+        return if cfg!(windows) { "Segoe UI" } else { "DejaVu Sans" }.to_string();
+    }
+    match trimmed {
+        "serif" => if cfg!(windows) { "Georgia" } else { "DejaVu Serif" }.to_string(),
+        "mono" => if cfg!(windows) { "Consolas" } else { "DejaVu Sans Mono" }.to_string(),
+        "casual" => if cfg!(windows) { "Comic Sans MS" } else { "Comic Neue" }.to_string(),
+        custom => custom.to_string(),
     }
 }
 
+pub fn caption_font_label(key: &str) -> String {
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        return crate::i18n::t("Sans-serif").to_string();
+    }
+    if let Some((_, label)) = CAPTION_FONTS.iter().find(|(k, _)| *k == trimmed) {
+        return crate::i18n::t(label).to_string();
+    }
+    trimmed.to_string()
+}
+
 /// 0xRRGGBB plus an opacity in percent, as mpv's "#AARRGGBB".
+#[allow(dead_code)]
 pub fn mpv_color(rgb: u32, opacity: u32) -> String {
     let a = (opacity.min(100) * 255 + 50) / 100;
     format!("#{a:02X}{:06X}", rgb & 0xFFFFFF)
@@ -2732,6 +2731,14 @@ mod caption_tests {
         assert_eq!(super::mpv_color(0xFFFF00, 100), "#FFFFFF00");
         assert_eq!(super::mpv_color(0x000000, 75), "#BF000000");
         assert_eq!(super::mpv_color(0x123456, 0), "#00123456");
+    }
+
+    #[::core::prelude::v1::test]
+    fn custom_system_caption_fonts_pass_through_verbatim() {
+        assert_eq!(super::caption_font("UTM Avo"), "UTM Avo");
+        assert_eq!(super::caption_font("UVN Sach Vo"), "UVN Sach Vo");
+        assert_eq!(super::caption_font_label("UTM Avo"), "UTM Avo");
+        assert_eq!(super::caption_font("serif"), if cfg!(windows) { "Georgia" } else { "DejaVu Serif" });
     }
 
     #[::core::prelude::v1::test]

@@ -108,11 +108,56 @@ impl AppLanguage {
     }
 
     fn translate(self, source: &str) -> &str {
-        self.catalog()
-            .and_then(|catalog| catalog.messages().get(source))
-            .map(String::as_str)
-            .unwrap_or(source)
+        if let Some(found) = self.catalog().and_then(|catalog| catalog.messages().get(source)) {
+            return found.as_str();
+        }
+        if self == Self::Vietnamese {
+            if let Some(extra) = vi_custom_extra(source) {
+                return extra;
+            }
+        }
+        source
     }
+}
+
+/// Vietnamese translations for custom mod UI labels (kept separate so `vi.json`
+/// stays 1:1 with upstream's catalog keys for clean rebases).
+fn vi_custom_extra(source: &str) -> Option<&'static str> {
+    Some(match source {
+        "Play Mix" => "Phát danh sách tổng hợp (Mix)",
+        "Switch back to video (A)" => "Chuyển lại chế độ video (A)",
+        "Returned to {0}" => "Đã quay lại tài khoản {0}",
+        "Switched to {0}" => "Đã chuyển sang {0}",
+        "Removed {0}" => "Đã xóa {0}",
+        "Add account" => "Thêm tài khoản",
+        "YouTube accounts" => "Tài khoản YouTube",
+        "Saved accounts" => "Tài khoản đã lưu",
+        "Switch accounts anytime without signing out previous ones" => "Chuyển đổi tài khoản bất cứ lúc nào mà không đăng xuất tài khoản cũ",
+        "Switch" => "Chuyển",
+        "Active" => "Đang dùng",
+        "System default" => "Mặc định hệ thống",
+        "Preset" => "Có sẵn",
+        "Interface font" => "Phông chữ giao diện",
+        "Use any font installed on your computer (including UVN, UTM, etc.)" => "Dùng bất kỳ phông chữ nào đã cài trên máy (kể cả UVN, UTM...)",
+        "Presets or any font installed on your computer (UVN, UTM, etc.)" => "Phông có sẵn hoặc bất kỳ phông chữ nào đã cài trên máy (UVN, UTM...)",
+        "Caption bold" => "Phụ đề in đậm",
+        "Bold" => "In đậm",
+        "Caption italic" => "Phụ đề in nghiêng",
+        "Italic" => "In nghiêng",
+        "Solid box behind subtitles" => "Khung nền đặc sau phụ đề",
+        "Caption outline" => "Viền chữ phụ đề",
+        "Draw a border around subtitle letters" => "Vẽ viền bao quanh từng chữ phụ đề",
+        "Outline thickness" => "Độ dày viền",
+        "Outline color" => "Màu viền",
+        "Outline opacity" => "Độ mờ viền",
+        "Caption drop shadow" => "Đổ bóng chữ phụ đề",
+        "Draw a drop shadow behind subtitle letters" => "Vẽ bóng đổ phía sau chữ phụ đề",
+        "Shadow offset" => "Độ lệch đổ bóng",
+        "Shadow color" => "Màu đổ bóng",
+        "Shadow opacity" => "Độ mờ đổ bóng",
+        "Filter fonts (e.g. UVN, UTM, Segoe)..." => "Lọc phông chữ (vd: UVN, UTM, Segoe)...",
+        _ => return None,
+    })
 }
 
 struct Catalog {
