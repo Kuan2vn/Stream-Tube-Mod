@@ -1,23 +1,23 @@
-; Stream Tube installer (Inno Setup 6)
-; Build:  ISCC.exe /DAppVersion=1.0.6 installer\streamtube.iss
+; Stream Tube Mod installer (Inno Setup 6)
+; Build:  ISCC.exe /DAppVersion=1.0.6-mod.1 installer\streamtube.iss
 ; Needs a release build in target\release and libmpv-2.dll in third_party\mpv.
 
 #ifndef AppVersion
-  #define AppVersion "1.0.6"
+  #define AppVersion "1.0.6-mod.1"
 #endif
-#define AppName "Stream Tube"
+#define AppName "Stream Tube Mod"
 #define AppExe "streamtube.exe"
 #define Root ".."
 
 [Setup]
-AppId={{6F1D7C1E-5B7A-4C1D-9A55-2E7A0C3B9F41}
+AppId={{B8E2F4A1-9C3D-4E7B-A12F-8D6E5C4B3A21}
 AppName={#AppName}
 AppVersion={#AppVersion}
 AppVerName={#AppName} {#AppVersion}
-AppPublisher=Avaneesh Inamdar
-AppPublisherURL=https://github.com/Avaneesh-Inamdar/Stream-Tube-Desktop
-AppSupportURL=https://github.com/Avaneesh-Inamdar/Stream-Tube-Desktop/issues
-AppUpdatesURL=https://github.com/Avaneesh-Inamdar/Stream-Tube-Desktop/releases
+AppPublisher=Kuan2vn (Mod of Stream Tube by Avaneesh Inamdar)
+AppPublisherURL=https://github.com/Kuan2vn/Stream-Tube-Mod
+AppSupportURL=https://github.com/Kuan2vn/Stream-Tube-Mod/issues
+AppUpdatesURL=https://github.com/Kuan2vn/Stream-Tube-Mod/releases
 ; per-user install: no admin prompt, and the in-app updater can replace files
 PrivilegesRequired=lowest
 DefaultDirName={localappdata}\Programs\{#AppName}
@@ -25,7 +25,7 @@ DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
 DisableDirPage=auto
 OutputDir={#Root}\dist
-OutputBaseFilename=StreamTube-{#AppVersion}-setup
+OutputBaseFilename=StreamTubeMod-{#AppVersion}-setup
 SetupIconFile={#Root}\assets\streamtube.ico
 UninstallDisplayIcon={app}\{#AppExe}
 UninstallDisplayName={#AppName}
