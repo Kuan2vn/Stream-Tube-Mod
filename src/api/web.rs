@@ -294,12 +294,22 @@ impl HistorySession {
     }
 }
 
-/// Regular videos of a page, without the Shorts shelf (its items carry no channel or length).
+/// Home page items from youtube.com: videos + playlists/mixes in exact web order.
 fn long_videos(p: crate::api::types::Page) -> crate::api::types::Page {
     use crate::api::types::Item;
-    let mut seen = std::collections::HashSet::new();
+    let hide_shorts = crate::store::settings_snapshot().hide_shorts;
+    let mut seen_videos = std::collections::HashSet::new();
+    let mut seen_playlists = std::collections::HashSet::new();
     crate::api::types::Page {
-        items: p.items.into_iter().filter(|i| matches!(i, Item::Video(v) if !v.is_short && !v.channel_name.is_empty() && seen.insert(v.id.clone()))).collect(),
+        items: p
+            .items
+            .into_iter()
+            .filter(|i| match i {
+                Item::Video(v) => (!hide_shorts || !v.is_short) && (!v.channel_name.is_empty() || v.is_short) && seen_videos.insert(v.id.clone()),
+                Item::Playlist(pl) => !pl.id.is_empty() && !pl.title.is_empty() && seen_playlists.insert(pl.id.clone()),
+                _ => false,
+            })
+            .collect(),
         continuation: p.continuation,
     }
 }

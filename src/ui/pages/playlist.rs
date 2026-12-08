@@ -360,10 +360,11 @@ impl PlaylistPage {
             self.load_serial += 1;
             self.loading_more = false;
         }
+        let list = if shuffle { None } else { Some(self.playlist_param()) };
         player(cx).update(cx, |p, cx| {
             p.set_playlist_queue(q, idx, continuation, authed, shuffle, cx);
+            p.queue_playlist_id = list.clone();
         });
-        let list = if shuffle { None } else { Some(self.playlist_param()) };
         navigate(Route::Watch { id: first, playlist: list, start: None }, window, cx);
     }
 }
