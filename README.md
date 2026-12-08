@@ -29,8 +29,10 @@
 
 Everything from upstream [Stream Tube v1.0.6](https://github.com/Avaneesh-Inamdar/Stream-Tube-Desktop/releases/tag/v1.0.6) is included (Incognito mode, volume normalization, audio-stream fallback for silent HLS videos, mini-player progress seeking, Prefer AV1 fix, Windows browser sign-in fix, live chat browser fallback, minimize 1-minute decode recovery, whole-row Home grid fill, remove watched videos from queue, delete installer after update, duplicate caption label fix, portable mode, Members-only filtering, FreeTube import, MP4 download, built-in `vi.json`), plus these additions:
 
-### 1. Playlists & YouTube Mixes on Home/Watch + Web-Faithful Order
+### 1. Personalized Web "Up next", Playlists & YouTube Mixes + Web-Faithful Order
 - Shows **Playlists and YouTube Mixes (`RD...`)** directly in the Home feed (both TV OAuth and connected Web session clients), instead of filtering Home down to single videos only.
+- Uses your connected **Browser session** (or **TV OAuth** fallback when only TV sign-in is active) for Watch page **"Up next" recommendations** and continuations, matching youtube.com's personalized queue and filter chips (*All / From channel / Related*) without extra bloat.
+- Adds a one-click **Mix** button right beside Share/Download/Save on the Watch page to launch any track's related `RD...` Mix queue immediately.
 - Resolves dynamic `RD...` mixes via Innertube `next` so clicking a **Mix** on Home or Watch Related opens straight into the player with its generated queue ready (no empty `0 video` playlist screen).
 - Preserves YouTube's natural Home feed ordering (no random chunk shuffling) and auto-loads enough items on the first screen.
 
@@ -92,7 +94,7 @@ Download the latest release from the [Releases page](https://github.com/Kuan2vn/
 Every release asset is built publicly on GitHub Actions by [`.github/workflows/release.yml`](.github/workflows/release.yml) with `SHA256SUMS.txt` and signed Sigstore build provenance attestations:
 
 ```sh
-gh attestation verify StreamTubeMod-1.0.6-mod.1-setup.exe --repo Kuan2vn/Stream-Tube-Mod
+gh attestation verify StreamTubeMod-1.0.6-mod.2-setup.exe --repo Kuan2vn/Stream-Tube-Mod
 ```
 
 ## Building from Source
@@ -110,7 +112,7 @@ cargo build --release --locked
 The binary is built at `target\release\streamtube.exe`. To build the Windows installer with [Inno Setup 6](https://jrsoftware.org/isinfo.php):
 
 ```powershell
-ISCC.exe /DAppVersion=1.0.6-mod.1 installer\streamtube.iss
+ISCC.exe /DAppVersion=1.0.6-mod.2 installer\streamtube.iss
 ```
 
 ### Keeping Up with Upstream

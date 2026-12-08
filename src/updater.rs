@@ -360,6 +360,7 @@ mod tests {
         assert!(is_newer("v0.2.0-alpha", "0.1.0"));
         assert!(is_newer("v1.0.4-mod.1", "1.0.3-mod.2"));
         assert!(is_newer("v1.0.6-mod.1", "1.0.4-mod.1"));
+        assert!(is_newer("v1.0.6-mod.2", "1.0.6-mod.1"));
         assert!(!is_newer("v0.1.0-alpha", "0.1.0-alpha"));
         assert!(!is_newer("v0.1.0-alpha", "0.1.0"));
     }
@@ -370,14 +371,14 @@ mod tests {
         let asset = |name: &str, url: &str| {
             serde_json::json!({ "name": name, "browser_download_url": url, "size": 5, "digest": format!("sha256:{}", "AB".repeat(32)) })
         };
-        let good = format!("StreamTubeMod-1.0.6-mod.1-{ext}");
-        let ok = pick_asset(&[asset(&good, &format!("https://github.com/{}/releases/download/v1.0.6-mod.1/{good}", super::REPO))]).unwrap();
+        let good = format!("StreamTubeMod-1.0.6-mod.2-{ext}");
+        let ok = pick_asset(&[asset(&good, &format!("https://github.com/{}/releases/download/v1.0.6-mod.2/{good}", super::REPO))]).unwrap();
         assert_eq!(ok.sha256.as_deref(), Some("ab".repeat(32).as_str()));
         // another repository, or a name that is a path
-        assert!(pick_asset(&[asset(&good, &format!("https://github.com/someone/else/releases/download/v1.0.6-mod.1/{good}"))]).is_none());
-        assert!(pick_asset(&[asset(&format!("..\\{good}"), &format!("https://github.com/{}/releases/download/v1.0.6-mod.1/x", super::REPO))]).is_none());
+        assert!(pick_asset(&[asset(&good, &format!("https://github.com/someone/else/releases/download/v1.0.6-mod.2/{good}"))]).is_none());
+        assert!(pick_asset(&[asset(&format!("..\\{good}"), &format!("https://github.com/{}/releases/download/v1.0.6-mod.2/x", super::REPO))]).is_none());
         // names that only share a prefix must not match
-        assert!(pick_asset(&[asset(&good, &format!("https://github.com/{}-fork/releases/download/v1.0.6-mod.1/{good}", super::REPO))]).is_none());
-        assert!(pick_asset(&[asset(&good, &format!("https://github.com/Kuan2vnX/Stream-Tube-Mod/releases/download/v1.0.6-mod.1/{good}"))]).is_none());
+        assert!(pick_asset(&[asset(&good, &format!("https://github.com/{}-fork/releases/download/v1.0.6-mod.2/{good}", super::REPO))]).is_none());
+        assert!(pick_asset(&[asset(&good, &format!("https://github.com/Kuan2vnX/Stream-Tube-Mod/releases/download/v1.0.6-mod.2/{good}"))]).is_none());
     }
 }
