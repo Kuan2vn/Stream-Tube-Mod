@@ -628,11 +628,11 @@ fn videos_only(page: Page) -> Page {
     }
 }
 
-/// Videos + Playlists/Mixes for the Home feed, deduplicated, with channel avatars filled in.
-fn home_items(page: Page) -> Page {
+/// Deduplicates Video & Playlist/Mix items and fills `published_ts` without avatar network lookups.
+fn dedup_home_items(page: Page) -> Page {
     let mut seen_videos = std::collections::HashSet::new();
     let mut seen_playlists = std::collections::HashSet::new();
-    let mut page = Page {
+    Page {
         items: page
             .items
             .into_iter()
@@ -650,9 +650,38 @@ fn home_items(page: Page) -> Page {
             })
             .collect(),
         continuation: page.continuation,
-    };
+    }
+}
+
+/// Videos + Playlists/Mixes for the Home feed, deduplicated, with channel avatars filled in.
+fn home_items(page: Page) -> Page {
+    let mut page = dedup_home_items(page);
     fill_avatars(&mut page);
     page
+}
+
+/// Parses personalized TV `next` pivot recommendations (`Videos` + `Playlists/Mixes`) without
+/// network avatar lookups, skipping `current_video_id`.
+pub(crate) fn parse_tv_next_related(r: &Value, current_video_id: &str) -> Page {
+    let pivot = r.pointer("/contents/singleColumnWatchNextResults/pivot").unwrap_or(r);
+    let mut page = dedup_home_items(collect_items(pivot));
+    page.items.retain(|i| !matches!(i, Item::Video(v) if v.id == current_video_id));
+    page
+}
+
+/// Personalized related videos/mixes for a video via TV OAuth `next` (used when browser cookies
+/// are not connected so Watch page "Up next" stays personalized to the signed-in account).
+pub fn related_for_video(video_id: &str) -> Result<Page> {
+    let r = tv_call("next", json!({ "videoId": video_id }))?;
+    let mut page = parse_tv_next_related(&r, video_id);
+    fill_avatars(&mut page);
+    Ok(page)
+}
+
+/// Loads more TV OAuth `next` related items using a continuation token.
+pub fn related_continue(token: &str) -> Result<Page> {
+    let r = tv_call("next", json!({ "continuation": token }))?;
+    Ok(home_items(collect_items(&r)))
 }
 
 /// The signed-in user's personal home feed (YouTube's own recommendations, including playlists & mixes).

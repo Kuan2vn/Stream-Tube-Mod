@@ -1396,7 +1396,24 @@ fn description_links(attributed: &Value, text: &str) -> Vec<DescriptionLink> {
 /// still has a next video. (Recommendations use `watch_next`: they want only
 /// YouTube's own related videos.)
 pub fn watch_page(video_id: &str, playlist_id: Option<&str>) -> Result<WatchInfo> {
-    let mut w = watch_next(video_id, playlist_id)?;
+    let mut w = if !super::web::connected() && super::auth::signed_in() {
+        let (next_res, tv_res) = std::thread::scope(|s| {
+            let tv = s.spawn(|| super::auth::related_for_video(video_id));
+            let next = watch_next(video_id, playlist_id);
+            (next, tv.join().ok().and_then(Result::ok))
+        });
+        let mut w = next_res?;
+        if let Some(tv_page) = tv_res
+            && !tv_page.items.is_empty()
+        {
+            w.related = tv_page.items;
+            w.related_continuation = tv_page.continuation.map(|c| format!("tv:{c}"));
+            w.related_chips.clear();
+        }
+        w
+    } else {
+        watch_next(video_id, playlist_id)?
+    };
     if w.related.is_empty() && !w.channel.id.is_empty() {
         if let Ok(uploads) = channel(&w.channel.id, Some(crate::feed::VIDEOS_TAB)) {
             w.related = uploads
@@ -1410,6 +1427,35 @@ pub fn watch_page(video_id: &str, playlist_id: Option<&str>) -> Result<WatchInfo
     Ok(w)
 }
 
+fn parse_related_chips(sr: &Value) -> Vec<(String, String)> {
+    let Some(cloud) = find(sr, "relatedChipCloudRenderer").or_else(|| find(sr, "chipCloudRenderer")) else {
+        return Vec::new();
+    };
+    let mut chips = Vec::new();
+    find_all(cloud, "chipCloudChipRenderer", &mut chips);
+    let out: Vec<(String, String)> = chips
+        .into_iter()
+        .filter_map(|c| {
+            let label = opt_text(c.get("text"))?;
+            let label = label.trim().to_string();
+            if label.is_empty() {
+                return None;
+            }
+            let token = c
+                .pointer("/navigationEndpoint/continuationCommand/token")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            Some((label, token))
+        })
+        .collect();
+    if out.len() >= 2 && out.iter().any(|(_, tok)| !tok.is_empty()) {
+        out
+    } else {
+        Vec::new()
+    }
+}
+
 pub fn watch_next(video_id: &str, playlist_id: Option<&str>) -> Result<WatchInfo> {
     let mut body = json!({ "contentCheckOk": true, "racyCheckOk": true });
     if !video_id.is_empty() {
@@ -1418,9 +1464,20 @@ pub fn watch_next(video_id: &str, playlist_id: Option<&str>) -> Result<WatchInfo
     if let Some(p) = playlist_id {
         body["playlistId"] = json!(p);
     }
-    let r = if playlist_id.is_some() && super::web::connected() {
+    let r = if super::web::connected() {
         match super::web::web_call("next", body.clone()) {
-            Ok(resp) if resp.pointer("/contents/twoColumnWatchNextResults/playlist/playlist").is_some() => resp,
+            Ok(resp)
+                if playlist_id.is_some()
+                    && resp.pointer("/contents/twoColumnWatchNextResults/playlist/playlist").is_some() =>
+            {
+                resp
+            }
+            Ok(resp)
+                if playlist_id.is_none()
+                    && resp.pointer("/contents/twoColumnWatchNextResults").is_some() =>
+            {
+                resp
+            }
             _ => call("next", body)?,
         }
     } else {
@@ -1503,6 +1560,7 @@ pub fn watch_next(video_id: &str, playlist_id: Option<&str>) -> Result<WatchInfo
         let page = collect_items(sr);
         w.related = page.items;
         w.related_continuation = page.continuation;
+        w.related_chips = parse_related_chips(sr);
     }
     // Comments token
     let mut sections = Vec::new();
@@ -1642,8 +1700,30 @@ mod original_title_tests {
 }
 
 pub fn related_continue(token: &str) -> Result<Page> {
-    let r = call("next", json!({ "continuation": token }))?;
-    Ok(collect_items(&r))
+    if let Some(tv_tok) = token.strip_prefix("tv:") {
+        let mut p = super::auth::related_continue(tv_tok)?;
+        p.continuation = p.continuation.map(|c| format!("tv:{c}"));
+        return Ok(p);
+    }
+    let r = if super::web::connected() {
+        match super::web::web_call("next", json!({ "continuation": token })) {
+            Ok(resp) => resp,
+            Err(_) => call("next", json!({ "continuation": token }))?,
+        }
+    } else {
+        call("next", json!({ "continuation": token }))?
+    };
+    let mut page = collect_items(&r);
+    if let Some(cmds) = r.get("onResponseReceivedCommands").and_then(Value::as_array) {
+        for cmd in cmds {
+            for k in ["reloadContinuationItemsCommand", "appendContinuationItemsAction"] {
+                if let Some(items) = cmd.pointer(&format!("/{k}/continuationItems")) {
+                    walk_items(items, &mut page, &mut |_, _| {});
+                }
+            }
+        }
+    }
+    Ok(page)
 }
 
 /// Parses "0:00 Intro" style lines from a description.
@@ -2681,6 +2761,119 @@ mod channel_tab_tests {
         for k in ["featured", "videos", "shorts", "playlists"] {
             assert!(kinds.iter().any(|(_, kind)| kind == k), "no {k} tab in {kinds:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod watch_related_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn related_chips_parse_from_watch_next_secondary_results() {
+        let sr = json!({
+            "secondaryResults": {
+                "results": [
+                    {
+                        "relatedChipCloudRenderer": {
+                            "content": {
+                                "chipCloudRenderer": {
+                                    "chips": [
+                                        {
+                                            "chipCloudChipRenderer": {
+                                                "text": { "simpleText": "All" },
+                                                "isSelected": true
+                                            }
+                                        },
+                                        {
+                                            "chipCloudChipRenderer": {
+                                                "text": { "runs": [{ "text": "From Lofi Girl" }] },
+                                                "navigationEndpoint": {
+                                                    "continuationCommand": { "token": "chip-tok-1" }
+                                                }
+                                            }
+                                        },
+                                        {
+                                            "chipCloudChipRenderer": {
+                                                "text": { "simpleText": "Related" },
+                                                "navigationEndpoint": {
+                                                    "continuationCommand": { "token": "chip-tok-2" }
+                                                }
+                                            }
+                                        }
+                                    ]
+                                }
+                            }
+                        }
+                    }
+                ]
+            }
+        });
+        assert_eq!(
+            parse_related_chips(&sr),
+            vec![
+                ("All".to_string(), String::new()),
+                ("From Lofi Girl".to_string(), "chip-tok-1".to_string()),
+                ("Related".to_string(), "chip-tok-2".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn tv_next_pivot_collects_videos_and_mixes_and_skips_current_video() {
+        let tv_resp = json!({
+            "contents": {
+                "singleColumnWatchNextResults": {
+                    "pivot": {
+                        "sectionListRenderer": {
+                            "contents": [{
+                                "shelfRenderer": {
+                                    "content": {
+                                        "horizontalListRenderer": {
+                                            "items": [
+                                                {
+                                                    "tileRenderer": {
+                                                        "contentId": "currVid00001",
+                                                        "contentType": "TILE_CONTENT_TYPE_VIDEO",
+                                                        "metadata": { "tileMetadataRenderer": { "title": { "simpleText": "Current Video" } } }
+                                                    }
+                                                },
+                                                {
+                                                    "tileRenderer": {
+                                                        "contentId": "nextVid00002",
+                                                        "contentType": "TILE_CONTENT_TYPE_VIDEO",
+                                                        "metadata": {
+                                                            "tileMetadataRenderer": {
+                                                                "title": { "simpleText": "Next Track" },
+                                                                "lines": [{ "lineRenderer": { "items": [{ "lineItemRenderer": { "text": { "simpleText": "Artist" } } }] } }]
+                                                            }
+                                                        }
+                                                    }
+                                                },
+                                                {
+                                                    "tileRenderer": {
+                                                        "contentId": "RDcurrVid00001",
+                                                        "contentType": "TILE_CONTENT_TYPE_PLAYLIST",
+                                                        "onSelectCommand": {
+                                                            "watchEndpoint": { "videoId": "currVid00001", "playlistId": "RDcurrVid00001" }
+                                                        },
+                                                        "metadata": { "tileMetadataRenderer": { "title": { "simpleText": "Mix - Current Video" } } }
+                                                    }
+                                                }
+                                            ]
+                                        }
+                                    }
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        });
+        let page = crate::api::auth::parse_tv_next_related(&tv_resp, "currVid00001");
+        assert_eq!(page.items.len(), 2);
+        assert!(matches!(&page.items[0], Item::Video(v) if v.id == "nextVid00002"));
+        assert!(matches!(&page.items[1], Item::Playlist(p) if p.id == "RDcurrVid00001"));
     }
 }
 

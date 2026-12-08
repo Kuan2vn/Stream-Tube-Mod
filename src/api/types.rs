@@ -93,6 +93,8 @@ pub struct WatchInfo {
     pub heatmap: Vec<(f64, f64, f32)>,
     pub related: Vec<Item>,
     pub related_continuation: Option<String>,
+    /// Filter chips at the top of YouTube web's "Up next" sidebar: `(label, continuation_token)`.
+    pub related_chips: Vec<(String, String)>,
     pub comments_token: Option<String>,
     /// "Top" / "Newest" comment sort tokens (from the comments panel header)
     pub comments_sort: (Option<String>, Option<String>),

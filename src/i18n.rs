@@ -125,6 +125,7 @@ impl AppLanguage {
 fn vi_custom_extra(source: &str) -> Option<&'static str> {
     Some(match source {
         "Play Mix" => "Phát danh sách tổng hợp (Mix)",
+        "Play related Mix playlist" => "Phát danh sách kết hợp (Mix) liên quan",
         "Switch back to video (A)" => "Chuyển lại chế độ video (A)",
         "Returned to {0}" => "Đã quay lại tài khoản {0}",
         "Switched to {0}" => "Đã chuyển sang {0}",

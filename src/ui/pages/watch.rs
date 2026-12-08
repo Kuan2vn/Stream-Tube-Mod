@@ -66,6 +66,11 @@ pub struct WatchPage {
     timed_shown: usize,
     replies: HashMap<String, Load<(Vec<Comment>, Option<String>)>>,
     related_more_loading: bool,
+    related_chip: usize,
+    related_chip_serial: u64,
+    related_chip_loading: bool,
+    related_all: Option<(Vec<Item>, Option<String>)>,
+    related_chip_scroll: ScrollHandle,
     scroll: ScrollHandle,
     local_playlist: Option<(i64, String, Vec<VideoItem>)>,
     /// the queue list; it opens scrolled to the video playing (each video is a
@@ -194,6 +199,11 @@ impl WatchPage {
             timed_shown: 0,
             replies: HashMap::new(),
             related_more_loading: false,
+            related_chip: 0,
+            related_chip_serial: 0,
+            related_chip_loading: false,
+            related_all: None,
+            related_chip_scroll: ScrollHandle::new(),
             scroll: ScrollHandle::new(),
             local_playlist,
             queue_scroll,
@@ -753,15 +763,73 @@ impl WatchPage {
             self.related_more_loading = false;
             return;
         };
+        let chip_serial = self.related_chip_serial;
         cx.spawn(async move |this, cx| {
             let res = blocking(move || innertube::related_continue(&tok)).await;
             let _ = this.update(cx, |this, cx| {
+                if this.related_chip_serial != chip_serial {
+                    return;
+                }
                 this.related_more_loading = false;
                 if let (Ok(p), Some(w)) = (res, this.info.ready_mut()) {
                     w.related.extend(p.items);
                     w.related_continuation = p.continuation;
                 } else if let Some(w) = this.info.ready_mut() {
                     w.related_continuation = None;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn select_related_chip(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if idx == self.related_chip {
+            return;
+        }
+        if self.related_chip == 0 && self.related_all.is_none() {
+            if let Some(w) = self.info.ready() {
+                self.related_all = Some((w.related.clone(), w.related_continuation.clone()));
+            }
+        }
+        self.related_chip = idx;
+        self.related_chip_serial += 1;
+        let serial = self.related_chip_serial;
+        self.related_more_loading = false;
+        if idx == 0 {
+            if let (Some((items, cont)), Some(w)) = (self.related_all.clone(), self.info.ready_mut()) {
+                w.related = items;
+                w.related_continuation = cont;
+                self.related_chip_loading = false;
+                cx.notify();
+                return;
+            }
+        }
+        let Some(tok) = self
+            .info
+            .ready()
+            .and_then(|w| w.related_chips.get(idx))
+            .map(|(_, t)| t.clone())
+            .filter(|t| !t.is_empty())
+        else {
+            self.related_chip_loading = false;
+            cx.notify();
+            return;
+        };
+        self.related_chip_loading = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = blocking(move || innertube::related_continue(&tok)).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.related_chip_serial != serial {
+                    return;
+                }
+                this.related_chip_loading = false;
+                if let (Ok(p), Some(w)) = (res, this.info.ready_mut())
+                    && !p.items.is_empty()
+                {
+                    w.related = p.items;
+                    w.related_continuation = p.continuation;
                 }
                 cx.notify();
             });
@@ -943,6 +1011,21 @@ impl WatchPage {
                             .child(pill("w-share", Some("share-2"), "Share", cx).on_click(move |_, _, cx| {
                                 copy_to_clipboard(format!("https://youtu.be/{share_id}"), cx)
                             }))
+                            .when(!w.is_live && self.playlist_id.as_deref() != Some(format!("RD{}", w.id).as_str()), |d| {
+                                let mix_vid = w.id.clone();
+                                let mix_id = format!("RD{}", w.id);
+                                d.child(
+                                    pill("w-mix", Some("music"), "Mix", cx)
+                                        .tooltip(|window, cx| Tooltip::new(translate("Play related Mix playlist")).build(window, cx))
+                                        .on_click(move |_, window, cx| {
+                                            navigate(
+                                                Route::Watch { id: mix_vid.clone(), playlist: Some(mix_id.clone()), start: None },
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                )
+                            })
                             .child(pill("w-dl", Some("download"), "Download", cx).on_click(move |ev, window, cx| {
                                 open_menu(ev.position(), download_menu_items(&v_dl, ev.position()), window, cx);
                             }))
@@ -1978,6 +2061,25 @@ impl WatchPage {
                         }),
                 ),
         );
+        if !w.related_chips.is_empty() {
+            let mut bar = div()
+                .id("related-chips")
+                .flex()
+                .gap_2()
+                .pb_1()
+                .overflow_x_scroll()
+                .track_scroll(&self.related_chip_scroll);
+            for (i, (label, _)) in w.related_chips.iter().enumerate() {
+                bar = bar.child(
+                    chip(SharedString::from(format!("rc-{i}")), label.clone(), i == self.related_chip, cx)
+                        .on_click(cx.listener(move |this, _, _, cx| this.select_related_chip(i, cx))),
+                );
+            }
+            col = col.child(bar);
+        }
+        if self.related_chip_loading {
+            col = col.child(spinner(cx));
+        }
         let mut shorts = Vec::new();
         for it in &w.related {
             match it {
