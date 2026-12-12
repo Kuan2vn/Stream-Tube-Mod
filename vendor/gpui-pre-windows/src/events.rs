@@ -97,6 +97,7 @@ impl WindowsWindowInner {
             WM_CREATE => self.handle_create_msg(handle),
             WM_MOVE => self.handle_move_msg(handle, lparam),
             WM_SIZE => self.handle_size_msg(wparam, lparam),
+            WM_SIZING => self.handle_sizing_msg(wparam, lparam),
             WM_GETMINMAXINFO => self.handle_get_min_max_info_msg(lparam),
             WM_ENTERSIZEMOVE | WM_ENTERMENULOOP => self.handle_size_move_loop(handle),
             WM_EXITSIZEMOVE | WM_EXITMENULOOP => self.handle_size_move_loop_exit(handle),
@@ -219,6 +220,27 @@ impl WindowsWindowInner {
                 + boarder_offset.height_offset.get();
         }
         Some(0)
+    }
+
+    // Stream Tube patch: keep Picture-in-Picture PopUp windows locked to their
+    // video's aspect ratio regardless of which edge or corner is dragged.
+    fn handle_sizing_msg(&self, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
+        let ratio = self.aspect_ratio?;
+        if lparam.0 == 0 {
+            return None;
+        }
+        let bw = self.state.border_offset.width_offset.get();
+        let bh = self.state.border_offset.height_offset.get();
+        let (min_cw, min_ch) = self.state.min_size.map_or((1, 1), |min_size| {
+            let scale = self.state.scale_factor.get();
+            (
+                (min_size.width.scale(scale).as_f32() as i32).max(1),
+                (min_size.height.scale(scale).as_f32() as i32).max(1),
+            )
+        });
+        let rect = unsafe { &mut *(lparam.0 as *mut RECT) };
+        lock_rect_aspect(wparam.0 as u32, rect, bw, bh, min_cw, min_ch, ratio);
+        Some(1)
     }
 
     fn handle_size_msg(self: &Rc<Self>, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
@@ -1888,5 +1910,138 @@ fn notify_frame_changed(handle: HWND) {
                 | SWP_NOZORDER,
         )
         .log_err();
+    }
+}
+
+fn lock_rect_aspect(edge: u32, rect: &mut RECT, bw: i32, bh: i32, min_cw: i32, min_ch: i32, ratio: f32) {
+    if !ratio.is_finite() || ratio <= 0.0 {
+        return;
+    }
+    let cw = ((rect.right - rect.left) - bw).max(1) as f32;
+    let ch = ((rect.bottom - rect.top) - bh).max(1) as f32;
+    let min_w = (min_cw.max(1) as f32).max(min_ch.max(1) as f32 * ratio);
+    let (new_cw, new_ch) = match edge {
+        WMSZ_LEFT | WMSZ_RIGHT => {
+            let w = cw.max(min_w).round();
+            let h = (w / ratio).round().max(min_ch.max(1) as f32);
+            (w, h)
+        }
+        WMSZ_TOP | WMSZ_BOTTOM => {
+            let h = ch.max(min_w / ratio).round();
+            let w = (h * ratio).round().max(min_cw.max(1) as f32);
+            (w, h)
+        }
+        _ => {
+            let w = ((cw + ch * ratio) * 0.5).max(min_w).round();
+            let h = (w / ratio).round().max(min_ch.max(1) as f32);
+            (w, h)
+        }
+    };
+    let total_w = new_cw as i32 + bw;
+    let total_h = new_ch as i32 + bh;
+    match edge {
+        WMSZ_LEFT => {
+            rect.left = rect.right - total_w;
+            rect.bottom = rect.top + total_h;
+        }
+        WMSZ_RIGHT => {
+            rect.right = rect.left + total_w;
+            rect.bottom = rect.top + total_h;
+        }
+        WMSZ_TOP => {
+            rect.top = rect.bottom - total_h;
+            rect.right = rect.left + total_w;
+        }
+        WMSZ_BOTTOM => {
+            rect.bottom = rect.top + total_h;
+            rect.right = rect.left + total_w;
+        }
+        WMSZ_TOPLEFT => {
+            rect.left = rect.right - total_w;
+            rect.top = rect.bottom - total_h;
+        }
+        WMSZ_TOPRIGHT => {
+            rect.right = rect.left + total_w;
+            rect.top = rect.bottom - total_h;
+        }
+        WMSZ_BOTTOMLEFT => {
+            rect.left = rect.right - total_w;
+            rect.bottom = rect.top + total_h;
+        }
+        WMSZ_BOTTOMRIGHT => {
+            rect.right = rect.left + total_w;
+            rect.bottom = rect.top + total_h;
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod aspect_resize_tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn locks_aspect_and_anchors_opposite_edge_on_all_eight_directions() {
+        let ratio = 16.0 / 9.0;
+        let (bw, bh) = (16, 8);
+        let (min_cw, min_ch) = (256, 144);
+
+        let mut r = RECT { left: 100, top: 100, right: 100 + 640 + bw, bottom: 100 + 270 + bh };
+        lock_rect_aspect(WMSZ_RIGHT, &mut r, bw, bh, min_cw, min_ch, ratio);
+        assert_eq!(r.left, 100);
+        assert_eq!(r.top, 100);
+        assert_eq!(r.right - r.left - bw, 640);
+        assert_eq!(r.bottom - r.top - bh, 360);
+
+        let mut r = RECT { left: 40, top: 100, right: 596, bottom: 100 + 270 + bh };
+        lock_rect_aspect(WMSZ_LEFT, &mut r, bw, bh, min_cw, min_ch, ratio);
+        assert_eq!(r.right, 596);
+        assert_eq!(r.top, 100);
+        let cw = (r.right - r.left - bw) as f32;
+        let ch = (r.bottom - r.top - bh) as f32;
+        assert!((cw / ch - ratio).abs() < 0.02);
+
+        let mut r = RECT { left: 100, top: 20, right: 100 + 480 + bw, bottom: 378 };
+        lock_rect_aspect(WMSZ_TOP, &mut r, bw, bh, min_cw, min_ch, ratio);
+        assert_eq!(r.bottom, 378);
+        assert_eq!(r.left, 100);
+        let cw = (r.right - r.left - bw) as f32;
+        let ch = (r.bottom - r.top - bh) as f32;
+        assert!((cw / ch - ratio).abs() < 0.02);
+
+        let mut r = RECT { left: 100, top: 100, right: 100 + 480 + bw, bottom: 100 + 450 + bh };
+        lock_rect_aspect(WMSZ_BOTTOM, &mut r, bw, bh, min_cw, min_ch, ratio);
+        assert_eq!(r.top, 100);
+        assert_eq!(r.left, 100);
+        assert_eq!(r.bottom - r.top - bh, 450);
+        assert_eq!(r.right - r.left - bw, 800);
+
+        for edge in [WMSZ_TOPLEFT, WMSZ_TOPRIGHT, WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT] {
+            let mut r = RECT { left: 100, top: 100, right: 740, bottom: 400 };
+            let orig = r;
+            lock_rect_aspect(edge, &mut r, bw, bh, min_cw, min_ch, ratio);
+            let cw = (r.right - r.left - bw) as f32;
+            let ch = (r.bottom - r.top - bh) as f32;
+            assert!((cw / ch - ratio).abs() < 0.02, "edge={edge} cw={cw} ch={ch}");
+            if matches!(edge, WMSZ_TOPLEFT | WMSZ_BOTTOMLEFT) {
+                assert_eq!(r.right, orig.right);
+            } else {
+                assert_eq!(r.left, orig.left);
+            }
+            if matches!(edge, WMSZ_TOPLEFT | WMSZ_TOPRIGHT) {
+                assert_eq!(r.bottom, orig.bottom);
+            } else {
+                assert_eq!(r.top, orig.top);
+            }
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn enforces_minimum_size_while_keeping_ratio() {
+        let ratio = 9.0 / 16.0;
+        let mut r = RECT { left: 100, top: 100, right: 160, bottom: 180 };
+        lock_rect_aspect(WMSZ_BOTTOMRIGHT, &mut r, 0, 0, 180, 320, ratio);
+        assert_eq!(r.right - r.left, 180);
+        assert_eq!(r.bottom - r.top, 320);
     }
 }

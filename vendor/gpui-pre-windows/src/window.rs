@@ -111,6 +111,7 @@ pub(crate) struct WindowsWindowInner {
     pub(crate) main_receiver: PriorityQueueReceiver<RunnableVariant>,
     pub(crate) platform_window_handle: HWND,
     pub(crate) parent_hwnd: Option<HWND>,
+    pub(crate) aspect_ratio: Option<f32>,
 }
 
 impl WindowsWindowState {
@@ -303,6 +304,7 @@ impl WindowsWindowInner {
             platform_window_handle: context.platform_window_handle,
             system_settings: WindowsSystemSettings::new(),
             parent_hwnd: context.parent_hwnd,
+            aspect_ratio: context.aspect_ratio,
         }))
     }
 
@@ -437,6 +439,7 @@ struct WindowCreateContext {
     invalidate_devices: Arc<AtomicBool>,
     draw_coordinator: Rc<DrawCoordinator>,
     parent_hwnd: Option<HWND>,
+    aspect_ratio: Option<f32>,
 }
 
 impl WindowsWindow {
@@ -547,6 +550,13 @@ impl WindowsWindow {
             (CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT)
         };
         let appearance = system_appearance().unwrap_or_default();
+        let aspect_ratio = if params.kind == WindowKind::PopUp && params.is_resizable {
+            let w = f32::from(params.bounds.size.width);
+            let h = f32::from(params.bounds.size.height);
+            (w > 0.0 && h > 0.0 && (w / h).is_finite()).then_some(w / h)
+        } else {
+            None
+        };
         let mut context = WindowCreateContext {
             inner: None,
             handle,
@@ -569,6 +579,7 @@ impl WindowsWindow {
             invalidate_devices,
             draw_coordinator,
             parent_hwnd,
+            aspect_ratio,
         };
         let creation_result = unsafe {
             CreateWindowExW(

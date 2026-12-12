@@ -62,8 +62,8 @@ Everything from upstream [Stream Tube v1.0.6](https://github.com/Avaneesh-Inamda
   - Background, outline, and drop shadow can all be enabled or disabled independently.
 
 ### 6. Resizable Miniplayer (8 Edges/Corners) & Floating PiP Window
-- **In-app Mini Player**: drag any of the **4 edges or 4 corners** cleanly (without blocking the top-left expand or top-right close buttons) to resize smoothly in 16:9, keeping the opposite corner anchored.
-- **Floating Always-on-Top PiP Window**: native OS border/corner resize (`WS_THICKFRAME` on Windows) with saved window dimensions across sessions and zero runtime overhead.
+- **In-app Mini Player**: drag any of the **4 edges or 4 corners** cleanly (without blocking the top-left expand or top-right close buttons) while automatically locking to the **video's original aspect ratio** (e.g. 16:9, 4:3, 9:16 Shorts) and keeping the opposite corner anchored.
+- **Floating Always-on-Top PiP Window**: native OS border/corner resize (`WS_THICKFRAME` + `WM_SIZING` aspect-ratio lock on Windows) so dragging any edge or corner always preserves the video's original proportions, with saved window dimensions across sessions and zero runtime overhead.
 
 ### 7. Clickable Audio-Only Exit Pill & Extended Vietnamese UI (`Tiếng Việt`)
 - When **Audio only** mode is enabled (including accidentally pressing hotkey `A`), the top-left `Audio only` badge in the main player is clickable with a close icon and tooltip to switch straight back to video.

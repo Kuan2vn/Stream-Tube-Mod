@@ -18,10 +18,34 @@ pub struct PipView {
 
 const PIP_DEFAULT_W: f32 = 480.0;
 const PIP_DEFAULT_H: f32 = 270.0;
-const PIP_MIN_W: f32 = 256.0;
-const PIP_MIN_H: f32 = 144.0;
+const PIP_MIN_DIM: f32 = 144.0;
 const PIP_MAX_W: f32 = 1600.0;
 const PIP_MAX_H: f32 = 900.0;
+
+pub(crate) fn video_aspect(video_size: (f64, f64)) -> f32 {
+    if video_size.0 > 1.0 && video_size.1 > 1.0 {
+        let r = (video_size.0 / video_size.1) as f32;
+        if r.is_finite() {
+            return r.clamp(0.4, 3.2);
+        }
+    }
+    16.0 / 9.0
+}
+
+fn pip_bounds_for_aspect(saved_w: f32, aspect: f32, max_w: f32, max_h: f32) -> ((f32, f32), (f32, f32)) {
+    let aspect = if aspect.is_finite() && aspect > 0.0 { aspect } else { 16.0 / 9.0 };
+    let (min_w, min_h) = if aspect >= 1.0 {
+        let min_h = 144.0_f32;
+        ((min_h * aspect).round().max(200.0), min_h)
+    } else {
+        let min_w = 180.0_f32;
+        (min_w, (min_w / aspect).round().max(180.0))
+    };
+    let eff_max_w = PIP_MAX_W.min(max_w).min(PIP_MAX_H.min(max_h) * aspect).max(min_w);
+    let w = saved_w.clamp(min_w, eff_max_w).round();
+    let h = (w / aspect).round().max(min_h);
+    ((w, h), (min_w, min_h))
+}
 
 fn load_pip_size() -> (f32, f32) {
     crate::store::kv_get("pip_size")
@@ -29,7 +53,7 @@ fn load_pip_size() -> (f32, f32) {
             let mut it = s.split(',').filter_map(|x| x.parse::<f32>().ok());
             match (it.next(), it.next(), it.next()) {
                 (Some(w), Some(h), None) if w.is_finite() && h.is_finite() => {
-                    Some((w.clamp(PIP_MIN_W, PIP_MAX_W), h.clamp(PIP_MIN_H, PIP_MAX_H)))
+                    Some((w.clamp(PIP_MIN_DIM, PIP_MAX_W), h.clamp(PIP_MIN_DIM, PIP_MAX_H)))
                 }
                 _ => None,
             }
@@ -38,11 +62,11 @@ fn load_pip_size() -> (f32, f32) {
 }
 
 fn save_pip_size(w: f32, h: f32) {
-    if !w.is_finite() || !h.is_finite() || w < PIP_MIN_W || h < PIP_MIN_H {
+    if !w.is_finite() || !h.is_finite() || w < PIP_MIN_DIM || h < PIP_MIN_DIM {
         return;
     }
-    let w = w.clamp(PIP_MIN_W, PIP_MAX_W);
-    let h = h.clamp(PIP_MIN_H, PIP_MAX_H);
+    let w = w.clamp(PIP_MIN_DIM, PIP_MAX_W);
+    let h = h.clamp(PIP_MIN_DIM, PIP_MAX_H);
     crate::store::kv_set("pip_size", &format!("{w:.0},{h:.0}"));
 }
 
@@ -71,12 +95,16 @@ pub fn open(cx: &mut App) {
             let _ = h.update(cx, |_, window, cx| close(window, cx));
         }
     }
-    let (mut w, mut h) = load_pip_size();
-    if let Some(d) = cx.primary_display() {
-        let b = d.bounds();
-        w = w.min((f32::from(b.size.width) - 48.0).max(PIP_MIN_W));
-        h = h.min((f32::from(b.size.height) - 96.0).max(PIP_MIN_H));
-    }
+    let aspect = video_aspect(active.read(cx).video_size);
+    let (saved_w, _) = load_pip_size();
+    let (max_w, max_h) = cx
+        .primary_display()
+        .map(|d| {
+            let b = d.bounds();
+            ((f32::from(b.size.width) - 48.0).max(200.0), (f32::from(b.size.height) - 96.0).max(PIP_MIN_DIM))
+        })
+        .unwrap_or((PIP_MAX_W, PIP_MAX_H));
+    let ((w, h), (min_w, min_h)) = pip_bounds_for_aspect(saved_w, aspect, max_w, max_h);
     let size = size(px(w), px(h));
     let origin = cx
         .primary_display()
@@ -94,7 +122,7 @@ pub fn open(cx: &mut App) {
         kind: WindowKind::PopUp,
         is_resizable: true,
         is_minimizable: false,
-        window_min_size: Some(gpui_kit::size(px(256.), px(144.))),
+        window_min_size: Some(gpui_kit::size(px(min_w), px(min_h))),
         // never the active window on macOS (see focus), which GPUI otherwise limits to ~30 fps
         inactive_frame_interval: None,
         // no 30 fps cap in the "power-saver" profile either (see main.rs)
@@ -354,5 +382,27 @@ impl Render for PipView {
                     ),
             )
             .children(menu)
+    }
+}
+
+#[cfg(test)]
+mod pip_aspect_tests {
+    use super::{pip_bounds_for_aspect, video_aspect};
+
+    #[test]
+    fn opens_at_original_video_aspect_ratio() {
+        assert!((video_aspect((1920.0, 1080.0)) - 16.0 / 9.0).abs() < 0.001);
+        assert!((video_aspect((1440.0, 1080.0)) - 4.0 / 3.0).abs() < 0.001);
+        assert!((video_aspect((1080.0, 1920.0)) - 9.0 / 16.0).abs() < 0.001);
+        // Uninitialized fallback
+        assert!((video_aspect((0.0, 0.0)) - 16.0 / 9.0).abs() < 0.001);
+
+        let ((w, h), (mw, mh)) = pip_bounds_for_aspect(480.0, 4.0 / 3.0, 1600.0, 900.0);
+        assert_eq!((w, h), (480.0, 360.0));
+        assert_eq!((mw, mh), (200.0, 144.0));
+
+        let ((wv, hv), (mwv, mhv)) = pip_bounds_for_aspect(360.0, 9.0 / 16.0, 1600.0, 900.0);
+        assert_eq!((wv, hv), (360.0, 640.0));
+        assert_eq!((mwv, mhv), (180.0, 320.0));
     }
 }
