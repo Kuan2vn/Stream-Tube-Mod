@@ -22,5 +22,8 @@ The DirectX atlas keeps one emptied image texture as a spare instead of
 releasing it, so a playing video (a new image every frame) reuses two textures
 instead of creating and releasing one per frame.
 
+Resizable `WindowKind::PopUp` windows receive `WS_THICKFRAME` so Picture-in-Picture
+supports native Windows border/corner resizing without a title bar.
+
 Every change is marked with "Stream Tube patch". Drop this folder and the
 `[patch.crates-io]` entry in `Cargo.toml` once upstream handles bidi text and touchscreen scrolling.

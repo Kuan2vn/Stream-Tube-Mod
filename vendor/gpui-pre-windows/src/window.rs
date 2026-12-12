@@ -495,7 +495,13 @@ impl WindowsWindow {
         );
 
         let (mut dwexstyle, dwstyle) = if params.kind == WindowKind::PopUp {
-            (WS_EX_TOOLWINDOW | WS_EX_TOPMOST, WINDOW_STYLE(0x0))
+            // Stream Tube patch: honor `is_resizable` on PopUp windows (used by PiP)
+            // so Windows provides native edge/corner resizing with zero runtime overhead.
+            let mut dwstyle = WINDOW_STYLE(0x0);
+            if params.is_resizable {
+                dwstyle |= WS_THICKFRAME;
+            }
+            (WS_EX_TOOLWINDOW | WS_EX_TOPMOST, dwstyle)
         } else {
             let mut dwstyle = WS_SYSMENU;
 

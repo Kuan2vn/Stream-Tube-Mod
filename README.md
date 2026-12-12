@@ -61,11 +61,15 @@ Everything from upstream [Stream Tube v1.0.6](https://github.com/Avaneesh-Inamda
   - **Drop shadow** toggle, offset, color, and opacity
   - Background, outline, and drop shadow can all be enabled or disabled independently.
 
-### 6. Clickable Audio-Only Exit Pill & Extended Vietnamese UI (`Tiếng Việt`)
+### 6. Resizable Miniplayer (8 Edges/Corners) & Floating PiP Window
+- **In-app Mini Player**: drag any of the **4 edges or 4 corners** cleanly (without blocking the top-left expand or top-right close buttons) to resize smoothly in 16:9, keeping the opposite corner anchored.
+- **Floating Always-on-Top PiP Window**: native OS border/corner resize (`WS_THICKFRAME` on Windows) with saved window dimensions across sessions and zero runtime overhead.
+
+### 7. Clickable Audio-Only Exit Pill & Extended Vietnamese UI (`Tiếng Việt`)
 - When **Audio only** mode is enabled (including accidentally pressing hotkey `A`), the top-left `Audio only` badge in the main player is clickable with a close icon and tooltip to switch straight back to video.
 - Uses upstream v1.0.6's built-in Vietnamese catalog (`src/i18n/locales/vi.json`) plus Vietnamese translations (`vi_custom_extra`) for every mod-specific setting and menu item.
 
-### 7. Side-by-Side Installation on Windows
+### 8. Side-by-Side Installation on Windows
 - Installs as **Stream Tube Mod** (`%LOCALAPPDATA%\Programs\Stream Tube Mod`) with its own installer AppId, so you can install and run it alongside official **Stream Tube** without overwriting your original installation.
 
 ---

@@ -12,6 +12,38 @@ pub struct PipView {
     view: Entity<PlayerView>,
     player: Entity<Player>,
     focus: FocusHandle,
+    last_size_save: std::time::Instant,
+    _bounds_sub: gpui_kit::Subscription,
+}
+
+const PIP_DEFAULT_W: f32 = 480.0;
+const PIP_DEFAULT_H: f32 = 270.0;
+const PIP_MIN_W: f32 = 256.0;
+const PIP_MIN_H: f32 = 144.0;
+const PIP_MAX_W: f32 = 1600.0;
+const PIP_MAX_H: f32 = 900.0;
+
+fn load_pip_size() -> (f32, f32) {
+    crate::store::kv_get("pip_size")
+        .and_then(|s| {
+            let mut it = s.split(',').filter_map(|x| x.parse::<f32>().ok());
+            match (it.next(), it.next(), it.next()) {
+                (Some(w), Some(h), None) if w.is_finite() && h.is_finite() => {
+                    Some((w.clamp(PIP_MIN_W, PIP_MAX_W), h.clamp(PIP_MIN_H, PIP_MAX_H)))
+                }
+                _ => None,
+            }
+        })
+        .unwrap_or((PIP_DEFAULT_W, PIP_DEFAULT_H))
+}
+
+fn save_pip_size(w: f32, h: f32) {
+    if !w.is_finite() || !h.is_finite() || w < PIP_MIN_W || h < PIP_MIN_H {
+        return;
+    }
+    let w = w.clamp(PIP_MIN_W, PIP_MAX_W);
+    let h = h.clamp(PIP_MIN_H, PIP_MAX_H);
+    crate::store::kv_set("pip_size", &format!("{w:.0},{h:.0}"));
 }
 
 pub fn handle(cx: &App) -> Option<AnyWindowHandle> {
@@ -39,7 +71,13 @@ pub fn open(cx: &mut App) {
             let _ = h.update(cx, |_, window, cx| close(window, cx));
         }
     }
-    let size = size(px(480.), px(270.));
+    let (mut w, mut h) = load_pip_size();
+    if let Some(d) = cx.primary_display() {
+        let b = d.bounds();
+        w = w.min((f32::from(b.size.width) - 48.0).max(PIP_MIN_W));
+        h = h.min((f32::from(b.size.height) - 96.0).max(PIP_MIN_H));
+    }
+    let size = size(px(w), px(h));
     let origin = cx
         .primary_display()
         .map(|d| {
@@ -72,7 +110,22 @@ pub fn open(cx: &mut App) {
         });
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-        cx.new(|_| PipView { view, player: pl, focus })
+        cx.new(|cx| {
+            let _bounds_sub = cx.observe_window_bounds(window, |this: &mut PipView, window, _| {
+                if this.last_size_save.elapsed() > std::time::Duration::from_millis(500) {
+                    this.last_size_save = std::time::Instant::now();
+                    let vp = window.viewport_size();
+                    save_pip_size(vp.width.into(), vp.height.into());
+                }
+            });
+            PipView {
+                view,
+                player: pl,
+                focus,
+                last_size_save: std::time::Instant::now(),
+                _bounds_sub,
+            }
+        })
     });
     match res {
         Ok((h, _)) => {
@@ -88,6 +141,8 @@ pub fn open(cx: &mut App) {
 }
 
 pub fn close(window: &mut Window, cx: &mut App) {
+    let vp = window.viewport_size();
+    save_pip_size(vp.width.into(), vp.height.into());
     clear(cx);
     window.remove_window();
     cx.refresh_windows();

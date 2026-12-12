@@ -257,7 +257,7 @@ pub(crate) fn begin_mini_drag(start: Point<Pixels>, cx: &mut App) {
         app.update(cx, |a, cx| {
             if a.mini_drag.is_none() {
                 let (right, bottom, w) = a.mini_geom;
-                a.mini_drag = Some(MiniDrag { resize: false, start, right, bottom, w, moved: true, from_video: true });
+                a.mini_drag = Some(MiniDrag { edge: MiniResizeEdge::Move, start, right, bottom, w, moved: true, from_video: true });
                 cx.notify();
             }
         });
@@ -3852,60 +3852,78 @@ impl AppView {
         let is_short = video.is_short;
         let (right, bottom, w) = self.mini_geom;
         let h = w * 9.0 / 16.0;
-        let start = |resize: bool| {
+        let start = |edge: MiniResizeEdge| {
             cx.listener(move |this: &mut Self, ev: &MouseDownEvent, _, cx| {
                 cx.stop_propagation();
                 let (right, bottom, w) = this.mini_geom;
-                this.mini_drag = Some(MiniDrag { resize, start: ev.position, right, bottom, w, moved: false, from_video: false });
+                this.mini_drag = Some(MiniDrag { edge, start: ev.position, right, bottom, w, moved: false, from_video: false });
                 cx.notify();
             })
         };
+        let card = div()
+            .size_full()
+            .rounded(crate::player::view::mini_player_radius())
+            .overflow_hidden()
+            .bg(p.surface2)
+            .shadow_2xl()
+            .border_1()
+            .border_color(p.border)
+            // the cards under the mini player must not get its clicks and hovers
+            // (a click on the video opened the video beneath it instead)
+            .occlude()
+            // the video itself is drawn over this slot by `Shell`
+            .child(div().w_full().h(px(h)).child(crate::ui::slot::slot_canvas(cx.global::<crate::ui::slot::MiniSlot>().0.clone())))
+            .child(
+                div()
+                    .id("mini-info")
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .px_3()
+                    .py_2()
+                    // drag to move; a click without dragging opens the video
+                    .cursor_grab()
+                    .on_mouse_down(MouseButton::Left, start(MiniResizeEdge::Move))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if std::mem::take(&mut this.mini_dragged) {
+                            return;
+                        }
+                        let route = if is_short && !store::settings_snapshot().shorts_in_player {
+                            Route::Shorts(Some(id.clone()))
+                        } else {
+                            Route::Watch { id: id.clone(), playlist: None, start: None }
+                        };
+                        this.go(route, window, cx)
+                    }))
+                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(p.text).truncate().child(video.title.clone()))
+                    .child(div().text_xs().text_color(p.text2).truncate().child(video.channel_name.clone()))
+                    .child(
+                        div()
+                            .absolute()
+                            .bottom(px(4.))
+                            .right(px(4.))
+                            .w(px(8.))
+                            .h(px(8.))
+                            .child(div().absolute().bottom_0().right_0().w(px(7.)).h(px(1.5)).rounded_full().bg(p.text3).opacity(0.45))
+                            .child(div().absolute().bottom(px(3.)).right_0().w(px(4.)).h(px(1.5)).rounded_full().bg(p.text3).opacity(0.45)),
+                    ),
+            );
         Some(
             div()
                 .absolute()
                 .right(px(right))
                 .bottom(px(bottom))
                 .w(px(w))
-                .rounded(crate::player::view::mini_player_radius())
-                .overflow_hidden()
-                .bg(p.surface2)
-                .shadow_2xl()
-                .border_1()
-                .border_color(p.border)
-                // the cards under the mini player must not get its clicks and hovers
-                // (a click on the video opened the video beneath it instead)
-                .occlude()
-                // the video itself is drawn over this slot by `Shell`
-                .child(div().w_full().h(px(h)).child(crate::ui::slot::slot_canvas(cx.global::<crate::ui::slot::MiniSlot>().0.clone())))
-                .child(
-                    div()
-                        .id("mini-info")
-                        .flex()
-                        .flex_col()
-                        .px_3()
-                        .py_2()
-                        // drag to move; a click without dragging opens the video
-                        .cursor_grab()
-                        .on_mouse_down(MouseButton::Left, start(false))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            if std::mem::take(&mut this.mini_dragged) {
-                                return;
-                            }
-                            let route = if is_short && !store::settings_snapshot().shorts_in_player {
-                                Route::Shorts(Some(id.clone()))
-                            } else {
-                                Route::Watch { id: id.clone(), playlist: None, start: None }
-                            };
-                            this.go(route, window, cx)
-                        }))
-                        .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(p.text).truncate().child(video.title.clone()))
-                        .child(div().text_xs().text_color(p.text2).truncate().child(video.channel_name.clone())),
-                )
-                // resize from the top and left edges (the player is anchored bottom-right);
-                // thin strips, so the player's own buttons stay clickable
-                .child(deferred(div().id("mini-resize-top").absolute().top_0().left_0().right_0().h(px(6.)).cursor(CursorStyle::ResizeUpDown).on_mouse_down(MouseButton::Left, start(true))))
-                .child(deferred(div().id("mini-resize-left").absolute().top_0().left_0().bottom_0().w(px(6.)).cursor(CursorStyle::ResizeLeftRight).on_mouse_down(MouseButton::Left, start(true))))
-                .child(deferred(div().id("mini-resize-corner").absolute().top_0().left_0().size(px(12.)).cursor(CursorStyle::ResizeUpLeftDownRight).on_mouse_down(MouseButton::Left, start(true))))
+                .child(card)
+                // Resize from all 4 edges and 4 corners (-5px..+4px) so top buttons stay unobstructed
+                .child(deferred(div().id("mini-resize-top").absolute().top(px(-5.)).left(px(4.)).right(px(4.)).h(px(9.)).cursor(CursorStyle::ResizeUpDown).on_mouse_down(MouseButton::Left, start(MiniResizeEdge::Top))).with_priority(1))
+                .child(deferred(div().id("mini-resize-bottom").absolute().bottom(px(-5.)).left(px(4.)).right(px(4.)).h(px(9.)).cursor(CursorStyle::ResizeUpDown).on_mouse_down(MouseButton::Left, start(MiniResizeEdge::Bottom))).with_priority(1))
+                .child(deferred(div().id("mini-resize-left").absolute().top(px(4.)).left(px(-5.)).bottom(px(4.)).w(px(9.)).cursor(CursorStyle::ResizeLeftRight).on_mouse_down(MouseButton::Left, start(MiniResizeEdge::Left))).with_priority(1))
+                .child(deferred(div().id("mini-resize-right").absolute().top(px(4.)).right(px(-5.)).bottom(px(4.)).w(px(9.)).cursor(CursorStyle::ResizeLeftRight).on_mouse_down(MouseButton::Left, start(MiniResizeEdge::Right))).with_priority(1))
+                .child(deferred(div().id("mini-resize-tl").absolute().top(px(-6.)).left(px(-6.)).size(px(10.)).cursor(CursorStyle::ResizeUpLeftDownRight).on_mouse_down(MouseButton::Left, start(MiniResizeEdge::TopLeft))).with_priority(1))
+                .child(deferred(div().id("mini-resize-tr").absolute().top(px(-6.)).right(px(-6.)).size(px(10.)).cursor(CursorStyle::ResizeUpRightDownLeft).on_mouse_down(MouseButton::Left, start(MiniResizeEdge::TopRight))).with_priority(1))
+                .child(deferred(div().id("mini-resize-bl").absolute().bottom(px(-6.)).left(px(-6.)).size(px(12.)).cursor(CursorStyle::ResizeUpRightDownLeft).on_mouse_down(MouseButton::Left, start(MiniResizeEdge::BottomLeft))).with_priority(1))
+                .child(deferred(div().id("mini-resize-br").absolute().bottom(px(-6.)).right(px(-6.)).size(px(14.)).cursor(CursorStyle::ResizeUpLeftDownRight).on_mouse_down(MouseButton::Left, start(MiniResizeEdge::BottomRight))).with_priority(1))
                 .into_any_element(),
         )
     }
@@ -3913,15 +3931,15 @@ impl AppView {
     /// While the mini player is dragged: a layer over the whole window that follows
     /// the pointer (so nothing underneath reacts) and ends the drag on release.
     fn render_mini_drag(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        self.mini_drag.as_ref()?;
+        let edge = self.mini_drag.as_ref()?.edge;
         Some(
-            // deferred: above the mini player's video, which `Shell` draws over this view
+            // deferred: above the mini player's video (`Shell`) and resize handles (priority 1)
             deferred(div()
                 .id("mini-drag")
                 .absolute()
                 .inset_0()
                 .occlude()
-                .cursor(if self.mini_drag.as_ref().is_some_and(|d| d.resize) { CursorStyle::ResizeUpLeftDownRight } else { CursorStyle::ClosedHand })
+                .cursor(edge.cursor())
                 .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
                     let Some(d) = this.mini_drag.as_mut() else { return };
                     if ev.pressed_button != Some(MouseButton::Left) {
@@ -3934,21 +3952,13 @@ impl AppView {
                         d.moved = true;
                     }
                     let vp = window.viewport_size();
-                    let (vw, vh): (f32, f32) = (vp.width.into(), vp.height.into());
-                    let (right, bottom, w) = if d.resize {
-                        // the edge moved furthest decides (the top edge in width units)
-                        let delta = if dx.abs() >= (dy * 16.0 / 9.0).abs() { dx } else { dy * 16.0 / 9.0 };
-                        let w = (d.w - delta).clamp(MINI_MIN_W, (vw - d.right - 8.0).max(MINI_MIN_W).min(MINI_MAX_W));
-                        (d.right, d.bottom, w)
-                    } else {
-                        (d.right - dx, d.bottom - dy, d.w)
-                    };
-                    this.mini_geom = clamp_mini((right, bottom, w), vw, vh);
+                    this.mini_geom = apply_mini_drag(d.edge, (d.right, d.bottom, d.w), dx, dy, vp.width.into(), vp.height.into());
                     cx.notify();
                 }))
                 .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.end_mini_drag(cx)))
                 .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| this.end_mini_drag(cx)))
                 )
+                .with_priority(2)
                 .into_any_element(),
         )
     }
@@ -4945,8 +4955,33 @@ fn window_minimized(window: &Window) -> bool {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MiniResizeEdge {
+    Move,
+    Left,
+    Right,
+    Top,
+    Bottom,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+impl MiniResizeEdge {
+    fn cursor(self) -> CursorStyle {
+        match self {
+            Self::Move => CursorStyle::ClosedHand,
+            Self::Left | Self::Right => CursorStyle::ResizeLeftRight,
+            Self::Top | Self::Bottom => CursorStyle::ResizeUpDown,
+            Self::TopLeft | Self::BottomRight => CursorStyle::ResizeUpLeftDownRight,
+            Self::TopRight | Self::BottomLeft => CursorStyle::ResizeUpRightDownLeft,
+        }
+    }
+}
+
 struct MiniDrag {
-    resize: bool,
+    edge: MiniResizeEdge,
     start: Point<Pixels>,
     right: f32,
     bottom: f32,
@@ -4958,15 +4993,103 @@ struct MiniDrag {
 
 const MINI_MIN_W: f32 = 260.0;
 const MINI_MAX_W: f32 = 960.0;
+const MINI_INFO_H: f32 = 52.0;
+
+fn apply_mini_drag(edge: MiniResizeEdge, (right, bottom, w): (f32, f32, f32), dx: f32, dy: f32, vw: f32, vh: f32) -> (f32, f32, f32) {
+    if edge == MiniResizeEdge::Move {
+        return clamp_mini((right - dx, bottom - dy, w), vw, vh);
+    }
+    let initial_h = w * 9.0 / 16.0 + MINI_INFO_H;
+    let left = vw - right - w;
+    let top = vh - bottom - initial_h;
+    let dy_w = dy * 16.0 / 9.0;
+    let grow = match edge {
+        MiniResizeEdge::Move => unreachable!(),
+        MiniResizeEdge::Left => -dx,
+        MiniResizeEdge::Right => dx,
+        MiniResizeEdge::Top => -dy_w,
+        MiniResizeEdge::Bottom => dy_w,
+        MiniResizeEdge::TopLeft => if dx.abs() >= dy_w.abs() { -dx } else { -dy_w },
+        MiniResizeEdge::TopRight => if dx.abs() >= dy_w.abs() { dx } else { -dy_w },
+        MiniResizeEdge::BottomLeft => if dx.abs() >= dy_w.abs() { -dx } else { dy_w },
+        MiniResizeEdge::BottomRight => if dx.abs() >= dy_w.abs() { dx } else { dy_w },
+    };
+    let anchor_left = matches!(edge, MiniResizeEdge::Right | MiniResizeEdge::TopRight | MiniResizeEdge::BottomRight);
+    let anchor_top = matches!(edge, MiniResizeEdge::Bottom | MiniResizeEdge::BottomLeft | MiniResizeEdge::BottomRight);
+    let horiz_limit = if anchor_left { vw - left - 8.0 } else { vw - right - 8.0 };
+    let vert_limit_h = if anchor_top { vh - top - 8.0 } else { vh - bottom - 8.0 };
+    let vert_limit_w = (vert_limit_h - MINI_INFO_H) * 16.0 / 9.0;
+    let max_w = MINI_MAX_W.min(horiz_limit).min(vert_limit_w).max(MINI_MIN_W);
+    let new_w = (w + grow).clamp(MINI_MIN_W, max_w);
+    let new_h = new_w * 9.0 / 16.0 + MINI_INFO_H;
+    let new_right = if anchor_left { vw - left - new_w } else { right };
+    let new_bottom = if anchor_top { vh - top - new_h } else { bottom };
+    clamp_mini((new_right, new_bottom, new_w), vw, vh)
+}
 
 /// Keeps the mini player (right, bottom, width) inside a vw x vh window.
 fn clamp_mini((right, bottom, w): (f32, f32, f32), vw: f32, vh: f32) -> (f32, f32, f32) {
     let w = w.clamp(MINI_MIN_W, MINI_MAX_W).min((vw - 16.0).max(MINI_MIN_W));
     // video plus the title strip
-    let h = w * 9.0 / 16.0 + 52.0;
+    let h = w * 9.0 / 16.0 + MINI_INFO_H;
     let right = right.clamp(8.0, (vw - w - 8.0).max(8.0));
     let bottom = bottom.clamp(8.0, (vh - h - 8.0).max(8.0));
     (right, bottom, w)
+}
+
+#[cfg(test)]
+mod mini_resize_tests {
+    use super::{MINI_INFO_H, MiniResizeEdge, apply_mini_drag};
+
+    #[test]
+    fn top_left_keeps_right_and_bottom_anchored() {
+        let (r, b, w) = apply_mini_drag(MiniResizeEdge::TopLeft, (100.0, 100.0, 400.0), -80.0, 0.0, 1200.0, 800.0);
+        assert!((r - 100.0).abs() < 0.01);
+        assert!((b - 100.0).abs() < 0.01);
+        assert!((w - 480.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn bottom_right_keeps_left_and_top_anchored() {
+        let vw = 1200.0;
+        let vh = 800.0;
+        let init_h = 400.0 * 9.0 / 16.0 + MINI_INFO_H;
+        let left0 = vw - 100.0 - 400.0;
+        let top0 = vh - 100.0 - init_h;
+        let (r, b, w) = apply_mini_drag(MiniResizeEdge::BottomRight, (100.0, 100.0, 400.0), 80.0, 0.0, vw, vh);
+        let new_h = w * 9.0 / 16.0 + MINI_INFO_H;
+        assert!((w - 480.0).abs() < 0.01);
+        assert!(((vw - r - w) - left0).abs() < 0.01);
+        assert!(((vh - b - new_h) - top0).abs() < 0.01);
+    }
+
+    #[test]
+    fn right_and_bottom_edges_preserve_anchors_at_viewport_clamp() {
+        let vw = 1200.0;
+        let vh = 800.0;
+        let init_h = 400.0 * 9.0 / 16.0 + MINI_INFO_H;
+        let left0 = vw - 100.0 - 400.0; // 700
+        let top0 = vh - 100.0 - init_h;
+        // Dragging Right huge amount hits vw - left0 - 8 = 492 without moving left0 or bottom
+        let (r, b, w) = apply_mini_drag(MiniResizeEdge::Right, (100.0, 100.0, 400.0), 500.0, 0.0, vw, vh);
+        assert!((w - 492.0).abs() < 0.01);
+        assert!(((vw - r - w) - left0).abs() < 0.01);
+        assert!((b - 100.0).abs() < 0.01);
+
+        // Dragging Bottom clamps cleanly to vh - top0 - 8 without moving right or top0
+        let (r2, b2, w2) = apply_mini_drag(MiniResizeEdge::Bottom, (100.0, 100.0, 400.0), 0.0, 500.0, vw, vh);
+        let h2 = w2 * 9.0 / 16.0 + MINI_INFO_H;
+        assert!((r2 - 100.0).abs() < 0.01);
+        assert!(((vh - b2 - h2) - top0).abs() < 0.01);
+    }
+
+    #[test]
+    fn move_shifts_position_without_changing_width() {
+        let (r, b, w) = apply_mini_drag(MiniResizeEdge::Move, (100.0, 100.0, 400.0), -50.0, -30.0, 1200.0, 800.0);
+        assert!((r - 150.0).abs() < 0.01);
+        assert!((b - 130.0).abs() < 0.01);
+        assert!((w - 400.0).abs() < 0.01);
+    }
 }
 
 fn load_mini_geom() -> (f32, f32, f32) {
