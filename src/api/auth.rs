@@ -127,6 +127,98 @@ fn persist(store: &AccountStore) {
     }
 }
 
+/// Returns the stored active account index regardless of runtime Incognito state.
+pub fn active_account_index() -> Option<usize> {
+    let store = state().lock();
+    store.active.filter(|&i| i < store.accounts.len() && !store.accounts[i].refresh_token.is_empty())
+}
+
+/// Total number of saved TV OAuth accounts.
+pub fn saved_account_count() -> usize {
+    state().lock().accounts.len()
+}
+
+/// Returns the saved account at `index` regardless of runtime Incognito state.
+pub fn account_at(index: usize) -> Option<Account> {
+    let store = state().lock();
+    let s = store.accounts.get(index).filter(|s| !s.refresh_token.is_empty())?;
+    Some(s.account.clone().unwrap_or_else(|| Account { name: "YouTube account".into(), ..Default::default() }))
+}
+
+/// Updates the runtime active account in memory only (no disk write), used when switching tabs.
+pub fn set_active_runtime(index: Option<usize>) {
+    let mut store = state().lock();
+    let next = index.filter(|&i| i < store.accounts.len() && !store.accounts[i].refresh_token.is_empty());
+    if store.active == next {
+        return;
+    }
+    store.active = next;
+    drop(store);
+    crate::api::streams::clear_cache();
+}
+
+/// Persists `index` as the active account without forcing runtime Incognito off or cycling its session token.
+pub fn select_account(index: usize) -> Option<Account> {
+    let mut store = state().lock();
+    if index >= store.accounts.len() {
+        return None;
+    }
+    store.active = Some(index);
+    let acc = store.accounts[index]
+        .account
+        .clone()
+        .unwrap_or_else(|| Account { name: "YouTube account".into(), ..Default::default() });
+    persist(&store);
+    drop(store);
+    crate::api::streams::clear_cache();
+    Some(acc)
+}
+
+fn norm_web_identity(s: &str) -> String {
+    s.trim().trim_start_matches('@').to_ascii_lowercase()
+}
+
+fn account_matches_norm(acc: &Account, web_norm: &str) -> bool {
+    !web_norm.is_empty()
+        && (norm_web_identity(&acc.name) == web_norm
+            || acc.handle.as_deref().is_some_and(|h| norm_web_identity(h) == web_norm))
+}
+
+fn matches_web_account_in_list(accounts: &[Account], active: Option<usize>, web_name: &str) -> bool {
+    if accounts.len() <= 1 {
+        return true;
+    }
+    let Some(idx) = active.filter(|&i| i < accounts.len()) else {
+        return false;
+    };
+    let web_norm = norm_web_identity(web_name);
+    if account_matches_norm(&accounts[idx], &web_norm) {
+        return true;
+    }
+    let another_matches = accounts
+        .iter()
+        .enumerate()
+        .any(|(i, acc)| i != idx && account_matches_norm(acc, &web_norm));
+    if another_matches || idx != 0 {
+        return false;
+    }
+    true
+}
+
+/// Prevents the single browser cookie session from bleeding into another saved TV account's tab.
+pub(crate) fn active_matches_web_account(web_name: &str) -> bool {
+    let store = state().lock();
+    if store.accounts.len() <= 1 {
+        return true;
+    }
+    let accounts: Vec<Account> = store
+        .accounts
+        .iter()
+        .map(|s| s.account.clone().unwrap_or_default())
+        .collect();
+    matches_web_account_in_list(&accounts, store.active, web_name)
+}
+
 pub fn has_stored_account() -> bool {
     state().lock().active_entry().is_some()
 }
@@ -175,22 +267,10 @@ pub fn active_account_id() -> Option<String> {
 }
 
 /// Switches to a previously saved account without signing out any others.
+#[allow(dead_code)]
 pub fn switch_account(index: usize) -> Option<Account> {
     crate::incognito::set(false);
-    let mut store = state().lock();
-    if index >= store.accounts.len() {
-        return None;
-    }
-    store.active = Some(index);
-    store.accounts[index].session = Arc::new(());
-    let acc = store.accounts[index]
-        .account
-        .clone()
-        .unwrap_or_else(|| Account { name: "YouTube account".into(), ..Default::default() });
-    persist(&store);
-    drop(store);
-    crate::api::streams::clear_cache();
-    Some(acc)
+    select_account(index)
 }
 
 /// Explicitly removes one saved account. Other saved accounts stay signed in.
@@ -237,19 +317,20 @@ pub fn account() -> Option<Account> {
 }
 
 /// Signs out the currently active account (leaving any other saved accounts intact).
-pub fn sign_out() {
-    crate::incognito::set(false);
+/// Returns the removed index if an active account was removed.
+pub fn sign_out() -> Option<usize> {
+    crate::incognito::set_runtime(false);
     let mut store = state().lock();
-    if let Some(i) = store.active {
-        if i < store.accounts.len() {
-            store.accounts.remove(i);
-        }
+    let removed = store.active.filter(|&i| i < store.accounts.len());
+    if let Some(i) = removed {
+        store.accounts.remove(i);
     }
     store.active = None;
     persist(&store);
     drop(store);
     crate::store::bump_history_recording_revision();
     crate::api::streams::clear_cache();
+    removed
 }
 
 fn oauth_post(url: &str, body: Value) -> Result<(u16, Value)> {
@@ -304,8 +385,8 @@ pub struct LoginGrant {
 impl LoginGrant {
     /// Activate only after the caller confirms this sign-in attempt is still open.
     /// Adds or updates the account in the saved list without signing out existing accounts.
-    pub fn activate(self) -> Account {
-        crate::incognito::set(false);
+    pub fn activate(self) -> (usize, Account) {
+        crate::incognito::set_runtime(false);
         let mut store = state().lock();
         let existing_idx = store.accounts.iter().position(|s| {
             let Some(a) = &s.account else { return false };
@@ -340,7 +421,7 @@ impl LoginGrant {
         persist(&store);
         drop(store);
         crate::api::streams::clear_cache();
-        self.account
+        (idx, self.account)
     }
 }
 
@@ -1193,9 +1274,28 @@ mod account_switch_tests {
         // the next sync of the same account keeps knowing it
         let (_, again) = plan_account_switch(Some(&first), "@old", &ids(&["UClocal", "UCa"]), &|c| c == "UClocal" || c == "UCa");
         assert_eq!(again.local, ids(&["UClocal"]));
-        // another account doesn't follow it: only the account's own channel goes
+        // another doesn't follow it: only the account's own channel goes
         let (remove, next) = plan_account_switch(Some(&again), "@new", &ids(&["UCb"]), &|c| c == "UClocal" || c == "UCa");
         assert_eq!(remove, ids(&["UCa"]));
         assert!(next.local.is_empty());
+    }
+
+    #[test]
+    fn web_cookie_session_is_masked_for_other_saved_accounts() {
+        let accounts = vec![
+            super::Account { name: "Main Channel".into(), handle: Some("@main".into()), avatar: None },
+            super::Account { name: "Alt Channel".into(), handle: Some("@alt".into()), avatar: None },
+        ];
+        // Single or zero accounts always allow the browser session
+        assert!(super::matches_web_account_in_list(&accounts[..1], Some(0), "Main Channel"));
+        assert!(super::matches_web_account_in_list(&[], None, "Main Channel"));
+        // With 2 accounts: active Main matches browser Main -> allowed
+        assert!(super::matches_web_account_in_list(&accounts, Some(0), "Main Channel"));
+        // Active Alt does NOT match browser Main -> blocked so Alt tab won't bleed Main cookies
+        assert!(!super::matches_web_account_in_list(&accounts, Some(1), "Main Channel"));
+        // Active SignedOut (None) while multiple accounts exist -> blocked
+        assert!(!super::matches_web_account_in_list(&accounts, None, "Main Channel"));
+        // Active Main when browser is Alt -> blocked for Main because Alt explicitly matches index 1
+        assert!(!super::matches_web_account_in_list(&accounts, Some(0), "Alt Channel"));
     }
 }

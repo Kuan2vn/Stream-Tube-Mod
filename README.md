@@ -40,9 +40,12 @@ Everything from upstream [Stream Tube v1.0.6](https://github.com/Avaneesh-Inamda
 - Detects localized **Live** / **Trực tiếp** / **Upcoming** thumbnail badges reliably via Innertube `badgeStyle` (`THUMBNAIL_OVERLAY_BADGE_STYLE_LIVE`, `THUMBNAIL_OVERLAY_BADGE_STYLE_UPCOMING`) and `LIVE` icon markers instead of matching `"live"` text only.
 - Preserves view counts (e.g. Vietnamese `"9,1 N lượt xem"`) on Channel Videos/Live tabs by preventing single-row Channel lockups from stealing the view count as `channel_name`.
 
-### 3. Multi-Account Switcher Integrated with Upstream Incognito Mode
+### 3. Per-Tab Profiles & Multi-Account Switcher with Upstream Incognito Mode
+- **Per-tab profiles**: switching accounts, signing in/out, or toggling **Incognito mode** in one tab only affects that tab — other tabs keep their own account/Incognito state and their active video playback keeps running uninterrupted (both with and without *Independent tab playback*).
+- **Latest-choice inheritance**: newly opened tabs automatically inherit the most recent profile change (whether an account switch or Incognito toggle), while existing tabs keep their own assigned profile and show a subtle tab badge when profiles differ.
+- **Privacy & cookie isolation**: background Incognito playback never leaks into local watch history or watchtime reporting when another normal tab is active, and saved TV accounts are isolated from conflicting browser cookie sessions.
 - **Multiple saved accounts**: sign in to multiple Google/YouTube accounts and switch between them anytime from the top-right account menu or *Settings → General → YouTube accounts*, without logging out your previous account.
-- **Full v1.0.6 Incognito integration**: uses upstream's `crate::incognito` engine (top banner, clean playback/PiP/Music reset, full local history/search/rating/speed isolation, resets on restart) seamlessly alongside saved accounts.
+- **Full v1.0.6 Incognito integration**: uses upstream's `crate::incognito` engine (top banner, clean local history/search/rating/speed isolation, resets on restart) seamlessly alongside saved accounts.
 
 ### 4. System Fonts (UI & Captions)
 - Pick **any font installed on your computer** (including Vietnamese font families like **UVN**, **UTM**, Segoe UI, etc.) for both the **Interface font** and **Caption font**.

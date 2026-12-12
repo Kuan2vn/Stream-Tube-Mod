@@ -309,9 +309,14 @@ impl HomePage {
             }
         }
         let shown_at = std::time::Instant::now();
+        let is_incognito = crate::incognito::active();
+        let use_web = !is_incognito && crate::api::web::connected();
+        let use_auth = !is_incognito && crate::api::auth::signed_in();
+        let use_recommend = !is_incognito && crate::recommend::available();
+        let expected_source = feed_source();
         cx.spawn(async move |this, cx| {
             let res = blocking(move || -> anyhow::Result<(Vec<Item>, Option<String>)> {
-                if chip == 0 && crate::api::web::connected() {
+                if chip == 0 && use_web {
                     // the account's home feed in exact youtube.com web order (no random shuffle)
                     for _ in 0..2 {
                         match crate::api::web::home() {
@@ -330,7 +335,7 @@ impl HomePage {
                         }
                     }
                 }
-                if chip == 0 && crate::api::auth::signed_in() {
+                if chip == 0 && use_auth {
                     // YouTube's own recommendations for the account in YouTube's original order
                     let home = crate::api::auth::home().ok().filter(|p| !p.items.is_empty()).or_else(|| {
                         std::thread::sleep(std::time::Duration::from_millis(400));
@@ -350,7 +355,7 @@ impl HomePage {
                         }
                     }
                 }
-                if chip == 0 && !crate::incognito::active() && crate::recommend::available() {
+                if chip == 0 && use_recommend {
                     // no account: videos related to what was watched and searched here,
                     // with new uploads from local subscriptions mixed in
                     let mut picks = crate::recommend::for_you();
@@ -374,7 +379,7 @@ impl HomePage {
                     return Ok((recently_uploaded()?, None));
                 }
                 if chip == 0 {
-                    if !crate::incognito::active() {
+                    if !is_incognito {
                         let subs = store::subscriptions();
                         if !subs.is_empty() {
                             let (mut feed, oldest) = crate::feed::cached_feed(None);
@@ -419,7 +424,7 @@ impl HomePage {
                     }
                     Ok((freshen(out), None))
                 } else {
-                    if chip == MUSIC_CHIP && crate::api::auth::signed_in() {
+                    if chip == MUSIC_CHIP && use_auth {
                         // the account's own music picks, each opening as a mix
                         if let Ok(p) = crate::api::auth::music() {
                             if !p.items.is_empty() {
@@ -439,7 +444,7 @@ impl HomePage {
                 crate::perf::mark("home feed fetched");
                 match res {
                     Ok((items, cont)) => {
-                        if chip == 0 && !items.is_empty() {
+                        if chip == 0 && !is_incognito && !items.is_empty() && feed_source() == expected_source {
                             save_home(&items);
                         }
                         // the cached feed stays if the user is already scrolling through it,

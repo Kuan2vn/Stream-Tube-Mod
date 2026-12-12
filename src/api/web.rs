@@ -71,17 +71,27 @@ pub fn stored_account_name() -> Option<String> {
     session().lock().as_ref().and_then(|s| s.account.clone())
 }
 
+fn session_enabled_for_profile(s: &Session) -> bool {
+    if crate::incognito::active() {
+        return false;
+    }
+    match s.account.as_deref() {
+        Some(name) => crate::api::auth::active_matches_web_account(name),
+        None => true,
+    }
+}
+
 /// Whether the browser sign-in is connected.
 pub fn connected() -> bool {
-    !crate::incognito::active() && has_stored_session()
+    let s = session().lock();
+    s.as_ref().is_some_and(|sess| session_enabled_for_profile(sess))
 }
 
 /// The account name the browser session belongs to.
 pub fn account_name() -> Option<String> {
-    if crate::incognito::active() {
-        return None;
-    }
-    stored_account_name()
+    let s = session().lock();
+    let sess = s.as_ref().filter(|sess| session_enabled_for_profile(sess))?;
+    sess.account.clone()
 }
 
 pub fn disconnect() {
@@ -115,7 +125,7 @@ pub fn write_cookies_file() -> Option<PathBuf> {
     static N: AtomicU64 = AtomicU64::new(0);
     let text = {
         let s = session().lock();
-        let s = s.as_ref()?;
+        let s = s.as_ref().filter(|sess| session_enabled_for_profile(sess))?;
         let mut t = String::from("# Netscape HTTP Cookie File\n");
         for (k, v) in &s.cookies {
             // domain, include subdomains, path, secure, expiry, name, value
@@ -182,7 +192,11 @@ pub(crate) fn session_identity() -> Option<Arc<()>> {
     if crate::incognito::active() {
         return None;
     }
-    session().lock().as_ref().map(|connected| connected.identity.clone())
+    session()
+        .lock()
+        .as_ref()
+        .filter(|connected| session_enabled_for_profile(connected))
+        .map(|connected| connected.identity.clone())
 }
 
 pub(crate) fn is_current_session(identity: &Arc<()>) -> bool {
@@ -193,7 +207,10 @@ pub(crate) fn web_call_for_session(identity: &Arc<()>, endpoint: &str, body: Val
     if crate::incognito::active() {
         return Err(anyhow!("browser sign-in not connected"));
     }
-    let connected = session().lock().clone().filter(|connected| Arc::ptr_eq(&connected.identity, identity))
+    let connected = session()
+        .lock()
+        .clone()
+        .filter(|connected| Arc::ptr_eq(&connected.identity, identity) && session_enabled_for_profile(connected))
         .ok_or_else(|| anyhow!("browser session changed"))?;
     web_call_with_session(&connected, endpoint, body)
 }
@@ -256,12 +273,12 @@ fn active_session() -> Option<Arc<Session>> {
     if crate::incognito::active() {
         return None;
     }
-    session().lock().clone()
+    session().lock().clone().filter(|sess| session_enabled_for_profile(sess))
 }
 
 pub(super) fn if_disconnected<T>(f: impl FnOnce() -> T) -> Option<T> {
     let active = session().lock();
-    active.is_none().then(f)
+    active.as_ref().is_none_or(|sess| !session_enabled_for_profile(sess)).then(f)
 }
 
 #[derive(Clone)]
@@ -281,7 +298,10 @@ impl HistorySession {
             return None;
         }
         let active = session().lock();
-        active.as_ref().filter(|s| Arc::ptr_eq(s, &self.0)).map(|_| f())
+        active
+            .as_ref()
+            .filter(|s| Arc::ptr_eq(s, &self.0) && session_enabled_for_profile(s))
+            .map(|_| f())
     }
 
     pub(super) fn call(&self, endpoint: &str, body: Value) -> Result<Value> {

@@ -19,11 +19,22 @@ pub fn active() -> bool {
 }
 
 /// Switches Incognito mode on or off. Returns `true` when the state changed.
+#[allow(dead_code)]
 pub fn set(on: bool) -> bool {
-    if ACTIVE.swap(on, Ordering::AcqRel) == on {
+    if !set_runtime(on) {
         return false;
     }
     crate::store::bump_history_recording_revision();
+    true
+}
+
+/// Switches runtime Incognito state for the active tab without bumping the
+/// history-recording revision (so background normal tabs can keep their reporting
+/// session when returning to focus). Returns `true` when the state changed.
+pub fn set_runtime(on: bool) -> bool {
+    if ACTIVE.swap(on, Ordering::AcqRel) == on {
+        return false;
+    }
     crate::api::streams::clear_cache();
     true
 }

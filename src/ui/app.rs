@@ -529,58 +529,20 @@ pub fn open_sign_in(_window: &mut Window, cx: &mut App) {
 }
 
 pub fn sign_out(cx: &mut App) {
-    crate::api::auth::sign_out();
-    super::history::refresh_current(cx, false);
-    toast(cx, t("Signed out"));
     if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
-        app.update(cx, |a, cx| {
-            a.yt_playlists = None;
-            a.yt_playlist_session = None;
-            a.reload_page = true;
-            cx.notify();
-        });
+        app.update(cx, |a, cx| a.sign_out_active_tab(cx));
     }
 }
 
 pub fn switch_account(index: usize, cx: &mut App) {
-    if crate::incognito::active() {
-        if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
-            app.update(cx, |a, cx| a.set_incognito_mode(false, cx));
-        }
-    }
-    let Some(acc) = crate::api::auth::switch_account(index) else {
-        return;
-    };
-    super::history::refresh_current(cx, false);
-    toast(cx, tf!("Switched to {0}", acc.name));
     if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
-        app.update(cx, |a, cx| {
-            a.yt_playlists = None;
-            a.yt_playlist_session = None;
-            a.reload_page = true;
-            cx.notify();
-        });
+        app.update(cx, |a, cx| a.switch_account_in_active_tab(index, cx));
     }
-    cx.spawn(async move |cx| {
-        let _ = blocking(auth::sync_subscriptions).await;
-        let _ = cx.update(|cx| cx.refresh_windows());
-    })
-    .detach();
 }
 
 pub fn remove_account(index: usize, cx: &mut App) {
-    let removed = crate::api::auth::remove_account(index);
-    super::history::refresh_current(cx, false);
-    if let Some(acc) = removed {
-        toast(cx, tf!("Removed {0}", acc.name));
-    }
     if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
-        app.update(cx, |a, cx| {
-            a.yt_playlists = None;
-            a.yt_playlist_session = None;
-            a.reload_page = true;
-            cx.notify();
-        });
+        app.update(cx, |a, cx| a.remove_saved_account(index, cx));
     }
 }
 
@@ -665,12 +627,77 @@ pub fn confirm(title: &str, body: &str, confirm: &str, window: &mut Window, cx: 
 
 // ───────────────────────── AppView ─────────────────────────
 
+#[derive(Default)]
+struct ActiveTabId(Option<u64>);
+impl Global for ActiveTabId {}
+
+pub(crate) fn active_tab_id(cx: &App) -> Option<u64> {
+    cx.try_global::<ActiveTabId>().and_then(|g| g.0)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TabProfile {
+    SignedOut,
+    Account(usize),
+    Incognito { restore_account: Option<usize> },
+}
+
+impl TabProfile {
+    fn is_incognito(self) -> bool {
+        matches!(self, Self::Incognito { .. })
+    }
+
+    fn same_identity(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::SignedOut, Self::SignedOut) => true,
+            (Self::Account(a), Self::Account(b)) => a == b,
+            (Self::Incognito { .. }, Self::Incognito { .. }) => true,
+            _ => false,
+        }
+    }
+
+    fn turn_on_incognito(self) -> Self {
+        match self {
+            Self::Incognito { .. } => self,
+            Self::Account(i) => Self::Incognito { restore_account: Some(i) },
+            Self::SignedOut => Self::Incognito { restore_account: None },
+        }
+    }
+
+    fn turn_off_incognito(self, account_count: usize) -> Self {
+        match self {
+            Self::Incognito { restore_account: Some(i) } if i < account_count => Self::Account(i),
+            Self::Incognito { .. } => Self::SignedOut,
+            other => other.normalize(account_count),
+        }
+    }
+
+    fn on_account_removed(self, removed_idx: usize) -> (Self, bool) {
+        match self {
+            Self::Account(i) if i == removed_idx => (Self::SignedOut, true),
+            Self::Account(i) if i > removed_idx => (Self::Account(i - 1), false),
+            Self::Incognito { restore_account: Some(i) } if i == removed_idx => (Self::Incognito { restore_account: None }, false),
+            Self::Incognito { restore_account: Some(i) } if i > removed_idx => (Self::Incognito { restore_account: Some(i - 1) }, false),
+            other => (other, false),
+        }
+    }
+
+    fn normalize(self, account_count: usize) -> Self {
+        match self {
+            Self::Account(i) if i >= account_count => Self::SignedOut,
+            Self::Incognito { restore_account: Some(i) } if i >= account_count => Self::Incognito { restore_account: None },
+            other => other,
+        }
+    }
+}
+
 /// A tab that isn't the one shown. The shown tab lives in AppView's own
 /// route/page/history fields; switching swaps them with one of these.
 #[derive(Clone)]
 struct Tab {
     id: u64,
     route: Route,
+    profile: TabProfile,
     /// built the first time the tab is shown, so a video opened in the
     /// background doesn't start playing on its own
     page: Option<AnyView>,
@@ -685,9 +712,9 @@ struct Tab {
 }
 
 impl Tab {
-    fn new(id: u64, route: Route, pinned: bool) -> Self {
+    fn new(id: u64, route: Route, pinned: bool, profile: TabProfile) -> Self {
         Self {
-            id, route, pinned,
+            id, route, profile, pinned,
             page: None,
             history: Vec::new(),
             forward: Vec::new(),
@@ -906,6 +933,8 @@ pub struct AppView {
     active_tab: usize,
     next_tab_id: u64,
     independent_tab_playback: bool,
+    /// Most recently explicitly chosen profile across tabs; new tabs inherit this.
+    latest_profile: TabProfile,
     pub route: Route,
     /// space is down: released quickly it toggles pause, held it plays at 2x
     space_down: bool,
@@ -996,6 +1025,9 @@ impl AppView {
             return;
         }
         let p = playback.read(cx);
+        if p.playback_incognito != crate::incognito::active() {
+            return;
+        }
         let (Some(next), Some(finished)) = (p.autoplay_next.clone(), p.video.as_ref().map(|v| v.id.clone())) else { return };
         toast(cx, tf!("Up next: {0}", next.title));
         cx.spawn(async move |this, cx| {
@@ -1186,6 +1218,25 @@ impl AppView {
             "history" => Route::History,
             _ => Route::Home,
         });
+        let pinned_routes: Vec<Route> = store::kv_get("pinned_tabs")
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        let initial_profile = crate::api::auth::active_account_index()
+            .map(TabProfile::Account)
+            .unwrap_or(TabProfile::SignedOut);
+        let mut tabs: Vec<Tab> = Vec::new();
+        let independent_tab_playback = store::settings_snapshot().independent_tab_playback;
+        let mut next_tab_id = 1u64;
+        for r in pinned_routes.into_iter().take(MAX_TABS.saturating_sub(1)) {
+            tabs.push(Tab::new(next_tab_id, r, true, initial_profile));
+            next_tab_id += 1;
+        }
+        let active_tab = tabs.len();
+        let mut first = Tab::new(next_tab_id, start.clone(), false, initial_profile);
+        if independent_tab_playback { first.player = Some(p.clone()); }
+        cx.set_global(ActiveTabId(Some(first.id)));
+        tabs.push(first);
+        next_tab_id += 1;
         crate::perf::mark("app shell");
         let page = build_page(&start, window, cx);
         super::history::refresh_current(cx, false);
@@ -1221,26 +1272,12 @@ impl AppView {
                 .detach();
             }
         }
-        let pinned_routes: Vec<Route> = store::kv_get("pinned_tabs")
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
-        let mut tabs: Vec<Tab> = Vec::new();
-        let independent_tab_playback = store::settings_snapshot().independent_tab_playback;
-        let mut next_tab_id = 1u64;
-        for r in pinned_routes.into_iter().take(MAX_TABS.saturating_sub(1)) {
-            tabs.push(Tab::new(next_tab_id, r, true));
-            next_tab_id += 1;
-        }
-        let active_tab = tabs.len();
-        let mut first = Tab::new(next_tab_id, start.clone(), false);
-        if independent_tab_playback { first.player = Some(p.clone()); }
-        tabs.push(first);
-        next_tab_id += 1;
         Self {
             tabs,
             active_tab,
             next_tab_id,
             independent_tab_playback,
+            latest_profile: initial_profile,
             had_mini_video: false,
             route: start,
             page,
@@ -1365,12 +1402,13 @@ impl AppView {
                                 if !t.sign_in_pending(attempt) {
                                     return false;
                                 }
-                                let acc = grant.activate();
+                                let (idx, acc) = grant.activate();
+                                t.apply_signed_in_profile(idx, cx);
                                 t.dialog = None;
                                 t.login.code = None;
-                                t.reload_page = true;
                                 toast(cx, tf!("Signed in as {0}", acc.name));
                                 cx.notify();
+                                cx.refresh_windows();
                                 true
                             })
                             .unwrap_or(false);
@@ -1650,8 +1688,180 @@ impl AppView {
         col.into_any_element()
     }
 
+    fn active_profile(&self) -> TabProfile {
+        self.tabs[self.active_tab].profile
+    }
+
+    fn active_tab_owns_player(&self, cx: &App) -> bool {
+        if self.independent_tab_playback {
+            return true;
+        }
+        matches!(self.route, Route::Watch { .. } | Route::Shorts(_))
+            || player(cx).read(cx).owner_tab_id == Some(self.tabs[self.active_tab].id)
+    }
+
+    fn apply_runtime_profile(&self, profile: TabProfile) {
+        match profile {
+            TabProfile::Incognito { .. } => {
+                crate::incognito::set_runtime(true);
+            }
+            TabProfile::Account(i) => {
+                crate::incognito::set_runtime(false);
+                crate::api::auth::set_active_runtime(Some(i));
+            }
+            TabProfile::SignedOut => {
+                crate::incognito::set_runtime(false);
+                crate::api::auth::set_active_runtime(None);
+            }
+        }
+    }
+
+    fn clear_profile_caches(&mut self) {
+        self.yt_playlists = None;
+        self.yt_playlist_session = None;
+        self.yt_saved.clear();
+        self.favorite_membership = None;
+        self.sidebar_cache = None;
+        self.history_suggestions.clear();
+        self.suggestions.clear();
+    }
+
+    fn stop_active_tab_playback(&mut self, cx: &mut Context<Self>) {
+        if !self.active_tab_owns_player(cx) {
+            return;
+        }
+        let active_player = player(cx);
+        if crate::ui::pip::owner(cx).as_ref() == Some(&active_player) {
+            if let Some(pip) = crate::ui::pip::handle(cx) {
+                let _ = pip.update(cx, |_, window, cx| crate::ui::pip::close(window, cx));
+            }
+        }
+        crate::ui::music::set(false, cx);
+        active_player.update(cx, |pl, cx| pl.stop(cx));
+    }
+
+    fn apply_signed_in_profile(&mut self, idx: usize, cx: &mut Context<Self>) {
+        let prev = self.active_profile();
+        let target = TabProfile::Account(idx);
+        if prev.is_incognito() {
+            self.stop_active_tab_playback(cx);
+            self.history.clear();
+            self.forward.clear();
+            if matches!(self.route, Route::Watch { .. } | Route::Shorts(_) | Route::LocalPlaylist(_)) {
+                self.route = Route::Home;
+            }
+            self.rebuild_page = true;
+        } else {
+            self.reload_page = true;
+        }
+        self.tabs[self.active_tab].profile = target;
+        self.latest_profile = target;
+        self.apply_runtime_profile(target);
+        self.clear_profile_caches();
+    }
+
+    fn switch_account_in_active_tab(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(acc) = crate::api::auth::select_account(index) else {
+            return;
+        };
+        let prev = self.active_profile();
+        let target = TabProfile::Account(index);
+        if prev.same_identity(target) {
+            return;
+        }
+        cx.set_global(OpenMenu(None));
+        crate::player::preview::stop(cx);
+        self.drawer_open = false;
+        self.dl_panel = false;
+        self.show_suggestions = false;
+        self.sel_suggestion = None;
+        if prev.is_incognito() {
+            self.pending_watch_sync = None;
+            self.stop_active_tab_playback(cx);
+            self.history.clear();
+            self.forward.clear();
+            if matches!(self.route, Route::Watch { .. } | Route::Shorts(_) | Route::LocalPlaylist(_)) {
+                self.route = Route::Home;
+            }
+            self.rebuild_page = true;
+        } else {
+            if self.active_tab_owns_player(cx) {
+                player(cx).update(cx, |pl, _| pl.finish_playback_history());
+            }
+            self.reload_page = true;
+        }
+        self.tabs[self.active_tab].profile = target;
+        self.latest_profile = target;
+        self.apply_runtime_profile(target);
+        self.clear_profile_caches();
+        super::history::refresh_current(cx, false);
+        toast(cx, tf!("Switched to {0}", acc.name));
+        cx.notify();
+        cx.refresh_windows();
+        cx.spawn(async move |_, cx| {
+            let _ = blocking(auth::sync_subscriptions).await;
+            let _ = cx.update(|cx| cx.refresh_windows());
+        })
+        .detach();
+    }
+
+    fn sign_out_active_tab(&mut self, cx: &mut Context<Self>) {
+        if !self.active_profile().is_incognito() && self.active_tab_owns_player(cx) {
+            player(cx).update(cx, |pl, _| pl.finish_playback_history());
+        }
+        if let Some(removed_idx) = crate::api::auth::sign_out() {
+            for (i, tab) in self.tabs.iter_mut().enumerate() {
+                let (next, changed) = tab.profile.on_account_removed(removed_idx);
+                tab.profile = next;
+                if changed && i != self.active_tab {
+                    tab.page = None;
+                }
+            }
+        }
+        self.tabs[self.active_tab].profile = TabProfile::SignedOut;
+        self.latest_profile = TabProfile::SignedOut;
+        self.apply_runtime_profile(TabProfile::SignedOut);
+        self.clear_profile_caches();
+        self.reload_page = true;
+        super::history::refresh_current(cx, false);
+        toast(cx, t("Signed out"));
+        cx.notify();
+        cx.refresh_windows();
+    }
+
+    fn remove_saved_account(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.active_profile() == TabProfile::Account(index) && self.active_tab_owns_player(cx) {
+            player(cx).update(cx, |pl, _| pl.finish_playback_history());
+        }
+        let removed = crate::api::auth::remove_account(index);
+        let mut active_changed = false;
+        for (i, tab) in self.tabs.iter_mut().enumerate() {
+            let (next, changed) = tab.profile.on_account_removed(index);
+            tab.profile = next;
+            if i == self.active_tab {
+                active_changed = changed;
+            } else if changed {
+                tab.page = None;
+            }
+        }
+        let (next_latest, _) = self.latest_profile.on_account_removed(index);
+        self.latest_profile = next_latest;
+        self.apply_runtime_profile(self.active_profile());
+        if active_changed {
+            self.clear_profile_caches();
+            self.reload_page = true;
+            super::history::refresh_current(cx, false);
+        }
+        if let Some(acc) = removed {
+            toast(cx, tf!("Removed {0}", acc.name));
+        }
+        cx.notify();
+        cx.refresh_windows();
+    }
+
     fn set_incognito_mode(&mut self, on: bool, cx: &mut Context<Self>) {
-        if crate::incognito::active() == on {
+        let prev = self.active_profile();
+        if prev.is_incognito() == on {
             return;
         }
         cx.set_global(OpenMenu(None));
@@ -1661,44 +1871,18 @@ impl AppView {
         self.dl_panel = false;
         self.show_suggestions = false;
         self.sel_suggestion = None;
-        self.history_suggestions.clear();
-        self.suggestions.clear();
         self.pending_watch_sync = None;
-        if let Some(pip) = crate::ui::pip::handle(cx) {
-            let _ = pip.update(cx, |_, window, cx| crate::ui::pip::close(window, cx));
-        }
-        crate::ui::music::set(false, cx);
-        // Stop playback before toggling so entering Incognito flushes the normal
-        // session's final progress/ping and exiting drops Incognito playback silently.
-        let active_player = player(cx);
-        let mut players: Vec<Entity<Player>> = vec![active_player];
-        for tab in &self.tabs {
-            if let Some(p) = &tab.player {
-                if !players.contains(p) {
-                    players.push(p.clone());
-                }
-            }
-        }
-        for p in players {
-            p.update(cx, |pl, cx| pl.stop(cx));
-        }
-        crate::incognito::set(on);
+        // Stop only this tab's own playback so switching to/from Incognito in one tab
+        // never interrupts videos playing in other tabs.
+        self.stop_active_tab_playback(cx);
+        let account_count = crate::api::auth::saved_account_count();
+        let next = if on { prev.turn_on_incognito() } else { prev.turn_off_incognito(account_count) };
+        self.tabs[self.active_tab].profile = next;
+        self.latest_profile = next;
+        self.apply_runtime_profile(next);
+        self.clear_profile_caches();
         self.history.clear();
         self.forward.clear();
-        self.yt_playlists = None;
-        self.yt_playlist_session = None;
-        self.yt_saved.clear();
-        self.favorite_membership = None;
-        self.sidebar_cache = None;
-        for tab in &mut self.tabs {
-            tab.page = None;
-            tab.history.clear();
-            tab.forward.clear();
-            tab.playback = None;
-            if matches!(tab.route, Route::Watch { .. } | Route::Shorts(_) | Route::LocalPlaylist(_)) {
-                tab.route = Route::Home;
-            }
-        }
         if matches!(self.route, Route::Watch { .. } | Route::Shorts(_) | Route::LocalPlaylist(_)) {
             self.route = Route::Home;
         }
@@ -1920,9 +2104,10 @@ impl AppView {
         }
         let id = self.next_tab_id;
         self.next_tab_id += 1;
-        // right after the current tab, like a browser
+        // right after the current tab, like a browser; inherit the latest profile choice
         let at = self.active_tab + 1;
-        self.tabs.insert(at, Tab::new(id, route, false));
+        let profile = self.latest_profile.normalize(crate::api::auth::saved_account_count());
+        self.tabs.insert(at, Tab::new(id, route, false, profile));
         if switch {
             self.switch_tab(at, window, cx);
         } else {
@@ -1939,6 +2124,7 @@ impl AppView {
         crate::player::preview::stop(cx);
         crate::ui::image_cache::on_navigate(cx);
         self.drawer_open = false;
+        let old_profile = self.tabs[self.active_tab].profile;
         // park the shown tab
         let cur = &mut self.tabs[self.active_tab];
         cur.route = self.route.clone();
@@ -1964,6 +2150,14 @@ impl AppView {
         self.active_tab = index;
         if self.independent_tab_playback {
             self.activate_tab_player(index, cx);
+        }
+        let next_profile = self.tabs[index].profile.normalize(crate::api::auth::saved_account_count());
+        self.tabs[index].profile = next_profile;
+        cx.set_global(ActiveTabId(Some(self.tabs[index].id)));
+        self.apply_runtime_profile(next_profile);
+        let profile_changed = !old_profile.same_identity(next_profile);
+        if profile_changed {
+            self.clear_profile_caches();
         }
         let next = self.tabs[index].clone();
         self.route = next.route;
@@ -2008,9 +2202,15 @@ impl AppView {
         if cx.global::<UiState>().fullscreen && !matches!(self.route, Route::Watch { .. } | Route::Shorts(_)) {
             exit_fullscreen(window, cx);
         }
+        if profile_changed {
+            super::history::refresh_current(cx, false);
+        }
         window.set_window_title(&format!("{} - Stream Tube", self.route.title()));
         window.focus(&self.focus, cx);
         cx.notify();
+        if profile_changed {
+            cx.refresh_windows();
+        }
     }
 
     fn activate_tab_player(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -2155,12 +2355,29 @@ impl AppView {
             .border_b_1()
             .border_color(p.border)
             .overflow_x_scroll();
+        let saved_count = crate::api::auth::saved_account_count();
+        let show_account_badges = saved_count > 1
+            || self.tabs.first().is_some_and(|first| self.tabs.iter().any(|t| !t.profile.same_identity(first.profile)));
         for i in 0..self.tabs.len() {
             let active = i == self.active_tab;
             let pinned = self.tabs[i].pinned;
+            let tab_profile = self.tabs[i].profile;
             let route = if active { self.route.clone() } else { self.tabs[i].route.clone() };
             let id = self.tabs[i].id;
             let label = Self::tab_label(&route, self.tabs[i].player.as_ref(), cx);
+            let profile_badge: Option<AnyElement> = if tab_profile.is_incognito() {
+                Some(icon("incognito").size_3p5().text_color(if active { p.text } else { p.text3 }).into_any_element())
+            } else if show_account_badges {
+                match tab_profile {
+                    TabProfile::Account(idx) => crate::api::auth::account_at(idx)
+                        .map(|acc| crate::ui::avatar(acc.avatar.as_deref(), px(15.), &acc.name, cx).into_any_element())
+                        .or_else(|| Some(icon("circle-user").size_3p5().text_color(p.text3).into_any_element())),
+                    TabProfile::SignedOut => Some(icon("circle-user").size_3p5().text_color(p.text3).into_any_element()),
+                    TabProfile::Incognito { .. } => None,
+                }
+            } else {
+                None
+            };
             strip = strip.child(
                 div()
                     .id(("tab", id))
@@ -2223,6 +2440,7 @@ impl AppView {
                         }),
                     )
                     .child(icon(Self::tab_icon(&route)).size_4().text_color(if active { p.accent } else { p.text2 }))
+                    .children(profile_badge)
                     .child(
                         div()
                             .flex_1()
@@ -4277,7 +4495,7 @@ impl Render for AppView {
             window.set_window_title(&format!("{} - Stream Tube", self.route.title()));
         } else if std::mem::take(&mut self.reload_page) {
             // account changed: feeds that depend on it are rebuilt (the watch page keeps playing)
-            if matches!(self.route, Route::Home | Route::Subscriptions | Route::Channels) {
+            if matches!(self.route, Route::Home | Route::Subscriptions | Route::Channels | Route::History | Route::Library) {
                 self.page = build_page(&self.route, window, cx);
             }
         }
@@ -4900,4 +5118,73 @@ fn menu_checkbox(on: bool) -> impl IntoElement {
                 .bg(if on { hsla(0., 0., 1., 1.) } else { hsla(0., 0., 0.75, 1.) })
                 .shadow_sm(),
         )
+}
+
+#[cfg(test)]
+mod tab_profile_tests {
+    use super::TabProfile;
+
+    #[test]
+    fn incognito_toggle_preserves_restore_account_and_restores_cleanly() {
+        let p = TabProfile::Account(1).turn_on_incognito();
+        assert_eq!(p, TabProfile::Incognito { restore_account: Some(1) });
+        assert!(p.is_incognito());
+        assert_eq!(p.turn_off_incognito(2), TabProfile::Account(1));
+        // If restored account index is no longer valid, falls back cleanly to SignedOut
+        assert_eq!(p.turn_off_incognito(1), TabProfile::SignedOut);
+
+        let signed_out = TabProfile::SignedOut.turn_on_incognito();
+        assert_eq!(signed_out, TabProfile::Incognito { restore_account: None });
+        assert_eq!(signed_out.turn_off_incognito(3), TabProfile::SignedOut);
+    }
+
+    #[test]
+    fn account_removal_shifts_higher_indices_and_resets_removed_tab() {
+        let mut tabs = [
+            TabProfile::Account(0),
+            TabProfile::Account(1),
+            TabProfile::Account(2),
+            TabProfile::Incognito { restore_account: Some(2) },
+        ];
+        let mut changed = [false; 4];
+        for (i, tab) in tabs.iter_mut().enumerate() {
+            let (next, c) = tab.on_account_removed(1);
+            *tab = next;
+            changed[i] = c;
+        }
+        assert_eq!(tabs[0], TabProfile::Account(0));
+        assert!(!changed[0]);
+        assert_eq!(tabs[1], TabProfile::SignedOut);
+        assert!(changed[1]);
+        assert_eq!(tabs[2], TabProfile::Account(1));
+        assert!(!changed[2]);
+        assert_eq!(tabs[3], TabProfile::Incognito { restore_account: Some(1) });
+        assert!(!changed[3]);
+    }
+
+    #[test]
+    fn latest_profile_inheritance_sequence() {
+        // Tab 1 starts on Account(0); Tab 2 opens and enables Incognito -> latest = Incognito;
+        // Tab 3 opens and inherits Incognito while Tab 1 remains Account(0).
+        // Switching Tab 2 to Account(1) updates latest = Account(1); Tab 4 inherits Account(1).
+        let tab1 = TabProfile::Account(0);
+        let mut latest = tab1;
+
+        let mut tab2 = latest.normalize(2);
+        tab2 = tab2.turn_on_incognito();
+        latest = tab2;
+
+        let tab3 = latest.normalize(2);
+        assert!(tab1 == TabProfile::Account(0));
+        assert!(tab2.is_incognito());
+        assert!(tab3.is_incognito());
+
+        tab2 = TabProfile::Account(1);
+        latest = tab2;
+        let tab4 = latest.normalize(2);
+        assert_eq!(tab1, TabProfile::Account(0));
+        assert_eq!(tab2, TabProfile::Account(1));
+        assert!(tab3.is_incognito());
+        assert_eq!(tab4, TabProfile::Account(1));
+    }
 }

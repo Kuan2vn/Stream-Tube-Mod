@@ -896,7 +896,7 @@ pub fn history_add(v: &VideoItem) {
 /// the Shorts feed has no title until its page loads), keeping when it was
 /// watched. Entries that already have a title are left alone.
 pub fn history_fill_details(v: &VideoItem) {
-    if !settings_snapshot().history_enabled || v.title.is_empty() {
+    if crate::incognito::active() || !settings_snapshot().history_enabled || v.title.is_empty() {
         return;
     }
     let Ok(j) = serde_json::to_string(v) else { return };

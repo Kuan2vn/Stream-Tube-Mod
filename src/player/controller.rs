@@ -152,6 +152,11 @@ pub struct Player {
     pub audio_track: Option<String>,
     /// "Stats for nerds" overlay
     pub show_stats: bool,
+    /// Snapshot of whether the current video started under Incognito mode (prevents
+    /// background Incognito playback from leaking into another tab's history).
+    pub(crate) playback_incognito: bool,
+    /// Tab id that last started playback in this player (used when sharing one player).
+    pub(crate) owner_tab_id: Option<u64>,
 }
 
 impl EventEmitter<PlayerEvent> for Player {}
@@ -361,6 +366,8 @@ impl Player {
             last_activity: std::time::Instant::now(),
             audio_track: None,
             show_stats: false,
+            playback_incognito: false,
+            owner_tab_id: None,
         }
         .with_cx(cx)
     }
@@ -1062,7 +1069,7 @@ impl Player {
             }
         }
         // progress save
-        if !self.loading && !self.eof && (t - self.last_progress_save).abs() >= 5.0 {
+        if !self.loading && !self.eof && !self.playback_incognito && (t - self.last_progress_save).abs() >= 5.0 {
             self.save_progress(self.paused);
             if let Some(report) = &self.history_report {
                 report.progress(t, !self.paused, false);
@@ -1157,6 +1164,9 @@ impl Player {
     }
 
     pub(crate) fn save_progress(&mut self, force: bool) {
+        if self.playback_incognito {
+            return;
+        }
         if let Some(v) = &self.video {
             if self.time > 0.0 || (force && (self.playback_ready || self.last_progress_save > 0.0 || self.eof)) {
                 // the periodic save goes to a background thread; a forced one (switching
@@ -1247,8 +1257,14 @@ impl Player {
         // mpv can still redraw the stopped video's last picture (when the player moves to
         // another page's slot, say): hold it back until the new video's first picture
         self.hold_picture = Some(mpv.presented_frames());
-        store::history_add(&video);
-        self.history_report = crate::api::web::PlaybackReport::new(video.id.clone(), serial);
+        self.playback_incognito = crate::incognito::active();
+        if self.foreground {
+            self.owner_tab_id = crate::ui::app::active_tab_id(cx);
+        }
+        if !self.playback_incognito {
+            store::history_add(&video);
+            self.history_report = crate::api::web::PlaybackReport::new(video.id.clone(), serial);
+        }
         self.sync_idle(cx);
         let s = store::settings_snapshot();
         let id = video.id.clone();
@@ -1828,8 +1844,10 @@ impl Player {
     pub fn toggle_pause(&mut self, cx: &mut App) {
         if self.eof {
             self.eof = false;
-            if let Some(video) = &self.video {
-                self.history_report = crate::api::web::PlaybackReport::new(video.id.clone(), self.load_serial);
+            if !self.playback_incognito {
+                if let Some(video) = &self.video {
+                    self.history_report = crate::api::web::PlaybackReport::new(video.id.clone(), self.load_serial);
+                }
             }
             self.seek_to(0.0);
             self.set_paused(false, cx);
@@ -1853,7 +1871,8 @@ impl Player {
     }
 
     fn updated_position_while_paused(&self) -> Option<f64> {
-        if crate::incognito::active()
+        if self.playback_incognito
+            || crate::incognito::active()
             || !store::settings_snapshot().history_enabled
             || !self.paused
             || !self.playback_ready
@@ -2220,6 +2239,8 @@ impl Player {
         self.streams = None;
         self.sub_text.clear();
         self.loading = false;
+        self.playback_incognito = false;
+        self.owner_tab_id = None;
         self.autoplay_next = None;
         self.played_before.clear();
         self.reset_queue();
