@@ -257,7 +257,17 @@ pub(crate) fn begin_mini_drag(start: Point<Pixels>, cx: &mut App) {
         app.update(cx, |a, cx| {
             if a.mini_drag.is_none() {
                 let (right, bottom, w) = a.mini_geom;
-                a.mini_drag = Some(MiniDrag { edge: MiniResizeEdge::Move, start, right, bottom, w, moved: true, from_video: true });
+                a.mini_drag = Some(MiniDrag {
+                    edge: MiniResizeEdge::Move,
+                    start,
+                    right,
+                    bottom,
+                    w,
+                    moved: true,
+                    from_video: true,
+                    expand_left: true,
+                    expand_up: true,
+                });
                 cx.notify();
             }
         });
@@ -3854,10 +3864,28 @@ impl AppView {
         let (right, bottom, w) = self.mini_geom;
         let h = w / aspect;
         let start = |edge: MiniResizeEdge| {
-            cx.listener(move |this: &mut Self, ev: &MouseDownEvent, _, cx| {
+            cx.listener(move |this: &mut Self, ev: &MouseDownEvent, window, cx| {
                 cx.stop_propagation();
                 let (right, bottom, w) = this.mini_geom;
-                this.mini_drag = Some(MiniDrag { edge, start: ev.position, right, bottom, w, moved: false, from_video: false });
+                let aspect = mini_aspect(player(cx).read(cx).video_size);
+                let vp = window.viewport_size();
+                let vw: f32 = vp.width.into();
+                let vh: f32 = vp.height.into();
+                let mid_x = vw - right - w * 0.5;
+                let mid_y = vh - bottom - (w / aspect + MINI_INFO_H) * 0.5;
+                let expand_left = f32::from(ev.position.x) <= mid_x;
+                let expand_up = f32::from(ev.position.y) <= mid_y;
+                this.mini_drag = Some(MiniDrag {
+                    edge,
+                    start: ev.position,
+                    right,
+                    bottom,
+                    w,
+                    moved: false,
+                    from_video: false,
+                    expand_left,
+                    expand_up,
+                });
                 cx.notify();
             })
         };
@@ -3954,7 +3982,7 @@ impl AppView {
                     }
                     let vp = window.viewport_size();
                     let aspect = mini_aspect(player(cx).read(cx).video_size);
-                    this.mini_geom = apply_mini_drag(d.edge, (d.right, d.bottom, d.w), dx, dy, vp.width.into(), vp.height.into(), aspect);
+                    this.mini_geom = apply_mini_drag(d.edge, (d.right, d.bottom, d.w), dx, dy, vp.width.into(), vp.height.into(), aspect, d.expand_left, d.expand_up);
                     cx.notify();
                 }))
                 .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.end_mini_drag(cx)))
@@ -4992,6 +5020,8 @@ struct MiniDrag {
     moved: bool,
     /// started by dragging the video (`begin_mini_drag`), not the title strip
     from_video: bool,
+    expand_left: bool,
+    expand_up: bool,
 }
 
 const MINI_MIN_W: f32 = 260.0;
@@ -5008,7 +5038,7 @@ fn mini_aspect(video_size: (f64, f64)) -> f32 {
     16.0 / 9.0
 }
 
-fn apply_mini_drag(edge: MiniResizeEdge, (right, bottom, w): (f32, f32, f32), dx: f32, dy: f32, vw: f32, vh: f32, aspect: f32) -> (f32, f32, f32) {
+fn apply_mini_drag(edge: MiniResizeEdge, (right, bottom, w): (f32, f32, f32), dx: f32, dy: f32, vw: f32, vh: f32, aspect: f32, expand_left: bool, expand_up: bool) -> (f32, f32, f32) {
     let aspect = if aspect.is_finite() && aspect > 0.0 { aspect } else { 16.0 / 9.0 };
     if edge == MiniResizeEdge::Move {
         return clamp_mini((right - dx, bottom - dy, w), vw, vh, aspect);
@@ -5028,8 +5058,18 @@ fn apply_mini_drag(edge: MiniResizeEdge, (right, bottom, w): (f32, f32, f32), dx
         MiniResizeEdge::BottomLeft => if dx.abs() >= dy_w.abs() { -dx } else { dy_w },
         MiniResizeEdge::BottomRight => if dx.abs() >= dy_w.abs() { dx } else { dy_w },
     };
-    let anchor_left = matches!(edge, MiniResizeEdge::Right | MiniResizeEdge::TopRight | MiniResizeEdge::BottomRight);
-    let anchor_top = matches!(edge, MiniResizeEdge::Bottom | MiniResizeEdge::BottomLeft | MiniResizeEdge::BottomRight);
+    let anchor_left = match edge {
+        MiniResizeEdge::Right | MiniResizeEdge::TopRight | MiniResizeEdge::BottomRight => true,
+        MiniResizeEdge::Left | MiniResizeEdge::TopLeft | MiniResizeEdge::BottomLeft => false,
+        MiniResizeEdge::Top | MiniResizeEdge::Bottom => !expand_left,
+        MiniResizeEdge::Move => unreachable!(),
+    };
+    let anchor_top = match edge {
+        MiniResizeEdge::Bottom | MiniResizeEdge::BottomLeft | MiniResizeEdge::BottomRight => true,
+        MiniResizeEdge::Top | MiniResizeEdge::TopLeft | MiniResizeEdge::TopRight => false,
+        MiniResizeEdge::Left | MiniResizeEdge::Right => !expand_up,
+        MiniResizeEdge::Move => unreachable!(),
+    };
     let horiz_limit = if anchor_left { vw - left - 8.0 } else { vw - right - 8.0 };
     let vert_limit_h = if anchor_top { vh - top - 8.0 } else { vh - bottom - 8.0 };
     let vert_limit_w = (vert_limit_h - MINI_INFO_H) * aspect;
@@ -5060,7 +5100,7 @@ mod mini_resize_tests {
     #[test]
     fn top_left_keeps_right_and_bottom_anchored() {
         let aspect = 16.0 / 9.0;
-        let (r, b, w) = apply_mini_drag(MiniResizeEdge::TopLeft, (100.0, 100.0, 400.0), -80.0, 0.0, 1200.0, 800.0, aspect);
+        let (r, b, w) = apply_mini_drag(MiniResizeEdge::TopLeft, (100.0, 100.0, 400.0), -80.0, 0.0, 1200.0, 800.0, aspect, true, true);
         assert!((r - 100.0).abs() < 0.01);
         assert!((b - 100.0).abs() < 0.01);
         assert!((w - 480.0).abs() < 0.01);
@@ -5074,7 +5114,7 @@ mod mini_resize_tests {
         let init_h = 400.0 / aspect + MINI_INFO_H;
         let left0 = vw - 100.0 - 400.0;
         let top0 = vh - 100.0 - init_h;
-        let (r, b, w) = apply_mini_drag(MiniResizeEdge::BottomRight, (100.0, 100.0, 400.0), 80.0, 0.0, vw, vh, aspect);
+        let (r, b, w) = apply_mini_drag(MiniResizeEdge::BottomRight, (100.0, 100.0, 400.0), 80.0, 0.0, vw, vh, aspect, false, false);
         let new_h = w / aspect + MINI_INFO_H;
         assert!((w - 480.0).abs() < 0.01);
         assert!(((vw - r - w) - left0).abs() < 0.01);
@@ -5089,22 +5129,57 @@ mod mini_resize_tests {
         let init_h = 400.0 / aspect + MINI_INFO_H;
         let left0 = vw - 100.0 - 400.0; // 700
         let top0 = vh - 100.0 - init_h;
-        // Dragging Right huge amount hits vw - left0 - 8 = 492 without moving left0 or bottom
-        let (r, b, w) = apply_mini_drag(MiniResizeEdge::Right, (100.0, 100.0, 400.0), 500.0, 0.0, vw, vh, aspect);
+        // Dragging Right (top half -> expand_up=true) hits vw - left0 - 8 = 492 without moving left0 or bottom
+        let (r, b, w) = apply_mini_drag(MiniResizeEdge::Right, (100.0, 100.0, 400.0), 500.0, 0.0, vw, vh, aspect, false, true);
         assert!((w - 492.0).abs() < 0.01);
         assert!(((vw - r - w) - left0).abs() < 0.01);
         assert!((b - 100.0).abs() < 0.01);
 
-        // Dragging Bottom clamps cleanly to vh - top0 - 8 without moving right or top0
-        let (r2, b2, w2) = apply_mini_drag(MiniResizeEdge::Bottom, (100.0, 100.0, 400.0), 0.0, 500.0, vw, vh, aspect);
+        // Dragging Bottom (left half -> expand_left=true) clamps cleanly to vh - top0 - 8 without moving right or top0
+        let (r2, b2, w2) = apply_mini_drag(MiniResizeEdge::Bottom, (100.0, 100.0, 400.0), 0.0, 500.0, vw, vh, aspect, true, false);
         let h2 = w2 / aspect + MINI_INFO_H;
         assert!((r2 - 100.0).abs() < 0.01);
         assert!(((vh - b2 - h2) - top0).abs() < 0.01);
     }
 
     #[test]
+    fn half_edge_direction_controls_perpendicular_expansion() {
+        let aspect = 16.0 / 9.0;
+        let vw = 1200.0;
+        let vh = 800.0;
+        let init_h = 400.0 / aspect + MINI_INFO_H;
+        let left0 = vw - 100.0 - 400.0;
+        let top0 = vh - 100.0 - init_h;
+
+        // Top edge, left half (expand_left=true): expands left (right anchored at 100)
+        let (r_l, b_l, w_l) = apply_mini_drag(MiniResizeEdge::Top, (100.0, 100.0, 400.0), 0.0, -45.0, vw, vh, aspect, true, true);
+        assert!((w_l - 480.0).abs() < 0.01);
+        assert!((r_l - 100.0).abs() < 0.01);
+        assert!((b_l - 100.0).abs() < 0.01);
+
+        // Top edge, right half (expand_left=false): expands right (left anchored at left0)
+        let (r_r, b_r, w_r) = apply_mini_drag(MiniResizeEdge::Top, (100.0, 100.0, 400.0), 0.0, -45.0, vw, vh, aspect, false, true);
+        assert!((w_r - 480.0).abs() < 0.01);
+        assert!(((vw - r_r - w_r) - left0).abs() < 0.01);
+        assert!((b_r - 100.0).abs() < 0.01);
+
+        // Left edge, top half (expand_up=true): expands upward (bottom anchored at 100)
+        let (r_u, b_u, w_u) = apply_mini_drag(MiniResizeEdge::Left, (100.0, 100.0, 400.0), -80.0, 0.0, vw, vh, aspect, true, true);
+        assert!((w_u - 480.0).abs() < 0.01);
+        assert!((r_u - 100.0).abs() < 0.01);
+        assert!((b_u - 100.0).abs() < 0.01);
+
+        // Left edge, bottom half (expand_up=false): expands downward (top anchored at top0)
+        let (r_d, b_d, w_d) = apply_mini_drag(MiniResizeEdge::Left, (100.0, 100.0, 400.0), -80.0, 0.0, vw, vh, aspect, true, false);
+        let h_d = w_d / aspect + MINI_INFO_H;
+        assert!((w_d - 480.0).abs() < 0.01);
+        assert!((r_d - 100.0).abs() < 0.01);
+        assert!(((vh - b_d - h_d) - top0).abs() < 0.01);
+    }
+
+    #[test]
     fn move_shifts_position_without_changing_width() {
-        let (r, b, w) = apply_mini_drag(MiniResizeEdge::Move, (100.0, 100.0, 400.0), -50.0, -30.0, 1200.0, 800.0, 16.0 / 9.0);
+        let (r, b, w) = apply_mini_drag(MiniResizeEdge::Move, (100.0, 100.0, 400.0), -50.0, -30.0, 1200.0, 800.0, 16.0 / 9.0, true, true);
         assert!((r - 150.0).abs() < 0.01);
         assert!((b - 130.0).abs() < 0.01);
         assert!((w - 400.0).abs() < 0.01);
@@ -5114,15 +5189,14 @@ mod mini_resize_tests {
     fn preserves_non_16_9_aspect_ratios_across_vertical_and_corner_drags() {
         let a_4_3 = mini_aspect((1440.0, 1080.0));
         assert!((a_4_3 - 4.0 / 3.0).abs() < 0.001);
-        let (_, _, w) = apply_mini_drag(MiniResizeEdge::Top, (80.0, 80.0, 360.0), 0.0, -60.0, 1200.0, 900.0, a_4_3);
-        // dy = -60 at 4:3 -> grow width by 60 * 4/3 = 80 -> w = 440
+        let (_, _, w) = apply_mini_drag(MiniResizeEdge::Top, (80.0, 80.0, 360.0), 0.0, -60.0, 1200.0, 900.0, a_4_3, true, true);
         assert!((w - 440.0).abs() < 0.01);
         let video_h = w / a_4_3;
         assert!((w / video_h - a_4_3).abs() < 0.001);
 
         let a_9_16 = mini_aspect((1080.0, 1920.0));
         assert!((a_9_16 - 9.0 / 16.0).abs() < 0.001);
-        let (_, _, w_v) = apply_mini_drag(MiniResizeEdge::BottomLeft, (80.0, 120.0, 280.0), -40.0, 0.0, 1200.0, 1000.0, a_9_16);
+        let (_, _, w_v) = apply_mini_drag(MiniResizeEdge::BottomLeft, (80.0, 120.0, 280.0), -40.0, 0.0, 1200.0, 1000.0, a_9_16, true, false);
         assert!((w_v - 320.0).abs() < 0.01);
         let video_h_v = w_v / a_9_16;
         assert!((w_v / video_h_v - a_9_16).abs() < 0.001);

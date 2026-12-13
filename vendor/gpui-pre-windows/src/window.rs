@@ -93,6 +93,7 @@ pub struct WindowsWindowState {
     hwnd: HWND,
     pub(crate) a11y: RefCell<Option<A11yState>>,
     pub mouse_position: Cell<Point<Pixels>>,
+    pub(crate) sizing_anchor: Cell<Option<(bool, bool)>>,
 }
 
 pub(crate) struct WindowsWindowInner {
@@ -197,6 +198,7 @@ impl WindowsWindowState {
             touch_pan: Cell::new(None),
             a11y: RefCell::new(None),
             mouse_position: Cell::new(Point::default()),
+            sizing_anchor: Cell::new(None),
         })
     }
 
