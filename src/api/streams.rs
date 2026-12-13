@@ -49,7 +49,7 @@ pub fn prefetch_on_hover(video_id: &str) {
     let seq = SEQ.fetch_add(1, Ordering::SeqCst) + 1;
     let id = video_id.to_string();
     std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(180));
+        std::thread::sleep(std::time::Duration::from_millis(100));
         if SEQ.load(Ordering::SeqCst) == seq {
             prefetch(&id);
         }
@@ -317,10 +317,11 @@ pub fn visitor_data() -> Option<String> {
     Some(v)
 }
 
-/// Pre-warms `visitor_data()` and the `www.youtube.com` TLS connection pool on startup.
+/// Pre-warms `visitor_data()` and the YouTube + manifest TLS connection pools on startup.
 pub fn warm_visitor_data() {
     let _ = std::thread::Builder::new().name("visitor-warm".into()).spawn(|| {
         let _ = visitor_data();
+        http::warm_host("https://manifest.googlevideo.com/generate_204");
     });
 }
 
@@ -623,13 +624,17 @@ fn hls_variants(video_id: &str, master_url: &str, vod: bool) -> Result<(Vec<Stre
             let video_task = video_warm_url.as_deref().map(|vurl| {
                 scope.spawn(move || {
                     if let Ok(body) = http::get_text(vurl) {
-                        crate::player::proxy::remember_vod_playlist(vurl, body.into());
+                        let arc: std::sync::Arc<str> = body.into();
+                        crate::player::proxy::remember_vod_playlist(vurl, arc.clone());
+                        crate::player::proxy::prewarm_vod_media(master_url, vurl, &arc);
                     }
                 })
             });
             let audio_res = audio_probe_url.as_deref().map(|aurl| {
                 http::get_text(aurl).map(|body| {
-                    crate::player::proxy::remember_vod_playlist(aurl, body.into());
+                    let arc: std::sync::Arc<str> = body.into();
+                    crate::player::proxy::remember_vod_playlist(aurl, arc.clone());
+                    crate::player::proxy::prewarm_vod_media(master_url, aurl, &arc);
                 })
             });
             if let Some(t) = video_task {

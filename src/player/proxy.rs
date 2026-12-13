@@ -553,7 +553,8 @@ fn serve_playlist(conn: &mut TcpStream, p: &Proxy, url: &str, max_height: u32, a
 fn serve_pass(conn: &mut TcpStream, url: &str, range: Option<(u64, Option<u64>)>, head_only: bool, keep_alive: bool) -> std::io::Result<bool> {
     let conn_hdr = if keep_alive { "keep-alive" } else { "close" };
     if matches!(range, None | Some((0, None))) && !head_only {
-        if let Some((body, mime)) = take_opening(url) {
+        if let Some((body, mime)) = cached_init(url).or_else(|| take_opening(url)).or_else(|| take_prewarm(url)) {
+            maybe_cache_init(url, &(body.clone(), mime.clone()));
             prefetch_next_segment(url);
             write!(
                 conn,
@@ -983,36 +984,65 @@ enum Slot {
     Failed,
 }
 
+struct IndexedPlaylist {
+    init_url: Option<Arc<str>>,
+    /// Sorted ascending by cumulative end timestamp (seconds).
+    segments: Vec<(f64, Arc<str>)>,
+}
+
 #[derive(Default)]
 struct Opening {
     /// bumps with every new video so late downloads of the previous one are dropped
     generation: u64,
+    master_url: String,
     slots: HashMap<String, Slot>,
     bytes: usize,
-    /// consecutive segment map (segment URL -> next segment URL) for the active foreground VOD video
-    next_segment: HashMap<String, String>,
+    playlists: Vec<IndexedPlaylist>,
+    /// Maps segment URL (shared Arc<str>) -> (playlist_idx, seg_idx).
+    segment_index: HashMap<Arc<str>, (usize, usize)>,
+    /// Active video's tiny fMP4 #EXT-X-MAP init sections (<= 64 KiB each, max 8) so seeks never refetch init.mp4.
+    init_cache: HashMap<Arc<str>, Body>,
+    reaper_active: bool,
+}
+
+#[derive(Default)]
+struct Prewarm {
+    generation: u64,
+    owner: String,
+    slots: HashMap<String, Slot>,
+    bytes: usize,
     reaper_active: bool,
 }
 
 static OPENING: Mutex<Option<Opening>> = Mutex::new(None);
 static OPENING_READY: parking_lot::Condvar = parking_lot::Condvar::new();
+static PREWARM: Mutex<Option<Prewarm>> = Mutex::new(None);
+static PREWARM_READY: parking_lot::Condvar = parking_lot::Condvar::new();
 const OPENING_SEGMENTS: usize = 3;
 const SEEK_SEGMENTS: usize = 2;
 const OPENING_LIMIT: usize = 24 << 20;
 const OPENING_TTL: std::time::Duration = std::time::Duration::from_secs(30);
-const MAX_NEXT_MAP_ENTRIES: usize = 8_000;
+const PREWARM_LIMIT: usize = 4 << 20;
+const PREWARM_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+const MAX_INDEXED_SEGS_PER_TRACK: usize = 5_000;
+const MAX_INIT_CACHE_ENTRY: usize = 64 * 1024;
+const MAX_INIT_CACHE_ENTRIES: usize = 8;
 
-fn prune_expired_locked(o: &mut Opening) {
+fn prune_slots_locked(slots: &mut HashMap<String, Slot>, bytes: &mut usize, ttl: std::time::Duration) {
     let mut freed = 0usize;
-    o.slots.retain(|_, slot| match slot {
-        Slot::Ready(b, at) if at.elapsed() >= OPENING_TTL => {
+    slots.retain(|_, slot| match slot {
+        Slot::Ready(b, at) if at.elapsed() >= ttl => {
             freed += b.0.len();
             false
         }
         Slot::Failed => false,
         _ => true,
     });
-    o.bytes = o.bytes.saturating_sub(freed);
+    *bytes = bytes.saturating_sub(freed);
+}
+
+fn prune_expired_locked(o: &mut Opening) {
+    prune_slots_locked(&mut o.slots, &mut o.bytes, OPENING_TTL);
 }
 
 fn ensure_reaper_locked(o: &mut Opening) {
@@ -1039,45 +1069,262 @@ fn ensure_reaper_locked(o: &mut Opening) {
     });
 }
 
-/// Releases all prefetched HLS buffers and next-segment mappings from RAM.
+fn ensure_prewarm_reaper_locked(p: &mut Prewarm) {
+    if p.reaper_active {
+        return;
+    }
+    p.reaper_active = true;
+    let generation = p.generation;
+    let _ = std::thread::Builder::new().name("prewarm-reaper".into()).spawn(move || {
+        loop {
+            std::thread::sleep(PREWARM_TTL);
+            let mut guard = PREWARM.lock();
+            let Some(p) = guard.as_mut() else { break };
+            if p.generation != generation {
+                break;
+            }
+            prune_slots_locked(&mut p.slots, &mut p.bytes, PREWARM_TTL);
+            let still_active = p.bytes > 0 || p.slots.values().any(|s| matches!(s, Slot::Pending));
+            if !still_active {
+                p.reaper_active = false;
+                break;
+            }
+        }
+    });
+}
+
+/// Releases all prefetched HLS buffers, indexed seek maps, init sections, and prewarm slots from RAM.
 pub(crate) fn clear_opening() {
     {
         let mut guard = OPENING.lock();
         if let Some(o) = guard.as_mut() {
             o.generation += 1;
+            o.master_url.clear();
             o.slots.clear();
-            o.next_segment.clear();
+            o.playlists.clear();
+            o.segment_index.clear();
+            o.init_cache.clear();
             o.bytes = 0;
             o.reaper_active = false;
         }
     }
+    {
+        let mut guard = PREWARM.lock();
+        if let Some(p) = guard.as_mut() {
+            p.generation += 1;
+            p.owner.clear();
+            p.slots.clear();
+            p.bytes = 0;
+            p.reaper_active = false;
+        }
+    }
     OPENING_READY.notify_all();
+    PREWARM_READY.notify_all();
 }
 
-fn record_next_segments(generation: u64, base: &str, text: &str) {
-    let base_parsed = url::Url::parse(base).ok();
-    let mut pairs = Vec::new();
-    let mut prev: Option<String> = None;
+/// Pre-warms only the init section + seg[0] of a VOD rendition playlist into the 4 MiB PREWARM cache.
+pub(crate) fn prewarm_vod_media(owner_master: &str, playlist_base: &str, text: &str) {
+    if text.contains("#EXT-X-BYTERANGE") || !text.lines().any(|l| l.trim() == "#EXT-X-ENDLIST") {
+        return;
+    }
+    let base_parsed = url::Url::parse(playlist_base).ok();
+    let media_urls: Vec<String> = first_opening_media(text)
+        .into_iter()
+        .filter_map(|u| playlist_url_with_base(base_parsed.as_ref(), &u))
+        .collect();
+    if media_urls.is_empty() {
+        return;
+    }
+    let (generation, to_fetch) = {
+        let mut guard = PREWARM.lock();
+        let p = guard.get_or_insert_with(Prewarm::default);
+        if p.owner != owner_master {
+            p.generation += 1;
+            p.owner = owner_master.to_owned();
+            p.slots.clear();
+            p.bytes = 0;
+            p.reaper_active = false;
+            PREWARM_READY.notify_all();
+        } else {
+            prune_slots_locked(&mut p.slots, &mut p.bytes, PREWARM_TTL);
+        }
+        let mut claimed = Vec::with_capacity(media_urls.len());
+        for url in media_urls {
+            if p.bytes < PREWARM_LIMIT && !p.slots.contains_key(&url) {
+                p.slots.insert(url.clone(), Slot::Pending);
+                claimed.push(url);
+            }
+        }
+        if !claimed.is_empty() {
+            ensure_prewarm_reaper_locked(p);
+        }
+        (p.generation, claimed)
+    };
+    for url in to_fetch {
+        std::thread::spawn(move || {
+            let body = fetch_bytes(&url);
+            let mut guard = PREWARM.lock();
+            if let Some(p) = guard.as_mut().filter(|p| p.generation == generation) {
+                if matches!(p.slots.get(&url), Some(Slot::Pending)) {
+                    prune_slots_locked(&mut p.slots, &mut p.bytes, PREWARM_TTL);
+                    let slot = match body {
+                        Some(b) if p.bytes + b.0.len() <= PREWARM_LIMIT => {
+                            p.bytes += b.0.len();
+                            Slot::Ready(b, std::time::Instant::now())
+                        }
+                        _ => Slot::Failed,
+                    };
+                    p.slots.insert(url, slot);
+                }
+            }
+            drop(guard);
+            PREWARM_READY.notify_all();
+        });
+    }
+}
+
+fn has_prewarm(url: &str) -> bool {
+    let mut guard = PREWARM.lock();
+    let Some(p) = guard.as_mut() else { return false };
+    prune_slots_locked(&mut p.slots, &mut p.bytes, PREWARM_TTL);
+    matches!(p.slots.get(url), Some(Slot::Pending | Slot::Ready(..)))
+}
+
+fn take_prewarm(url: &str) -> Option<Body> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    let mut guard = PREWARM.lock();
+    loop {
+        let p = guard.as_mut()?;
+        match p.slots.get(url)? {
+            Slot::Pending => {}
+            Slot::Failed => return None,
+            Slot::Ready(_, at) if at.elapsed() >= PREWARM_TTL => {
+                if let Some(Slot::Ready(expired, _)) = p.slots.remove(url) {
+                    p.bytes = p.bytes.saturating_sub(expired.0.len());
+                }
+                return None;
+            }
+            Slot::Ready(..) => {
+                let Some(Slot::Ready(body, _)) = p.slots.remove(url) else { return None };
+                p.bytes = p.bytes.saturating_sub(body.0.len());
+                if crate::perf::on() {
+                    eprintln!("[proxy] prewarm served {} bytes", body.0.len());
+                }
+                return Some(body);
+            }
+        }
+        if PREWARM_READY.wait_until(&mut guard, deadline).timed_out() {
+            return None;
+        }
+    }
+}
+
+fn first_opening_media(text: &str) -> Vec<String> {
+    let mut out = Vec::with_capacity(2);
     for line in text.lines().map(str::trim) {
-        if line.is_empty() || line.starts_with('#') {
+        if line.starts_with("#EXT-X-MAP:") {
+            out.extend(hls_attr(line, "URI"));
+        } else if !line.is_empty() && !line.starts_with('#') {
+            out.push(line.to_owned());
+            break;
+        }
+    }
+    out
+}
+
+fn build_indexed_playlist(base: &str, text: &str) -> IndexedPlaylist {
+    let base_parsed = url::Url::parse(base).ok();
+    let mut init_url: Option<Arc<str>> = None;
+    let mut segments = Vec::new();
+    let mut at = 0.0;
+    let mut duration = 0.0;
+    for line in text.lines().map(str::trim) {
+        if line.is_empty() {
             continue;
         }
-        if let Some(url) = playlist_url_with_base(base_parsed.as_ref(), line) {
-            if let Some(p) = prev.replace(url.clone()) {
-                pairs.push((p, url));
+        if line.starts_with("#EXT-X-MAP:") {
+            if init_url.is_none() {
+                if let Some(uri) = hls_attr(line, "URI") {
+                    if let Some(resolved) = playlist_url_with_base(base_parsed.as_ref(), &uri) {
+                        init_url = Some(Arc::from(resolved));
+                    }
+                }
+            }
+        } else if let Some(d) = line.strip_prefix("#EXTINF:") {
+            duration = d.split(',').next().and_then(|d| d.trim().parse::<f64>().ok()).unwrap_or(0.0);
+        } else if !line.starts_with('#') {
+            let end = at + duration;
+            at = end;
+            if segments.len() < MAX_INDEXED_SEGS_PER_TRACK {
+                if let Some(resolved) = playlist_url_with_base(base_parsed.as_ref(), line) {
+                    segments.push((end, Arc::<str>::from(resolved)));
+                }
             }
         }
     }
-    if pairs.is_empty() {
+    IndexedPlaylist { init_url, segments }
+}
+
+fn install_indexed_playlist(generation: u64, base: &str, text: &str) {
+    let pl = build_indexed_playlist(base, text);
+    if pl.segments.is_empty() {
         return;
     }
     let mut guard = OPENING.lock();
     let Some(o) = guard.as_mut().filter(|o| o.generation == generation) else { return };
-    for (k, v) in pairs {
-        if o.next_segment.len() >= MAX_NEXT_MAP_ENTRIES {
-            break;
+    if o.playlists.len() >= 4 {
+        return;
+    }
+    if o.segment_index.contains_key(&pl.segments[0].1) {
+        return;
+    }
+    let pl_idx = o.playlists.len();
+    for (seg_idx, (_, url)) in pl.segments.iter().enumerate() {
+        o.segment_index.insert(url.clone(), (pl_idx, seg_idx));
+    }
+    o.playlists.push(pl);
+}
+
+fn seek_segments_indexed(pl: &IndexedPlaylist, target: f64, count: usize) -> Vec<Arc<str>> {
+    let mut out = Vec::with_capacity(count);
+    if pl.segments.is_empty() || count == 0 {
+        return out;
+    }
+    let idx = pl.segments.partition_point(|(end, _)| *end <= target);
+    if idx < pl.segments.len() {
+        for (_, url) in pl.segments[idx..].iter().take(count) {
+            out.push(url.clone());
         }
-        o.next_segment.insert(k, v);
+    } else if let Some((_, last)) = pl.segments.last() {
+        out.push(last.clone());
+    }
+    out
+}
+
+fn cached_init(url: &str) -> Option<Body> {
+    OPENING.lock().as_ref()?.init_cache.get(url).cloned()
+}
+
+fn maybe_cache_init(url: &str, body: &Body) {
+    if body.0.len() > MAX_INIT_CACHE_ENTRY {
+        return;
+    }
+    let mut guard = OPENING.lock();
+    let Some(o) = guard.as_mut() else { return };
+    if o.init_cache.len() >= MAX_INIT_CACHE_ENTRIES || o.init_cache.contains_key(url) {
+        return;
+    }
+    if let Some(init_key) = o.playlists.iter().find_map(|pl| pl.init_url.as_ref().filter(|u| u.as_ref() == url).cloned()) {
+        o.init_cache.insert(init_key, body.clone());
+    }
+}
+
+fn spawn_claimed_fetches(generation: u64, urls: Vec<String>) {
+    for url in urls {
+        std::thread::spawn(move || {
+            let body = fetch_bytes(&url);
+            finish(generation, &url, body);
+        });
     }
 }
 
@@ -1087,13 +1334,67 @@ pub(super) fn prefetch_opening(master_url: &str, max_height: u32, audio: Option<
         let mut o = OPENING.lock();
         let o = o.get_or_insert_with(Opening::default);
         o.generation += 1;
+        o.master_url = master_url.to_owned();
         o.slots.clear();
-        o.next_segment.clear();
+        o.playlists.clear();
+        o.segment_index.clear();
+        o.init_cache.clear();
         o.bytes = 0;
         o.reaper_active = false;
         o.generation
     };
     OPENING_READY.notify_all();
+    // Fast synchronous path: when playlists are already cached (via hls_variants warmup),
+    // claim and dispatch opening segments IMMEDIATELY before mpv.command("loadfile").
+    if let Some(master) = cached_playlist(master_url) {
+        if let Some(selected) = select_master(&master, max_height, audio, prefer_avc) {
+            let mut immediate_media = Vec::new();
+            let mut index_jobs: Vec<(String, Arc<str>)> = Vec::new();
+            let mut missing_playlists = Vec::new();
+            for uri in rendition_uris(&selected) {
+                let Some(url) = playlist_url(master_url, &uri) else { continue };
+                if let Some(text) = cached_playlist(&url) {
+                    if !text.contains("#EXT-X-BYTERANGE") && text.lines().any(|l| l.trim() == "#EXT-X-ENDLIST") {
+                        for media in opening_media(&text, start).into_iter().filter_map(|u| playlist_url(&url, &u)) {
+                            if !has_prewarm(&media) && claim(generation, &media) {
+                                immediate_media.push(media);
+                            }
+                        }
+                        index_jobs.push((url, text));
+                    }
+                } else if claim(generation, &url) {
+                    missing_playlists.push(url);
+                }
+            }
+            spawn_claimed_fetches(generation, immediate_media);
+            if !index_jobs.is_empty() {
+                std::thread::spawn(move || {
+                    for (url, text) in index_jobs {
+                        install_indexed_playlist(generation, &url, &text);
+                    }
+                });
+            }
+            for url in missing_playlists {
+                std::thread::spawn(move || {
+                    let text = cached_playlist(&url).or_else(|| fetch_text(&url));
+                    finish(generation, &url, text.as_ref().map(|t| (Arc::<[u8]>::from(t.as_bytes()), Arc::from("application/vnd.apple.mpegurl"))));
+                    let Some(text) = text else { return };
+                    if text.contains("#EXT-X-BYTERANGE") || !text.lines().any(|l| l.trim() == "#EXT-X-ENDLIST") {
+                        return;
+                    }
+                    let mut media_urls = Vec::new();
+                    for media in opening_media(&text, start).into_iter().filter_map(|u| playlist_url(&url, &u)) {
+                        if !has_prewarm(&media) && claim(generation, &media) {
+                            media_urls.push(media);
+                        }
+                    }
+                    spawn_claimed_fetches(generation, media_urls);
+                    install_indexed_playlist(generation, &url, &text);
+                });
+            }
+            return;
+        }
+    }
     let master_url = master_url.to_owned();
     let audio = audio.map(str::to_owned);
     std::thread::spawn(move || {
@@ -1103,21 +1404,17 @@ pub(super) fn prefetch_opening(master_url: &str, max_height: u32, audio: Option<
         for uri in rendition_uris(&selected) {
             let Some(url) = playlist_url(&master_url, &uri) else { continue };
             if let Some(text) = cached_playlist(&url) {
-                std::thread::spawn(move || {
-                    if text.contains("#EXT-X-BYTERANGE") || !text.lines().any(|l| l.trim() == "#EXT-X-ENDLIST") {
-                        return;
+                if text.contains("#EXT-X-BYTERANGE") || !text.lines().any(|l| l.trim() == "#EXT-X-ENDLIST") {
+                    continue;
+                }
+                let mut media_urls = Vec::new();
+                for media in opening_media(&text, start).into_iter().filter_map(|u| playlist_url(&url, &u)) {
+                    if !has_prewarm(&media) && claim(generation, &media) {
+                        media_urls.push(media);
                     }
-                    record_next_segments(generation, &url, &text);
-                    for media in opening_media(&text, start).into_iter().filter_map(|u| playlist_url(&url, &u)) {
-                        if !claim(generation, &media) {
-                            continue;
-                        }
-                        std::thread::spawn(move || {
-                            let body = fetch_bytes(&media);
-                            finish(generation, &media, body);
-                        });
-                    }
-                });
+                }
+                spawn_claimed_fetches(generation, media_urls);
+                install_indexed_playlist(generation, &url, &text);
                 continue;
             }
             if !claim(generation, &url) {
@@ -1131,33 +1428,103 @@ pub(super) fn prefetch_opening(master_url: &str, max_height: u32, audio: Option<
                 if text.contains("#EXT-X-BYTERANGE") || !text.lines().any(|l| l.trim() == "#EXT-X-ENDLIST") {
                     return;
                 }
-                record_next_segments(generation, &url, &text);
+                let mut media_urls = Vec::new();
                 for media in opening_media(&text, start).into_iter().filter_map(|u| playlist_url(&url, &u)) {
-                    if !claim(generation, &media) {
-                        continue;
+                    if !has_prewarm(&media) && claim(generation, &media) {
+                        media_urls.push(media);
                     }
-                    std::thread::spawn(move || {
-                        let body = fetch_bytes(&media);
-                        finish(generation, &media, body);
-                    });
                 }
+                spawn_claimed_fetches(generation, media_urls);
+                install_indexed_playlist(generation, &url, &text);
             });
         }
     });
 }
 
-/// Starts fetching the target video+audio HLS segments in parallel right when the user seeks.
+/// Starts prefetching 1 segment per track when the user presses down on the seek bar,
+/// without clearing existing buffered playback slots.
+pub(super) fn prefetch_seek_preview(master_url: &str, target: f64) {
+    let (generation, to_fetch) = {
+        let mut guard = OPENING.lock();
+        let Some(o) = guard.as_mut() else { return };
+        if o.master_url != master_url || o.playlists.is_empty() {
+            return;
+        }
+        prune_expired_locked(o);
+        let mut targets = Vec::with_capacity(o.playlists.len());
+        for pl in &o.playlists {
+            targets.extend(seek_segments_indexed(pl, target, 1));
+        }
+        let mut claimed = Vec::with_capacity(targets.len());
+        for url in targets {
+            let key = url.as_ref();
+            if o.bytes < OPENING_LIMIT && !o.slots.contains_key(key) {
+                o.slots.insert(key.to_owned(), Slot::Pending);
+                claimed.push(key.to_owned());
+            }
+        }
+        if claimed.is_empty() {
+            return;
+        }
+        ensure_reaper_locked(o);
+        (o.generation, claimed)
+    };
+    spawn_claimed_fetches(generation, to_fetch);
+}
+
+/// Starts fetching the target video+audio HLS segments synchronously BEFORE mpv seeks,
+/// preserving any matching slots already started on mouse_down.
 pub(super) fn prefetch_seek(master_url: &str, max_height: u32, audio: Option<&str>, prefer_avc: bool, target: f64) {
-    let generation = {
-        let mut o = OPENING.lock();
-        let o = o.get_or_insert_with(Opening::default);
-        o.generation += 1;
-        o.slots.clear();
-        o.bytes = 0;
-        o.reaper_active = false;
-        o.generation
+    let fast_result = {
+        let mut guard = OPENING.lock();
+        let o = guard.get_or_insert_with(Opening::default);
+        if o.master_url == master_url && !o.playlists.is_empty() {
+            prune_expired_locked(o);
+            let mut targets: Vec<Arc<str>> = Vec::with_capacity(o.playlists.len() * SEEK_SEGMENTS);
+            for pl in &o.playlists {
+                targets.extend(seek_segments_indexed(pl, target, SEEK_SEGMENTS));
+            }
+            o.slots.retain(|k, slot| {
+                !matches!(slot, Slot::Failed) && targets.iter().any(|u| u.as_ref() == k.as_str())
+            });
+            o.bytes = o
+                .slots
+                .values()
+                .map(|slot| match slot {
+                    Slot::Ready(b, _) => b.0.len(),
+                    _ => 0,
+                })
+                .sum();
+            let mut to_fetch = Vec::with_capacity(targets.len());
+            for url in targets {
+                let key = url.as_ref();
+                if o.bytes < OPENING_LIMIT && !o.slots.contains_key(key) {
+                    o.slots.insert(key.to_owned(), Slot::Pending);
+                    to_fetch.push(key.to_owned());
+                }
+            }
+            if !o.slots.is_empty() {
+                ensure_reaper_locked(o);
+            }
+            Some((o.generation, to_fetch))
+        } else {
+            o.generation += 1;
+            o.master_url = master_url.to_owned();
+            o.slots.clear();
+            o.playlists.clear();
+            o.segment_index.clear();
+            o.init_cache.clear();
+            o.bytes = 0;
+            o.reaper_active = false;
+            None
+        }
     };
     OPENING_READY.notify_all();
+    if let Some((generation, to_fetch)) = fast_result {
+        spawn_claimed_fetches(generation, to_fetch);
+        return;
+    }
+    let generation = OPENING.lock().as_ref().map(|o| o.generation).unwrap_or(0);
     let master_url = master_url.to_owned();
     let audio = audio.map(str::to_owned);
     std::thread::spawn(move || {
@@ -1169,19 +1536,14 @@ pub(super) fn prefetch_seek(master_url: &str, max_height: u32, audio: Option<&st
             if text.contains("#EXT-X-BYTERANGE") || !text.lines().any(|l| l.trim() == "#EXT-X-ENDLIST") {
                 continue;
             }
-            let needs_next = OPENING.lock().as_ref().is_some_and(|o| o.generation == generation && o.next_segment.is_empty());
-            if needs_next {
-                record_next_segments(generation, &url, &text);
-            }
+            let mut media_urls = Vec::new();
             for media in seek_media(&text, target, SEEK_SEGMENTS).into_iter().filter_map(|u| playlist_url(&url, &u)) {
-                if !claim(generation, &media) {
-                    continue;
+                if claim(generation, &media) {
+                    media_urls.push(media);
                 }
-                std::thread::spawn(move || {
-                    let body = fetch_bytes(&media);
-                    finish(generation, &media, body);
-                });
             }
+            spawn_claimed_fetches(generation, media_urls);
+            install_indexed_playlist(generation, &url, &text);
         }
     });
 }
@@ -1192,13 +1554,17 @@ fn prefetch_next_segment(current_url: &str) {
         let mut guard = OPENING.lock();
         let Some(o) = guard.as_mut() else { return };
         prune_expired_locked(o);
-        let Some(next) = o.next_segment.get(current_url).cloned() else { return };
-        if o.bytes >= OPENING_LIMIT || o.slots.contains_key(&next) {
+        let Some(&(pl_idx, seg_idx)) = o.segment_index.get(current_url) else { return };
+        let Some(next) = o.playlists.get(pl_idx).and_then(|pl| pl.segments.get(seg_idx + 1)).map(|(_, u)| u.clone()) else {
+            return;
+        };
+        let key = next.as_ref();
+        if o.bytes >= OPENING_LIMIT || o.slots.contains_key(key) {
             return;
         }
-        o.slots.insert(next.clone(), Slot::Pending);
+        o.slots.insert(key.to_owned(), Slot::Pending);
         ensure_reaper_locked(o);
-        (o.generation, next)
+        (o.generation, key.to_owned())
     };
     let _ = std::thread::Builder::new().name("hls-lookahead".into()).spawn(move || {
         let body = fetch_bytes(&next_url);
@@ -1300,6 +1666,9 @@ fn claim(generation: u64, url: &str) -> bool {
 fn finish(generation: u64, url: &str, body: Option<Body>) {
     let mut o = OPENING.lock();
     if let Some(o) = o.as_mut().filter(|o| o.generation == generation) {
+        if !matches!(o.slots.get(url), Some(Slot::Pending)) {
+            return;
+        }
         prune_expired_locked(o);
         let slot = match body {
             Some(b) if o.bytes + b.0.len() <= OPENING_LIMIT => {
@@ -1375,6 +1744,8 @@ fn fetch_bytes(url: &str) -> Option<Body> {
 mod opening_tests {
     use super::*;
 
+    static TEST_GUARD: Mutex<()> = Mutex::new(());
+
     const PLAYLIST: &str = "#EXTM3U
 #EXT-X-MAP:URI=\"init.mp4\"
 #EXTINF:5.0,
@@ -1419,7 +1790,6 @@ s4.ts
 
     #[test]
     fn opening_clear_and_keep_alive_proxy_work_end_to_end() {
-        static TEST_GUARD: Mutex<()> = Mutex::new(());
         let _lock = TEST_GUARD.lock();
 
         clear_opening();
@@ -1453,13 +1823,101 @@ s4.ts
         assert!(resp.contains("Connection: keep-alive\r\n\r\nhello"), "{resp}");
         assert!(resp.contains("Connection: close\r\n\r\nworld!"), "{resp}");
 
-        record_next_segments(generation, "https://keepalive.invalid/pl.m3u8", "#EXTM3U\n#EXTINF:5,\nseg1\n#EXTINF:5,\nseg2\n#EXT-X-ENDLIST\n");
+        install_indexed_playlist(generation, "https://keepalive.invalid/pl.m3u8", "#EXTM3U\n#EXTINF:5,\nseg1\n#EXTINF:5,\nseg2\n#EXT-X-ENDLIST\n");
         clear_opening();
         let o = OPENING.lock();
         let o = o.as_ref().unwrap();
         assert_eq!(o.bytes, 0);
         assert!(o.slots.is_empty());
-        assert!(o.next_segment.is_empty());
+        assert!(o.playlists.is_empty());
+        assert!(o.segment_index.is_empty());
+        assert!(o.init_cache.is_empty());
+    }
+
+    #[test]
+    fn indexed_playlist_seek_and_preview_reuse_without_refetch() {
+        let _lock = TEST_GUARD.lock();
+
+        clear_opening();
+        let master_url = "https://seektest.invalid/master.m3u8";
+        let generation = {
+            let mut o = OPENING.lock();
+            let o = o.get_or_insert_with(Opening::default);
+            o.generation += 1;
+            o.master_url = master_url.into();
+            o.generation
+        };
+        install_indexed_playlist(generation, "https://seektest.invalid/video.m3u8", PLAYLIST);
+
+        // Build expected resolved URLs from PLAYLIST (5s per segment: seg0=0-5, seg1=5-10, seg2=10-15, seg3=15-20)
+        let s2 = "https://seektest.invalid/s2.ts";
+        let s3 = "https://seektest.invalid/s3.ts";
+        {
+            let o = OPENING.lock();
+            let pl = &o.as_ref().unwrap().playlists[0];
+            assert_eq!(pl.init_url.as_deref(), Some("https://seektest.invalid/init.mp4"));
+            let segs = seek_segments_indexed(pl, 12.0, 2);
+            let picked: Vec<&str> = segs.iter().map(|u| u.as_ref()).collect();
+            assert_eq!(picked, [s2, s3]);
+        }
+
+        // Seed preview Ready slot (as if mouse_down completed s2 download) + unrelated stale slot
+        {
+            let mut guard = OPENING.lock();
+            let o = guard.as_mut().unwrap();
+            o.slots.insert(s2.into(), Slot::Ready((Arc::from(b"preview-s2".as_slice()), Arc::from("video/mp2t")), std::time::Instant::now()));
+            o.slots.insert("https://seektest.invalid/stale.ts".into(), Slot::Ready((Arc::from(b"stale".as_slice()), Arc::from("video/mp2t")), std::time::Instant::now()));
+            o.bytes = 15;
+        }
+        // Calling finish for an un-claimed/cancelled URL must be discarded cleanly.
+        finish(generation, "https://seektest.invalid/cancelled.ts", Some((Arc::from(b"nope".as_slice()), Arc::from("video/mp2t"))));
+        assert!(!OPENING.lock().as_ref().unwrap().slots.contains_key("https://seektest.invalid/cancelled.ts"));
+
+        prefetch_seek(master_url, 1080, None, false, 12.0);
+        {
+            let guard = OPENING.lock();
+            let o = guard.as_ref().unwrap();
+            assert!(matches!(o.slots.get(s2), Some(Slot::Ready(..))), "preview slot preserved");
+            assert!(o.slots.contains_key(s3), "second target claimed");
+            assert!(!o.slots.contains_key("https://seektest.invalid/stale.ts"), "stale slot pruned");
+            assert_eq!(o.bytes, b"preview-s2".len());
+        }
+        clear_opening();
+    }
+
+    #[test]
+    fn prewarm_vod_media_populates_and_clear_opening_drops_it() {
+        let _lock = TEST_GUARD.lock();
+
+        clear_opening();
+        assert_eq!(
+            first_opening_media("#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:5.0,\ns0.ts\n#EXTINF:5.0,\ns1.ts\n#EXT-X-ENDLIST\n"),
+            ["init.mp4", "s0.ts"]
+        );
+
+        let url = "https://prewarm.invalid/mock-seg0";
+        {
+            let mut guard = PREWARM.lock();
+            let p = guard.get_or_insert_with(Prewarm::default);
+            p.generation += 1;
+            p.owner = "https://prewarm.invalid/master.m3u8".into();
+            p.slots.insert(url.into(), Slot::Ready((Arc::from(b"seg0-data".as_slice()), Arc::from("video/mp2t")), std::time::Instant::now()));
+            p.bytes = 9;
+        }
+        assert!(has_prewarm(url));
+        let taken = take_prewarm(url).expect("prewarm hit");
+        assert_eq!(&*taken.0, b"seg0-data");
+        assert!(!has_prewarm(url));
+
+        {
+            let mut guard = PREWARM.lock();
+            let p = guard.get_or_insert_with(Prewarm::default);
+            p.slots.insert(url.into(), Slot::Ready((Arc::from(b"seg0-data".as_slice()), Arc::from("video/mp2t")), std::time::Instant::now()));
+            p.bytes = 9;
+        }
+        clear_opening();
+        assert!(!has_prewarm(url));
+        assert_eq!(PREWARM.lock().as_ref().unwrap().bytes, 0);
     }
 }
 

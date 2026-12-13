@@ -2340,6 +2340,8 @@ impl PlayerView {
                             let f = Self::frac_in(this.seek_bounds.get(), ev.position.x);
                             this.drag_seek = Some(f);
                             this.hover_frac = Some(f);
+                            let p = this.player.read(cx);
+                            p.prefetch_seek_preview(f as f64 * p.duration);
                             cx.notify();
                         }),
                     )

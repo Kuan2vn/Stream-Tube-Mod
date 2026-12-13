@@ -1553,9 +1553,8 @@ impl Player {
             opts.push("hwdec=no".into());
         } else if info.hls_only && !info.is_live {
             // The proxy already selects one HLS rendition. Limit how much of its
-            // opening segments libavformat reads and allow persistent HTTP keep-alive.
+            // opening segments libavformat reads before it can start or resume.
             opts.push("demuxer-lavf-analyzeduration=0.4".into());
-            opts.push("demuxer-lavf-o=http_persistent=1".into());
         }
         // Bound network readahead so previously buffered ranges survive a seek,
         // while keeping a steady live buffer and reconnect resilience (#442).
@@ -1931,6 +1930,21 @@ impl Player {
         let remote_jump = (t - self.time).abs() >= 8.0 && !buffered
             && self.streams.as_ref().is_some_and(|s| s.hls_only || s.is_live);
         self.seek(t, if remote_jump { "absolute+keyframes" } else { "absolute+exact" });
+    }
+
+    /// Starts prefetching the target HLS segments when the user presses down on the seek bar.
+    pub fn prefetch_seek_preview(&self, t: f64) {
+        let t = clamp_seek(t, self.duration);
+        if !self.foreground || self.loading || self.is_buffered(t) {
+            return;
+        }
+        if let Some(info) = &self.streams {
+            if info.hls_only && !info.is_live {
+                if let Some(url) = info.hls_url.as_deref() {
+                    super::proxy::prefetch_seek_preview(url, t);
+                }
+            }
+        }
     }
 
     fn seek(&mut self, t: f64, mode: &str) {

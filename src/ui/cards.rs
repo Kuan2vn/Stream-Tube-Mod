@@ -457,6 +457,15 @@ fn prefetch_hover(id: &str) -> impl Fn(&bool, &mut Window, &mut App) + 'static {
     }
 }
 
+/// Starts resolving streams as soon as the user presses the mouse button, buying ~80-150 ms
+/// before release (`on_click`) opens the watch page.
+fn prefetch_mousedown(id: &str) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static {
+    let id = id.to_string();
+    move |_, _, _| {
+        crate::api::streams::prefetch(&id);
+    }
+}
+
 pub fn video_card(v: &VideoItem, width: Pixels, show_channel: bool, cx: &mut App) -> AnyElement {
     if v.is_short {
         return shorts_card(v, width.min(px(240.)), cx);
@@ -479,6 +488,7 @@ pub fn video_card(v: &VideoItem, width: Pixels, show_channel: bool, cx: &mut App
         .cursor_pointer()
         .group("card")
         .on_aux_click(middle_click_tab(route.clone()))
+        .on_mouse_down(MouseButton::Left, prefetch_mousedown(&v.id))
         .on_mouse_down(MouseButton::Right, right_click_menu(v, MenuExtra::default()))
         .on_click(move |_, window, cx| {
             if has_text_selection(window, cx) {
@@ -568,6 +578,7 @@ pub fn shorts_card(v: &VideoItem, width: Pixels, cx: &mut App) -> AnyElement {
         .cursor_pointer()
         .group("card")
         .on_aux_click(middle_click_tab(route.clone()))
+        .on_mouse_down(MouseButton::Left, prefetch_mousedown(&v.id))
         .on_mouse_down(MouseButton::Right, right_click_menu(v, MenuExtra::default()))
         .on_click(move |_, window, cx| {
             if has_text_selection(window, cx) {
@@ -613,6 +624,7 @@ pub fn video_row(v: &VideoItem, thumb_w: Pixels, cx: &mut App) -> AnyElement {
         .cursor_pointer()
         .group("card")
         .on_aux_click(middle_click_tab(route.clone()))
+        .on_mouse_down(MouseButton::Left, prefetch_mousedown(&v.id))
         .on_mouse_down(MouseButton::Right, right_click_menu(v, MenuExtra::default()))
         .on_click(move |_, window, cx| {
             if has_text_selection(window, cx) {
@@ -705,6 +717,7 @@ pub fn compact_row(v: &VideoItem, thumb_size: Size<Pixels>, active: bool, on_cli
         .when(active, |d| d.bg(p.hover))
         .hover(move |s| s.bg(p.surface))
         .on_aux_click(middle_click_tab(route.clone()))
+        .on_mouse_down(MouseButton::Left, prefetch_mousedown(&v.id))
         .on_mouse_down(MouseButton::Right, right_click_menu(v, extra.clone()))
         .on_click(move |_, window, cx| {
             if has_text_selection(window, cx) {

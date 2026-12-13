@@ -251,6 +251,15 @@ pub fn get_text(url: &str) -> Result<String> {
     Ok(String::from_utf8_lossy(&get_bytes(url, &[])?).into_owned())
 }
 
+pub(crate) fn warm_host(url: &str) {
+    let _ = agent()
+        .head(url)
+        .config()
+        .timeout_global(Some(Duration::from_secs(3)))
+        .build()
+        .call();
+}
+
 /// Playback tracking URLs carry account data. Do not forward their headers to
 /// redirects, and keep the reporter's network wait bounded.
 pub(super) fn tracking_status(url: &str, headers: &[(&str, &str)]) -> std::result::Result<u16, ureq::Error> {
