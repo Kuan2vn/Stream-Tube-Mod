@@ -62,8 +62,8 @@ Everything from upstream [Stream Tube v1.0.6](https://github.com/Avaneesh-Inamda
   - Background, outline, and drop shadow can all be enabled or disabled independently.
 
 ### 6. Resizable Miniplayer (8 Edges/Corners) & Floating PiP Window
-- **In-app Mini Player**: drag any of the **4 edges or 4 corners** cleanly (without blocking the top-left expand or top-right close buttons) while automatically locking to the **video's original aspect ratio** (e.g. 16:9, 4:3, 9:16 Shorts) and keeping the opposite corner anchored.
-- **Floating Always-on-Top PiP Window**: native OS border/corner resize (`WS_THICKFRAME` + `WM_SIZING` aspect-ratio lock on Windows) so dragging any edge or corner always preserves the video's original proportions, with saved window dimensions across sessions and zero runtime overhead.
+- **In-app Mini Player**: drag any of the **4 edges or 4 corners** cleanly (without blocking the top-left expand or top-right close buttons) while automatically locking to the **video's original aspect ratio** (e.g. 16:9, 4:3, 9:16 Shorts). Dragging the left/right half of a horizontal edge expands left/right, and dragging the top/bottom half of a vertical edge expands up/down.
+- **Floating Always-on-Top PiP Window**: native OS border/corner resize (`WS_THICKFRAME` + `WM_SIZING` aspect-ratio lock + cursor half-edge directional expansion on Windows, defaulting upward/leftward from bottom-right), preserving the video's original proportions across all 8 directions, saving window dimensions across sessions with zero runtime overhead.
 
 ### 7. Clickable Audio-Only Exit Pill & Extended Vietnamese UI (`Tiếng Việt`)
 - When **Audio only** mode is enabled (including accidentally pressing hotkey `A`), the top-left `Audio only` badge in the main player is clickable with a close icon and tooltip to switch straight back to video.
@@ -101,7 +101,7 @@ Download the latest release from the [Releases page](https://github.com/Kuan2vn/
 Every release asset is built publicly on GitHub Actions by [`.github/workflows/release.yml`](.github/workflows/release.yml) with `SHA256SUMS.txt` and signed Sigstore build provenance attestations:
 
 ```sh
-gh attestation verify StreamTubeMod-1.0.6-mod.2-setup.exe --repo Kuan2vn/Stream-Tube-Mod
+gh attestation verify StreamTubeMod-1.0.6-mod.6-setup.exe --repo Kuan2vn/Stream-Tube-Mod
 ```
 
 ## Building from Source
@@ -119,7 +119,7 @@ cargo build --release --locked
 The binary is built at `target\release\streamtube.exe`. To build the Windows installer with [Inno Setup 6](https://jrsoftware.org/isinfo.php):
 
 ```powershell
-ISCC.exe /DAppVersion=1.0.6-mod.2 installer\streamtube.iss
+ISCC.exe /DAppVersion=1.0.6-mod.6 installer\streamtube.iss
 ```
 
 ### Keeping Up with Upstream
