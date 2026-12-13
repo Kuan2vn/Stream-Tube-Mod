@@ -153,8 +153,6 @@ pub fn set_active_runtime(index: Option<usize>) {
         return;
     }
     store.active = next;
-    drop(store);
-    crate::api::streams::clear_cache();
 }
 
 /// Persists `index` as the active account without forcing runtime Incognito off or cycling its session token.
@@ -169,8 +167,6 @@ pub fn select_account(index: usize) -> Option<Account> {
         .clone()
         .unwrap_or_else(|| Account { name: "YouTube account".into(), ..Default::default() });
     persist(&store);
-    drop(store);
-    crate::api::streams::clear_cache();
     Some(acc)
 }
 

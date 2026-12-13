@@ -49,7 +49,7 @@ pub fn prefetch_on_hover(video_id: &str) {
     let seq = SEQ.fetch_add(1, Ordering::SeqCst) + 1;
     let id = video_id.to_string();
     std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(400));
+        std::thread::sleep(std::time::Duration::from_millis(180));
         if SEQ.load(Ordering::SeqCst) == seq {
             prefetch(&id);
         }
@@ -221,7 +221,24 @@ fn resolve_anonymous(video_id: &str) -> Result<StreamInfo> {
     }
 }
 
-type Cache = std::collections::HashMap<String, (StreamInfo, std::time::Instant)>;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum ProfileCacheKey {
+    Incognito,
+    SignedOut,
+    Account(usize),
+}
+
+fn current_cache_key() -> ProfileCacheKey {
+    if crate::incognito::active() {
+        ProfileCacheKey::Incognito
+    } else if let Some(idx) = crate::api::auth::active_account_index() {
+        ProfileCacheKey::Account(idx)
+    } else {
+        ProfileCacheKey::SignedOut
+    }
+}
+
+type Cache = std::collections::HashMap<(ProfileCacheKey, String), (StreamInfo, std::time::Instant)>;
 
 fn cache() -> &'static parking_lot::Mutex<Cache> {
     static C: std::sync::OnceLock<parking_lot::Mutex<Cache>> = std::sync::OnceLock::new();
@@ -229,19 +246,26 @@ fn cache() -> &'static parking_lot::Mutex<Cache> {
 }
 
 const CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(4 * 3600);
+const MAX_CACHE_ENTRIES: usize = 64;
 
 fn cache_get(id: &str) -> Option<StreamInfo> {
+    let key = (current_cache_key(), id.to_string());
     let c = cache().lock();
-    c.get(id).filter(|(_, t)| t.elapsed() < CACHE_TTL && !c.is_empty()).map(|(i, _)| i.clone())
+    c.get(&key).filter(|(_, t)| t.elapsed() < CACHE_TTL).map(|(i, _)| i.clone())
 }
 
 fn cache_put(id: &str, info: &StreamInfo) {
     if info.is_live {
         return; // live manifests expire quickly
     }
+    let key = (current_cache_key(), id.to_string());
     let mut c = cache().lock();
     c.retain(|_, (_, t)| t.elapsed() < CACHE_TTL);
-    c.insert(id.to_string(), (info.clone(), std::time::Instant::now()));
+    c.insert(key, (info.clone(), std::time::Instant::now()));
+    while c.len() > MAX_CACHE_ENTRIES {
+        let Some(oldest) = c.iter().min_by_key(|(_, (_, t))| *t).map(|(k, _)| k.clone()) else { break };
+        c.remove(&oldest);
+    }
 }
 
 /// Removes a cached entry (e.g. after its URLs failed to play).
@@ -250,18 +274,23 @@ pub fn clear_cache() {
     cache().lock().clear();
 }
 
+/// Clears cached stream metadata resolved under Incognito once no Incognito tab remains.
+pub fn clear_incognito_cache() {
+    cache().lock().retain(|(k, _), _| *k != ProfileCacheKey::Incognito);
+}
+
 pub fn invalidate(id: &str) {
-    cache().lock().remove(id);
+    cache().lock().retain(|(_, vid), _| vid != id);
 }
 
 fn inflight_lock(id: &str) -> std::sync::Arc<parking_lot::Mutex<()>> {
-    static L: std::sync::OnceLock<parking_lot::Mutex<std::collections::HashMap<String, std::sync::Arc<parking_lot::Mutex<()>>>>> =
+    static L: std::sync::OnceLock<parking_lot::Mutex<std::collections::HashMap<(ProfileCacheKey, String), std::sync::Arc<parking_lot::Mutex<()>>>>> =
         std::sync::OnceLock::new();
     let mut m = L.get_or_init(Default::default).lock();
     if m.len() > 200 {
         m.retain(|_, v| std::sync::Arc::strong_count(v) > 1);
     }
-    m.entry(id.to_string()).or_default().clone()
+    m.entry((current_cache_key(), id.to_string())).or_default().clone()
 }
 
 /// Anonymous visitor id. Player requests carrying one are far less likely to be
@@ -269,6 +298,13 @@ fn inflight_lock(id: &str) -> std::sync::Arc<parking_lot::Mutex<()>> {
 pub fn visitor_data() -> Option<String> {
     use parking_lot::Mutex;
     static VD: Mutex<Option<(String, std::time::Instant)>> = Mutex::new(None);
+    static VD_FETCH: Mutex<()> = Mutex::new(());
+    if let Some((v, t)) = VD.lock().clone() {
+        if t.elapsed() < std::time::Duration::from_secs(6 * 3600) {
+            return Some(v);
+        }
+    }
+    let _guard = VD_FETCH.lock();
     if let Some((v, t)) = VD.lock().clone() {
         if t.elapsed() < std::time::Duration::from_secs(6 * 3600) {
             return Some(v);
@@ -279,6 +315,13 @@ pub fn visitor_data() -> Option<String> {
     let v = r.pointer("/responseContext/visitorData")?.as_str()?.to_string();
     *VD.lock() = Some((v.clone(), std::time::Instant::now()));
     Some(v)
+}
+
+/// Pre-warms `visitor_data()` and the `www.youtube.com` TLS connection pool on startup.
+pub fn warm_visitor_data() {
+    let _ = std::thread::Builder::new().name("visitor-warm".into()).spawn(|| {
+        let _ = visitor_data();
+    });
 }
 
 const VISION_VERSION: &str = "1.02";
@@ -517,18 +560,86 @@ fn hls_variants(video_id: &str, master_url: &str, vod: bool) -> Result<(Vec<Stre
     });
     if vod {
         // YouTube sometimes serves a manifest whose audio playlists answer 404; mpv
-        // then plays the picture silently
-        let media: Vec<&str> = text.lines().filter(|l| l.starts_with("#EXT-X-MEDIA") && l.contains("TYPE=AUDIO") && l.contains("URI=\"")).collect();
-        let probe = media
-            .iter()
-            .find(|l| l.contains("acont=original") || l.contains("acont%3Doriginal"))
-            .or(media.first())
-            .and_then(|l| l.split("URI=\"").nth(1)?.split('"').next());
-        if let Some(uri) = probe {
-            if let Err(e) = http::get_text(uri) {
-                eprintln!("[streams] {video_id}: HLS audio playlist unusable: {e}");
-                return Err(anyhow!("HLS audio playlist unavailable"));
+        // then plays the picture silently. Probe the audio playlist and simultaneously
+        // pre-warm the selected quality's video playlist so proxy startup has zero extra RTT.
+        let st = crate::store::settings_snapshot();
+        let preferred_audio = if audio.len() >= 2 {
+            let original = audio.iter().find(|a| a.audio_default).and_then(|a| a.audio_language.clone());
+            if !st.original_audio {
+                let lang = st.language.to_lowercase();
+                audio
+                    .iter()
+                    .find(|a| {
+                        let code = a.quality_label.to_lowercase();
+                        !lang.is_empty() && (code == lang || code.starts_with(&format!("{lang}-")))
+                    })
+                    .and_then(|a| a.audio_language.clone())
+                    .or(original)
+            } else {
+                original
             }
+        } else {
+            None
+        };
+        let selected_master = crate::player::proxy::select_master(
+            &text,
+            st.default_quality,
+            preferred_audio.as_deref(),
+            false,
+        );
+        let fallback_audio_probe = || -> Option<String> {
+            let media: Vec<&str> = text
+                .lines()
+                .filter(|l| l.starts_with("#EXT-X-MEDIA") && l.contains("TYPE=AUDIO") && l.contains("URI=\""))
+                .collect();
+            media
+                .iter()
+                .find(|l| l.contains("acont=original") || l.contains("acont%3Doriginal"))
+                .or(media.first())
+                .and_then(|l| crate::player::proxy::hls_attr(l, "URI"))
+        };
+        let audio_uri = selected_master
+            .as_deref()
+            .and_then(|m| {
+                m.lines()
+                    .find(|l| l.starts_with("#EXT-X-MEDIA:") && l.contains("TYPE=AUDIO"))
+                    .and_then(|l| crate::player::proxy::hls_attr(l, "URI"))
+            })
+            .or_else(fallback_audio_probe);
+        let audio_probe_url = audio_uri.and_then(|u| crate::player::proxy::playlist_url(master_url, &u));
+        let video_warm_url = if st.audio_only {
+            None
+        } else {
+            selected_master
+                .as_deref()
+                .and_then(|m| {
+                    crate::player::proxy::rendition_uris(m)
+                        .into_iter()
+                        .filter_map(|u| crate::player::proxy::playlist_url(master_url, &u))
+                        .find(|u| audio_probe_url.as_deref() != Some(u.as_str()))
+                })
+        };
+        let audio_res = std::thread::scope(|scope| {
+            let video_task = video_warm_url.as_deref().map(|vurl| {
+                scope.spawn(move || {
+                    if let Ok(body) = http::get_text(vurl) {
+                        crate::player::proxy::remember_vod_playlist(vurl, body.into());
+                    }
+                })
+            });
+            let audio_res = audio_probe_url.as_deref().map(|aurl| {
+                http::get_text(aurl).map(|body| {
+                    crate::player::proxy::remember_vod_playlist(aurl, body.into());
+                })
+            });
+            if let Some(t) = video_task {
+                let _ = t.join();
+            }
+            audio_res
+        });
+        if let Some(Err(e)) = audio_res {
+            eprintln!("[streams] {video_id}: HLS audio playlist unusable: {e}");
+            return Err(anyhow!("HLS audio playlist unavailable"));
         }
     }
     if audio.len() < 2 {
@@ -1848,5 +1959,44 @@ mod playability_tests {
     fn ok_playability_has_no_error() {
         let ok = json!({ "playabilityStatus": { "status": "OK" } });
         assert!(playability_error(&ok, Some("visionOS")).is_none());
+    }
+}
+
+#[cfg(test)]
+mod profile_cache_tests {
+    use super::*;
+
+    #[test]
+    fn profile_cache_isolates_incognito_and_accounts_and_caps_entries() {
+        clear_cache();
+        let normal_info = StreamInfo { title: "NormalVideo".into(), length_secs: 100, ..Default::default() };
+        let incog_info = StreamInfo { title: "IncognitoVideo".into(), length_secs: 200, ..Default::default() };
+
+        cache_put("shared_vid_1", &normal_info);
+        assert_eq!(cache_get("shared_vid_1").map(|s| s.title), Some("NormalVideo".into()));
+
+        {
+            let _guard = crate::incognito::TestGuard::enable();
+            assert!(cache_get("shared_vid_1").is_none());
+            cache_put("shared_vid_1", &incog_info);
+            assert_eq!(cache_get("shared_vid_1").map(|s| s.title), Some("IncognitoVideo".into()));
+        }
+
+        // Switching out of Incognito retains the normal cache entry intact.
+        assert_eq!(cache_get("shared_vid_1").map(|s| s.title), Some("NormalVideo".into()));
+
+        clear_incognito_cache();
+        {
+            let _guard = crate::incognito::TestGuard::enable();
+            assert!(cache_get("shared_vid_1").is_none());
+        }
+        assert_eq!(cache_get("shared_vid_1").map(|s| s.title), Some("NormalVideo".into()));
+
+        for i in 0..70 {
+            let info = StreamInfo { title: format!("Vid{i}"), length_secs: 10, ..Default::default() };
+            cache_put(&format!("cap_vid_{i}"), &info);
+        }
+        assert!(cache().lock().len() <= MAX_CACHE_ENTRIES);
+        clear_cache();
     }
 }

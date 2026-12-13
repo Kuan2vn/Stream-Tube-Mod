@@ -1249,6 +1249,7 @@ impl AppView {
         next_tab_id += 1;
         crate::perf::mark("app shell");
         let page = build_page(&start, window, cx);
+        crate::api::streams::warm_visitor_data();
         super::history::refresh_current(cx, false);
         cx.spawn(async move |this, cx| loop {
             cx.background_executor().timer(super::history::REFRESH_INTERVAL).await;
@@ -1890,6 +1891,9 @@ impl AppView {
         self.tabs[self.active_tab].profile = next;
         self.latest_profile = next;
         self.apply_runtime_profile(next);
+        if !self.tabs.iter().any(|t| t.profile.is_incognito()) {
+            crate::api::streams::clear_incognito_cache();
+        }
         self.clear_profile_caches();
         self.history.clear();
         self.forward.clear();
@@ -2263,6 +2267,9 @@ impl AppView {
             self.switch_tab(to, window, cx);
         }
         let tab = self.tabs.remove(index);
+        if !self.tabs.iter().any(|t| t.profile.is_incognito()) {
+            crate::api::streams::clear_incognito_cache();
+        }
         if let Some(player) = tab.player {
             if crate::ui::pip::owner(cx).as_ref() == Some(&player) {
                 if let Some(pip) = crate::ui::pip::handle(cx) {

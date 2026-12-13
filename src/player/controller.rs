@@ -1214,6 +1214,10 @@ impl Player {
         self.set_playback_ready(false, cx);
         self.save_progress(true);
         self.finish_playback_history();
+        if self.mpv.is_none() {
+            // Overlap initial stream extraction + playlist pre-warm with cold libmpv creation.
+            streams::prefetch(&video.id);
+        }
         let Some(mpv) = self.ensure_mpv(cx) else {
             self.video = Some(video);
             self.sync_idle(cx);
@@ -1508,7 +1512,7 @@ impl Player {
             Some(streams::PlaybackStream::Hls(url)) if info.hls_only || is_short => {
                 let audio = streams::hls_audio_choice(&info, self.audio_track.as_deref());
                 let source = super::proxy::playback_hls(url, self.quality, audio.as_deref(), self.recovering_picture);
-                if !is_short && !info.is_live && source != url {
+                if self.foreground && !is_short && !info.is_live && source != url {
                     super::proxy::prefetch_opening(url, self.quality, audio.as_deref(), self.recovering_picture, start.unwrap_or(0.0));
                 }
                 if is_short && !self.recovering_picture && source != url && start.unwrap_or(0.0) == 0.0 {
@@ -1549,8 +1553,9 @@ impl Player {
             opts.push("hwdec=no".into());
         } else if info.hls_only && !info.is_live {
             // The proxy already selects one HLS rendition. Limit how much of its
-            // opening segments libavformat reads before it can start or resume.
-            opts.push("demuxer-lavf-analyzeduration=0.8".into());
+            // opening segments libavformat reads and allow persistent HTTP keep-alive.
+            opts.push("demuxer-lavf-analyzeduration=0.4".into());
+            opts.push("demuxer-lavf-o=http_persistent=1".into());
         }
         // Bound network readahead so previously buffered ranges survive a seek,
         // while keeping a steady live buffer and reconnect resilience (#442).
@@ -1907,10 +1912,22 @@ impl Player {
         self.seek(t, "absolute+exact");
     }
 
+    fn is_buffered(&self, t: f64) -> bool {
+        if self.loading {
+            return false;
+        }
+        if let Some(ranges) = &self.cache_ranges {
+            if ranges.iter().any(|&(a, b)| t >= a && t <= b) {
+                return true;
+            }
+        }
+        t >= self.time && t <= self.cache_time
+    }
+
     pub fn seek_interactive(&mut self, t: f64) {
         // Landing on a keyframe avoids fetching and decoding an extra GOP
         // before showing the picture after a large jump through an HLS VOD.
-        let buffered = t >= self.time && t <= self.cache_time;
+        let buffered = self.is_buffered(t);
         let remote_jump = (t - self.time).abs() >= 8.0 && !buffered
             && self.streams.as_ref().is_some_and(|s| s.hls_only || s.is_live);
         self.seek(t, if remote_jump { "absolute+keyframes" } else { "absolute+exact" });
@@ -1928,6 +1945,16 @@ impl Player {
             let end = ranges.iter().filter(|&&(start, _)| start > t).map(|&(_, end)| end)
                 .chain(self.seek_cache_target.map(|(_, end)| end)).fold(t, f64::max);
             self.set_seek_cache_target((t < end).then_some((t, end)));
+        }
+        if self.foreground && !self.loading && !self.is_buffered(t) {
+            if let Some(info) = &self.streams {
+                if info.hls_only && !info.is_live {
+                    if let Some(url) = info.hls_url.as_deref() {
+                        let audio = streams::hls_audio_choice(info, self.audio_track.as_deref());
+                        super::proxy::prefetch_seek(url, self.quality, audio.as_deref(), self.recovering_picture, t);
+                    }
+                }
+            }
         }
         self.time = t;
         if let Some(report) = &self.history_report {
@@ -2228,6 +2255,9 @@ impl Player {
         self.playback_timing = None;
         self.keyboard_feedback = None;
         self.preloaded_until = 0.0;
+        if self.foreground {
+            super::proxy::clear_opening();
+        }
         self.set_playback_ready(false, cx);
         self.save_progress(true);
         self.finish_playback_history();

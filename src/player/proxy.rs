@@ -20,8 +20,10 @@ type PlaylistCache = VecDeque<(String, Arc<str>)>;
 static PLAYLISTS: Mutex<PlaylistCache> = Mutex::new(VecDeque::new());
 
 pub(crate) fn remember_vod_playlist(url: &str, text: Arc<str>) {
-    const MAX_BYTES: usize = 8 << 20;
-    if text.len() > MAX_BYTES / 2 || !text.starts_with("#EXTM3U") {
+    const MAX_BYTES: usize = 12 << 20;
+    const MAX_ENTRY_BYTES: usize = 6 << 20;
+    const MAX_ENTRIES: usize = 12;
+    if text.len() > MAX_ENTRY_BYTES || !text.starts_with("#EXTM3U") {
         return;
     }
     let mut cache = PLAYLISTS.lock();
@@ -29,17 +31,21 @@ pub(crate) fn remember_vod_playlist(url: &str, text: Arc<str>) {
         return;
     }
     let mut bytes = text.len() + cache.iter().map(|(_, p)| p.len()).sum::<usize>();
-    while cache.len() >= 16 || bytes > MAX_BYTES {
+    while cache.len() >= MAX_ENTRIES || bytes > MAX_BYTES {
         let Some((_, old)) = cache.pop_front() else { break };
         bytes -= old.len();
     }
     cache.push_back((url.to_owned(), text));
 }
 
+fn cached_playlist(url: &str) -> Option<Arc<str>> {
+    PLAYLISTS.lock().iter().find(|(key, _)| key == url).map(|(_, t)| t.clone())
+}
+
 struct Entry {
     url: String,
     len: Option<u64>,
-    mime: String,
+    mime: std::borrow::Cow<'static, str>,
     added: std::time::Instant,
 }
 
@@ -106,12 +112,53 @@ fn register(p: &Proxy, url: &str, len: Option<u64>, mime: &str) -> u64 {
     let mut s = p.streams.lock();
     // keep the table bounded: old entries belong to videos no longer playing.
     // HLS registers one entry per segment, so the window is generous.
-    if s.len() > 20_000 {
-        let min_keep = id.saturating_sub(10_000);
+    if s.len() > 24_000 {
+        let min_keep = id.saturating_sub(12_000);
         s.retain(|k, _| *k >= min_keep);
     }
-    s.insert(id, Entry { url: url.to_string(), len, mime: mime.to_string(), added: std::time::Instant::now() });
+    s.insert(
+        id,
+        Entry {
+            url: url.to_string(),
+            len,
+            mime: std::borrow::Cow::Owned(mime.to_string()),
+            added: std::time::Instant::now(),
+        },
+    );
     id
+}
+
+fn register_batch(p: &Proxy, items: Vec<(String, &'static str)>) -> u64 {
+    if items.is_empty() {
+        return 0;
+    }
+    let count = items.len() as u64;
+    let first_id = {
+        let mut n = p.next.lock();
+        let first = *n + 1;
+        *n += count;
+        first
+    };
+    let last_id = first_id + count - 1;
+    let now = std::time::Instant::now();
+    let mut s = p.streams.lock();
+    if s.len() + items.len() > 24_000 {
+        let min_keep = last_id.saturating_sub(12_000);
+        s.retain(|k, _| *k >= min_keep);
+    }
+    s.reserve(items.len());
+    for (offset, (url, mime)) in items.into_iter().enumerate() {
+        s.insert(
+            first_id + offset as u64,
+            Entry {
+                url,
+                len: None,
+                mime: std::borrow::Cow::Borrowed(mime),
+                added: now,
+            },
+        );
+    }
+    first_id
 }
 
 /// Returns a local URL that serves `url` to mpv. Non-googlevideo URLs pass through.
@@ -198,7 +245,7 @@ fn caption_body(id: u64, url: &str) -> Option<Arc<[u8]>> {
     Some(body)
 }
 
-pub(super) fn hls_attr(line: &str, key: &str) -> Option<String> {
+pub(crate) fn hls_attr(line: &str, key: &str) -> Option<String> {
     // match KEY= at an attribute boundary (so AUDIO= doesn't hit "VIDEO-RANGE=..."-like names)
     let mut search = line;
     loop {
@@ -219,7 +266,7 @@ pub(super) fn hls_attr(line: &str, key: &str) -> Option<String> {
 /// `max_height` and the codec preference) plus its default audio rendition.
 /// ffmpeg opens every playlist a master lists before starting, so serving the
 /// full master (often 30+ playlists) delays the start by many seconds.
-pub(super) fn select_master(text: &str, max_height: u32, audio_name: Option<&str>, prefer_avc: bool) -> Option<String> {
+pub(crate) fn select_master(text: &str, max_height: u32, audio_name: Option<&str>, prefer_avc: bool) -> Option<String> {
     let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
     let mut header = Vec::new();
     let mut medias = Vec::new();
@@ -296,25 +343,8 @@ pub(super) fn select_master(text: &str, max_height: u32, audio_name: Option<&str
 /// URI is another playlist or media is decided by the tag it belongs to.
 fn rewrite_playlist(p: &Proxy, base: &str, text: &str, max_height: u32) -> String {
     let fragmented_mp4 = text.lines().any(|line| line.trim_start().starts_with("#EXT-X-MAP:"));
-    let local = |u: &str, playlist: bool| -> String {
-        let Some(url) = playlist_url(base, u) else {
-            return format!("{}/invalid", p.base());
-        };
-        if playlist {
-            format!("{}/h/{}.m3u8?max=0", p.base(), register(p, &url, None, HLS))
-        } else {
-            // libavformat checks segment extensions against the detected
-            // container. YouTube often identifies the segment only by a number.
-            let path = url.split(['?', '#']).next().unwrap_or(&url);
-            let extension = path.rsplit('/').next().and_then(|s| s.rsplit_once('.')).map(|(_, ext)| ext);
-            let ext = match extension {
-                Some(ext) if !ext.is_empty() && ext.len() <= 8 && ext.bytes().all(|c| c.is_ascii_alphanumeric()) => ext,
-                _ if fragmented_mp4 => "m4s",
-                _ => "ts",
-            };
-            format!("{}/p/{}.{ext}", p.base(), register(p, &url, None, PASS))
-        }
-    };
+    let base_parsed = url::Url::parse(base).ok();
+    let proxy_base = p.base();
     let lines: Vec<&str> = text.lines().collect();
     // which variants fit the quality limit (if none do, keep them all)
     let height_of = |l: &str| -> Option<u32> {
@@ -324,7 +354,22 @@ fn rewrite_playlist(p: &Proxy, base: &str, text: &str, max_height: u32) -> Strin
     };
     let any_fits = max_height == 0
         || lines.iter().any(|l| l.starts_with("#EXT-X-STREAM-INF") && height_of(l).map(|h| h <= max_height).unwrap_or(true));
-    let mut out = String::with_capacity(text.len());
+
+    enum Token<'a> {
+        Line(&'a str),
+        UriLine { prefix: &'a str, entry_idx: Option<usize>, ext: &'a str, suffix: &'a str },
+        Resolved { entry_idx: Option<usize>, playlist: bool, ext: &'a str },
+    }
+
+    let mut tokens: Vec<Token<'_>> = Vec::with_capacity(lines.len());
+    let mut registrations: Vec<(String, &'static str)> = Vec::with_capacity(lines.len() / 2);
+    let mut push_url = |u: &str, playlist: bool| -> Option<usize> {
+        let url = playlist_url_with_base(base_parsed.as_ref(), u)?;
+        let idx = registrations.len();
+        registrations.push((url, if playlist { HLS } else { PASS }));
+        Some(idx)
+    };
+
     let mut skip_next_uri = false;
     let mut next_is_playlist = false;
     for line in lines {
@@ -344,9 +389,21 @@ fn rewrite_playlist(p: &Proxy, base: &str, text: &str, max_height: u32) -> Strin
                 skip_next_uri = false;
                 continue;
             }
-            out.push_str(&local(t, next_is_playlist));
+            let playlist = next_is_playlist;
             next_is_playlist = false;
-            out.push('\n');
+            let entry_idx = push_url(t, playlist);
+            let ext = if playlist {
+                "m3u8"
+            } else {
+                let path = t.split(['?', '#']).next().unwrap_or(t);
+                let extension = path.rsplit('/').next().and_then(|s| s.rsplit_once('.')).map(|(_, ext)| ext);
+                match extension {
+                    Some(ext) if !ext.is_empty() && ext.len() <= 8 && ext.bytes().all(|c| c.is_ascii_alphanumeric()) => ext,
+                    _ if fragmented_mp4 => "m4s",
+                    _ => "ts",
+                }
+            };
+            tokens.push(Token::Resolved { entry_idx, playlist, ext });
             continue;
         }
         // tags carrying URIs: renditions / i-frame lists are playlists, EXT-X-MAP and keys are media
@@ -355,20 +412,86 @@ fn rewrite_playlist(p: &Proxy, base: &str, text: &str, max_height: u32) -> Strin
             if let Some(j) = rest.find('"') {
                 let u = &rest[..j];
                 let playlist = t.starts_with("#EXT-X-MEDIA") || t.starts_with("#EXT-X-I-FRAME-STREAM-INF");
-                out.push_str(&t[..i + 5]);
-                out.push_str(&local(u, playlist));
-                out.push_str(&rest[j..]);
-                out.push('\n');
+                let entry_idx = push_url(u, playlist);
+                let ext_path = u.split(['?', '#']).next().unwrap_or(u);
+                let ext = if playlist {
+                    "m3u8"
+                } else {
+                    match ext_path.rsplit('/').next().and_then(|s| s.rsplit_once('.')).map(|(_, ext)| ext) {
+                        Some(ext) if !ext.is_empty() && ext.len() <= 8 && ext.bytes().all(|c| c.is_ascii_alphanumeric()) => ext,
+                        _ if fragmented_mp4 => "m4s",
+                        _ => "ts",
+                    }
+                };
+                tokens.push(Token::UriLine {
+                    prefix: &t[..i + 5],
+                    entry_idx,
+                    ext,
+                    suffix: &rest[j..],
+                });
                 continue;
             }
         }
-        out.push_str(t);
-        out.push('\n');
+        tokens.push(Token::Line(t));
+    }
+
+    let first_id = register_batch(p, registrations);
+    let mut out = String::with_capacity(text.len());
+    use std::fmt::Write as _;
+    for tok in tokens {
+        match tok {
+            Token::Line(t) => {
+                out.push_str(t);
+                out.push('\n');
+            }
+            Token::UriLine { prefix, entry_idx, ext, suffix } => {
+                out.push_str(prefix);
+                match entry_idx {
+                    Some(idx) => {
+                        let id = first_id + idx as u64;
+                        let is_playlist = prefix.starts_with("#EXT-X-MEDIA") || prefix.starts_with("#EXT-X-I-FRAME-STREAM-INF");
+                        if is_playlist {
+                            let _ = write!(out, "{proxy_base}/h/{id}.m3u8?max=0");
+                        } else {
+                            let _ = write!(out, "{proxy_base}/p/{id}.{ext}");
+                        }
+                    }
+                    None => {
+                        let _ = write!(out, "{proxy_base}/invalid");
+                    }
+                }
+                out.push_str(suffix);
+                out.push('\n');
+            }
+            Token::Resolved { entry_idx, playlist, ext } => {
+                match entry_idx {
+                    Some(idx) => {
+                        let id = first_id + idx as u64;
+                        if playlist {
+                            let _ = writeln!(out, "{proxy_base}/h/{id}.m3u8?max=0");
+                        } else {
+                            let _ = writeln!(out, "{proxy_base}/p/{id}.{ext}");
+                        }
+                    }
+                    None => {
+                        let _ = writeln!(out, "{proxy_base}/invalid");
+                    }
+                }
+            }
+        }
     }
     out
 }
 
-pub(super) fn playlist_url(base: &str, uri: &str) -> Option<String> {
+fn playlist_url_with_base(base: Option<&url::Url>, uri: &str) -> Option<String> {
+    if uri.starts_with("https://") || uri.starts_with("http://") {
+        return Some(uri.to_owned());
+    }
+    let resolved = base?.join(uri).ok()?;
+    matches!(resolved.scheme(), "https" | "http").then(|| resolved.into())
+}
+
+pub(crate) fn playlist_url(base: &str, uri: &str) -> Option<String> {
     if uri.starts_with("https://") || uri.starts_with("http://") {
         return Some(uri.to_owned());
     }
@@ -376,8 +499,8 @@ pub(super) fn playlist_url(base: &str, uri: &str) -> Option<String> {
     matches!(resolved.scheme(), "https" | "http").then(|| resolved.into())
 }
 
-fn serve_playlist(conn: &mut TcpStream, p: &Proxy, url: &str, max_height: u32, audio: Option<&str>, prefer_avc: bool) -> std::io::Result<()> {
-    let mut text = PLAYLISTS.lock().iter().find(|(key, _)| key == url).map(|(_, text)| text.clone());
+fn serve_playlist(conn: &mut TcpStream, p: &Proxy, url: &str, max_height: u32, audio: Option<&str>, prefer_avc: bool, keep_alive: bool) -> std::io::Result<bool> {
+    let mut text = cached_playlist(url);
     if text.is_none() {
         text = take_opening(url).and_then(|(body, _)| std::str::from_utf8(&body).ok().map(Arc::from));
     }
@@ -410,31 +533,36 @@ fn serve_playlist(conn: &mut TcpStream, p: &Proxy, url: &str, max_height: u32, a
         // mpv's libcurl try the same playlist directly: its TLS fingerprint
         // differs and it can succeed where our agent keeps timing out.
         write!(conn, "HTTP/1.1 302 Found\r\nLocation: {url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
-        return conn.flush();
+        conn.flush()?;
+        return Ok(false);
     };
     let selected = text.contains("#EXT-X-STREAM-INF").then(|| select_master(&text, max_height, audio, prefer_avc)).flatten();
     let body = rewrite_playlist(p, url, selected.as_deref().unwrap_or(&text), max_height);
+    let conn_hdr = if keep_alive { "keep-alive" } else { "close" };
     let head = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nConnection: {conn_hdr}\r\n\r\n",
         body.len()
     );
     conn.write_all(head.as_bytes())?;
     conn.write_all(body.as_bytes())?;
-    conn.flush()
+    conn.flush()?;
+    Ok(keep_alive)
 }
 
 /// Plain pass-through (HLS segments): forwards the request and streams the reply.
-fn serve_pass(conn: &mut TcpStream, url: &str, range: Option<(u64, Option<u64>)>, head_only: bool) -> std::io::Result<()> {
+fn serve_pass(conn: &mut TcpStream, url: &str, range: Option<(u64, Option<u64>)>, head_only: bool, keep_alive: bool) -> std::io::Result<bool> {
+    let conn_hdr = if keep_alive { "keep-alive" } else { "close" };
     if matches!(range, None | Some((0, None))) && !head_only {
         if let Some((body, mime)) = take_opening(url) {
-            write!(conn, "HTTP/1.1 200 OK
-Content-Type: {mime}
-Content-Length: {}
-Connection: close
-
-", body.len())?;
+            prefetch_next_segment(url);
+            write!(
+                conn,
+                "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: {conn_hdr}\r\n\r\n",
+                body.len()
+            )?;
             conn.write_all(&body)?;
-            return conn.flush();
+            conn.flush()?;
+            return Ok(keep_alive);
         }
     }
     if let Some(media) = super::shorts_preload::cached(url) {
@@ -447,33 +575,41 @@ Connection: close
             } else {
                 conn.write_all(b"HTTP/1.1 200 OK\r\n")?;
             }
-            write!(conn, "Content-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", media.mime, end - start + 1)?;
+            write!(conn, "Content-Type: {}\r\nContent-Length: {}\r\nConnection: {conn_hdr}\r\n\r\n", media.mime, end - start + 1)?;
             if !head_only {
                 conn.write_all(&media.bytes[start as usize..=end as usize])?;
                 media.record_served(end - start + 1);
             }
-            return conn.flush();
+            conn.flush()?;
+            return Ok(keep_alive);
         }
     }
     let Some(r) = open_pass(url, range) else {
         // Same fallback as for playlists: redirect the segment to mpv's
         // libcurl instead of returning 502 when our agent cannot reach the CDN.
         write!(conn, "HTTP/1.1 302 Found\r\nLocation: {url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
-        return conn.flush();
+        conn.flush()?;
+        return Ok(false);
     };
+    if matches!(range, None | Some((0, None))) && !head_only {
+        prefetch_next_segment(url);
+    }
     let status = r.status().as_u16();
     let hdr = |k: &str| r.headers().get(k).and_then(|v| v.to_str().ok()).map(str::to_string);
+    let length = hdr("content-length");
+    let expected = length.as_deref().and_then(|l| l.parse::<u64>().ok());
+    let can_have_body = status >= 200 && status != 204 && status != 304;
+    let chunked = length.is_none() && can_have_body;
+    let reuse = keep_alive && !head_only && (expected.is_some() || chunked || !can_have_body);
+    let out_conn_hdr = if reuse { "keep-alive" } else { "close" };
     let mut head = format!(
-        "HTTP/1.1 {status} {}\r\nContent-Type: {}\r\nConnection: close\r\n",
+        "HTTP/1.1 {status} {}\r\nContent-Type: {}\r\nConnection: {out_conn_hdr}\r\n",
         if status == 206 { "Partial Content" } else { "OK" },
         hdr("content-type").unwrap_or_else(|| "application/octet-stream".into())
     );
-    let length = hdr("content-length");
-    let can_have_body = status >= 200 && status != 204 && status != 304;
-    let chunked = length.is_none() && can_have_body;
     // where a resumed request has to end: YouTube refuses open-ended ranges
     let (start, end) = range.unwrap_or((0, None));
-    let end = end.or_else(|| length.as_deref()?.parse::<u64>().ok().filter(|l| *l > 0).map(|l| start + l - 1));
+    let end = end.or_else(|| expected.filter(|l| *l > 0).map(|l| start + l - 1));
     if let Some(l) = length {
         head.push_str(&format!("Content-Length: {l}\r\n"));
     } else if chunked {
@@ -485,7 +621,8 @@ Connection: close
     head.push_str("\r\n");
     conn.write_all(head.as_bytes())?;
     if head_only || !can_have_body {
-        return Ok(());
+        conn.flush()?;
+        return Ok(reuse);
     }
     let mut body = r.into_body().into_reader();
     let mut sent = 0u64;
@@ -537,7 +674,8 @@ Connection: close
     if chunked {
         writer.write_all(b"0\r\n\r\n")?;
     }
-    writer.flush()
+    writer.flush()?;
+    Ok(reuse && expected.is_none_or(|exp| sent == exp))
 }
 
 /// Requests `url` (optionally a byte range), retrying a few times on errors.
@@ -574,6 +712,10 @@ pub(crate) fn agent(url: &str) -> ureq::Agent {
     AGENT.get_with(&settings, family, |builder| {
         builder
             .http_status_as_error(false)
+            .max_idle_connections(32)
+            .max_idle_connections_per_host(12)
+            .max_idle_age(std::time::Duration::from_secs(90))
+            .input_buffer_size(256 * 1024)
             .timeout_connect(Some(std::time::Duration::from_secs(3)))
             .timeout_recv_response(Some(std::time::Duration::from_secs(8)))
             // Idle/read timeout, not a total-body budget: a slow but healthy
@@ -599,67 +741,106 @@ fn fetch_range(url: &str, start: u64, end: u64) -> Result<ureq::http::Response<u
 
 fn serve(mut conn: TcpStream) -> std::io::Result<()> {
     conn.set_nodelay(true).ok();
+    conn.set_read_timeout(Some(std::time::Duration::from_secs(30))).ok();
     let mut reader = BufReader::new(conn.try_clone()?);
     let mut request_line = String::new();
-    reader.read_line(&mut request_line)?;
-    let mut range: Option<(u64, Option<u64>)> = None;
+    let mut line = String::new();
     loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line)? == 0 || line == "\r\n" || line == "\n" {
-            break;
+        request_line.clear();
+        match reader.read_line(&mut request_line) {
+            Ok(0) => return Ok(()),
+            Ok(_) => {}
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => {
+                return Ok(());
+            }
+            Err(e) => return Err(e),
         }
-        let lower = line.to_ascii_lowercase();
-        if let Some(v) = lower.strip_prefix("range:") {
-            if let Some(spec) = v.trim().strip_prefix("bytes=") {
-                let (a, b) = spec.split_once('-').unwrap_or((spec, ""));
-                if let Ok(a) = a.trim().parse::<u64>() {
-                    range = Some((a, b.trim().parse::<u64>().ok()));
+        let mut range: Option<(u64, Option<u64>)> = None;
+        let mut client_close = false;
+        loop {
+            line.clear();
+            if reader.read_line(&mut line)? == 0 || line == "\r\n" || line == "\n" {
+                break;
+            }
+            let lower = line.to_ascii_lowercase();
+            if let Some(v) = lower.strip_prefix("range:") {
+                if let Some(spec) = v.trim().strip_prefix("bytes=") {
+                    let (a, b) = spec.split_once('-').unwrap_or((spec, ""));
+                    if let Ok(a) = a.trim().parse::<u64>() {
+                        range = Some((a, b.trim().parse::<u64>().ok()));
+                    }
+                }
+            } else if let Some(v) = lower.strip_prefix("connection:") {
+                if v.split(',').any(|tok| tok.trim() == "close") {
+                    client_close = true;
                 }
             }
         }
-    }
-    let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or("");
-    let path = parts.next().unwrap_or("");
-    let Some(p) = proxy() else { return Ok(()) };
-    let Some(path) = strip_token(path, &p.token) else {
-        return conn.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-    };
-    if crate::perf::on() {
-        eprintln!("[proxy] {method} {path} range={range:?}");
-    }
-    let lookup =|rest: &str| -> Option<String> {
-        let id: u64 = rest.split(['?', '.']).next()?.parse().ok()?;
-        p.streams.lock().get(&id).map(|e| e.url.clone())
-    };
-    if let Some(rest) = path.strip_prefix("/h/") {
-        let query = rest.split_once('?').map(|q| q.1).unwrap_or("");
-        let param = |k: &str| query.split('&').find_map(|kv| kv.strip_prefix(k).and_then(|v| v.strip_prefix('=')));
-        let max = param("max").and_then(|m| m.parse().ok()).unwrap_or(0);
-        let audio = param("audio").map(crate::api::http::urldecode);
-        return match lookup(rest) {
-            Some(url) => serve_playlist(&mut conn, p, &url, max, audio.as_deref(), param("avc") == Some("1")),
-            None => conn.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+        let mut parts = request_line.split_whitespace();
+        let method = parts.next().unwrap_or("");
+        let path = parts.next().unwrap_or("");
+        let version = parts.next().unwrap_or("HTTP/1.0");
+        let keep_alive = version.eq_ignore_ascii_case("HTTP/1.1") && !client_close;
+        let Some(p) = proxy() else { return Ok(()) };
+        let Some(path) = strip_token(path, &p.token) else {
+            return conn.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         };
-    }
-    if let Some(rest) = path.strip_prefix("/c/") {
-        let id = rest.strip_suffix(".vtt").and_then(|s| s.parse::<u64>().ok());
-        let url = id.and_then(|id| p.streams.lock().get(&id).map(|e| e.url.clone()));
-        return match (id, url) {
-            (Some(id), Some(url)) => match caption_body(id, &url) {
-                Some(body) => super::captions::write_http_response(&mut conn, &body, range, method == "HEAD"),
-                // A failed normalization fetch should not disable captions.
-                None => serve_pass(&mut conn, &url, range, method == "HEAD"),
-            },
-            _ => conn.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+        if crate::perf::on() {
+            eprintln!("[proxy] {method} {path} range={range:?}");
+        }
+        let lookup = |rest: &str| -> Option<String> {
+            let id: u64 = rest.split(['?', '.']).next()?.parse().ok()?;
+            p.streams.lock().get(&id).map(|e| e.url.clone())
         };
+        if let Some(rest) = path.strip_prefix("/h/") {
+            let query = rest.split_once('?').map(|q| q.1).unwrap_or("");
+            let param = |k: &str| query.split('&').find_map(|kv| kv.strip_prefix(k).and_then(|v| v.strip_prefix('=')));
+            let max = param("max").and_then(|m| m.parse().ok()).unwrap_or(0);
+            let audio = param("audio").map(crate::api::http::urldecode);
+            match lookup(rest) {
+                Some(url) => {
+                    if serve_playlist(&mut conn, p, &url, max, audio.as_deref(), param("avc") == Some("1"), keep_alive)? {
+                        continue;
+                    }
+                    return Ok(());
+                }
+                None => return conn.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+            }
+        }
+        if let Some(rest) = path.strip_prefix("/c/") {
+            let id = rest.strip_suffix(".vtt").and_then(|s| s.parse::<u64>().ok());
+            let url = id.and_then(|id| p.streams.lock().get(&id).map(|e| e.url.clone()));
+            return match (id, url) {
+                (Some(id), Some(url)) => match caption_body(id, &url) {
+                    Some(body) => super::captions::write_http_response(&mut conn, &body, range, method == "HEAD"),
+                    // A failed normalization fetch should not disable captions.
+                    None => serve_pass(&mut conn, &url, range, method == "HEAD", false).map(|_| ()),
+                },
+                _ => conn.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+            };
+        }
+        if let Some(rest) = path.strip_prefix("/p/") {
+            match lookup(rest) {
+                Some(url) => {
+                    if serve_pass(&mut conn, &url, range, method == "HEAD", keep_alive)? {
+                        continue;
+                    }
+                    return Ok(());
+                }
+                None => return conn.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+            }
+        }
+        return serve_ranged_stream(&mut conn, p, path, method, range);
     }
-    if let Some(rest) = path.strip_prefix("/p/") {
-        return match lookup(rest) {
-            Some(url) => serve_pass(&mut conn, &url, range, method == "HEAD"),
-            None => conn.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
-        };
-    }
+}
+
+fn serve_ranged_stream(
+    conn: &mut TcpStream,
+    p: &Proxy,
+    path: &str,
+    method: &str,
+    range: Option<(u64, Option<u64>)>,
+) -> std::io::Result<()> {
     let id: Option<u64> = path.strip_prefix("/s/").and_then(|s| s.parse().ok());
     let entry = id.and_then(|id| p.streams.lock().get(&id).map(|e| (e.url.clone(), e.len, e.mime.clone(), e.added)));
     let Some((url, mut len, mime, added)) = entry else {
@@ -798,7 +979,7 @@ type Body = (Arc<[u8]>, Arc<str>);
 
 enum Slot {
     Pending,
-    Ready(Body),
+    Ready(Body, std::time::Instant),
     Failed,
 }
 
@@ -808,12 +989,97 @@ struct Opening {
     generation: u64,
     slots: HashMap<String, Slot>,
     bytes: usize,
+    /// consecutive segment map (segment URL -> next segment URL) for the active foreground VOD video
+    next_segment: HashMap<String, String>,
+    reaper_active: bool,
 }
 
 static OPENING: Mutex<Option<Opening>> = Mutex::new(None);
 static OPENING_READY: parking_lot::Condvar = parking_lot::Condvar::new();
 const OPENING_SEGMENTS: usize = 3;
-const OPENING_LIMIT: usize = 32 << 20;
+const SEEK_SEGMENTS: usize = 2;
+const OPENING_LIMIT: usize = 24 << 20;
+const OPENING_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+const MAX_NEXT_MAP_ENTRIES: usize = 8_000;
+
+fn prune_expired_locked(o: &mut Opening) {
+    let mut freed = 0usize;
+    o.slots.retain(|_, slot| match slot {
+        Slot::Ready(b, at) if at.elapsed() >= OPENING_TTL => {
+            freed += b.0.len();
+            false
+        }
+        Slot::Failed => false,
+        _ => true,
+    });
+    o.bytes = o.bytes.saturating_sub(freed);
+}
+
+fn ensure_reaper_locked(o: &mut Opening) {
+    if o.reaper_active {
+        return;
+    }
+    o.reaper_active = true;
+    let generation = o.generation;
+    let _ = std::thread::Builder::new().name("opening-reaper".into()).spawn(move || {
+        loop {
+            std::thread::sleep(OPENING_TTL);
+            let mut guard = OPENING.lock();
+            let Some(o) = guard.as_mut() else { break };
+            if o.generation != generation {
+                break;
+            }
+            prune_expired_locked(o);
+            let still_active = o.bytes > 0 || o.slots.values().any(|s| matches!(s, Slot::Pending));
+            if !still_active {
+                o.reaper_active = false;
+                break;
+            }
+        }
+    });
+}
+
+/// Releases all prefetched HLS buffers and next-segment mappings from RAM.
+pub(crate) fn clear_opening() {
+    {
+        let mut guard = OPENING.lock();
+        if let Some(o) = guard.as_mut() {
+            o.generation += 1;
+            o.slots.clear();
+            o.next_segment.clear();
+            o.bytes = 0;
+            o.reaper_active = false;
+        }
+    }
+    OPENING_READY.notify_all();
+}
+
+fn record_next_segments(generation: u64, base: &str, text: &str) {
+    let base_parsed = url::Url::parse(base).ok();
+    let mut pairs = Vec::new();
+    let mut prev: Option<String> = None;
+    for line in text.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(url) = playlist_url_with_base(base_parsed.as_ref(), line) {
+            if let Some(p) = prev.replace(url.clone()) {
+                pairs.push((p, url));
+            }
+        }
+    }
+    if pairs.is_empty() {
+        return;
+    }
+    let mut guard = OPENING.lock();
+    let Some(o) = guard.as_mut().filter(|o| o.generation == generation) else { return };
+    for (k, v) in pairs {
+        if o.next_segment.len() >= MAX_NEXT_MAP_ENTRIES {
+            break;
+        }
+        o.next_segment.insert(k, v);
+    }
+}
 
 /// Starts fetching what mpv will ask for first when it opens `master_url`.
 pub(super) fn prefetch_opening(master_url: &str, max_height: u32, audio: Option<&str>, prefer_avc: bool, start: f64) {
@@ -822,38 +1088,50 @@ pub(super) fn prefetch_opening(master_url: &str, max_height: u32, audio: Option<
         let o = o.get_or_insert_with(Opening::default);
         o.generation += 1;
         o.slots.clear();
+        o.next_segment.clear();
         o.bytes = 0;
+        o.reaper_active = false;
         o.generation
     };
     OPENING_READY.notify_all();
-    // copies mpv never asked for (it seeked away, or the video was left) don't stay in memory
-    std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_secs(60));
-        let mut o = OPENING.lock();
-        if let Some(o) = o.as_mut().filter(|o| o.generation == generation) {
-            o.slots.retain(|_, slot| matches!(slot, Slot::Pending));
-            o.bytes = 0;
-        }
-    });
     let master_url = master_url.to_owned();
     let audio = audio.map(str::to_owned);
     std::thread::spawn(move || {
-        let master = PLAYLISTS.lock().iter().find(|(key, _)| *key == master_url).map(|(_, t)| t.clone()).or_else(|| fetch_text(&master_url));
+        let master = cached_playlist(&master_url).or_else(|| fetch_text(&master_url));
         let Some(master) = master else { return };
         let Some(selected) = select_master(&master, max_height, audio.as_deref(), prefer_avc) else { return };
         for uri in rendition_uris(&selected) {
             let Some(url) = playlist_url(&master_url, &uri) else { continue };
+            if let Some(text) = cached_playlist(&url) {
+                std::thread::spawn(move || {
+                    if text.contains("#EXT-X-BYTERANGE") || !text.lines().any(|l| l.trim() == "#EXT-X-ENDLIST") {
+                        return;
+                    }
+                    record_next_segments(generation, &url, &text);
+                    for media in opening_media(&text, start).into_iter().filter_map(|u| playlist_url(&url, &u)) {
+                        if !claim(generation, &media) {
+                            continue;
+                        }
+                        std::thread::spawn(move || {
+                            let body = fetch_bytes(&media);
+                            finish(generation, &media, body);
+                        });
+                    }
+                });
+                continue;
+            }
             if !claim(generation, &url) {
                 continue;
             }
             std::thread::spawn(move || {
-                let text = fetch_text(&url);
+                let text = cached_playlist(&url).or_else(|| fetch_text(&url));
                 finish(generation, &url, text.as_ref().map(|t| (Arc::<[u8]>::from(t.as_bytes()), Arc::from("application/vnd.apple.mpegurl"))));
                 let Some(text) = text else { return };
                 // byte-range playlists share one file: leave those to mpv
                 if text.contains("#EXT-X-BYTERANGE") || !text.lines().any(|l| l.trim() == "#EXT-X-ENDLIST") {
                     return;
                 }
+                record_next_segments(generation, &url, &text);
                 for media in opening_media(&text, start).into_iter().filter_map(|u| playlist_url(&url, &u)) {
                     if !claim(generation, &media) {
                         continue;
@@ -865,6 +1143,66 @@ pub(super) fn prefetch_opening(master_url: &str, max_height: u32, audio: Option<
                 }
             });
         }
+    });
+}
+
+/// Starts fetching the target video+audio HLS segments in parallel right when the user seeks.
+pub(super) fn prefetch_seek(master_url: &str, max_height: u32, audio: Option<&str>, prefer_avc: bool, target: f64) {
+    let generation = {
+        let mut o = OPENING.lock();
+        let o = o.get_or_insert_with(Opening::default);
+        o.generation += 1;
+        o.slots.clear();
+        o.bytes = 0;
+        o.reaper_active = false;
+        o.generation
+    };
+    OPENING_READY.notify_all();
+    let master_url = master_url.to_owned();
+    let audio = audio.map(str::to_owned);
+    std::thread::spawn(move || {
+        let Some(master) = cached_playlist(&master_url) else { return };
+        let Some(selected) = select_master(&master, max_height, audio.as_deref(), prefer_avc) else { return };
+        for uri in rendition_uris(&selected) {
+            let Some(url) = playlist_url(&master_url, &uri) else { continue };
+            let Some(text) = cached_playlist(&url) else { continue };
+            if text.contains("#EXT-X-BYTERANGE") || !text.lines().any(|l| l.trim() == "#EXT-X-ENDLIST") {
+                continue;
+            }
+            let needs_next = OPENING.lock().as_ref().is_some_and(|o| o.generation == generation && o.next_segment.is_empty());
+            if needs_next {
+                record_next_segments(generation, &url, &text);
+            }
+            for media in seek_media(&text, target, SEEK_SEGMENTS).into_iter().filter_map(|u| playlist_url(&url, &u)) {
+                if !claim(generation, &media) {
+                    continue;
+                }
+                std::thread::spawn(move || {
+                    let body = fetch_bytes(&media);
+                    finish(generation, &media, body);
+                });
+            }
+        }
+    });
+}
+
+/// Triggers background fetch of segment N+1 while segment N is being served.
+fn prefetch_next_segment(current_url: &str) {
+    let (generation, next_url) = {
+        let mut guard = OPENING.lock();
+        let Some(o) = guard.as_mut() else { return };
+        prune_expired_locked(o);
+        let Some(next) = o.next_segment.get(current_url).cloned() else { return };
+        if o.bytes >= OPENING_LIMIT || o.slots.contains_key(&next) {
+            return;
+        }
+        o.slots.insert(next.clone(), Slot::Pending);
+        ensure_reaper_locked(o);
+        (o.generation, next)
+    };
+    let _ = std::thread::Builder::new().name("hls-lookahead".into()).spawn(move || {
+        let body = fetch_bytes(&next_url);
+        finish(generation, &next_url, body);
     });
 }
 
@@ -902,7 +1240,37 @@ fn opening_media(text: &str, start: f64) -> Vec<String> {
     out
 }
 
-fn rendition_uris(selected: &str) -> Vec<String> {
+/// Returns up to `count` media segment URIs starting from the segment covering `target` seconds.
+fn seek_media(text: &str, target: f64, count: usize) -> Vec<String> {
+    let mut out = Vec::with_capacity(count);
+    let mut last_seg: Option<&str> = None;
+    let mut at = 0.0;
+    let mut duration = 0.0;
+    for line in text.lines().map(str::trim) {
+        if let Some(d) = line.strip_prefix("#EXTINF:") {
+            duration = d.split(',').next().and_then(|d| d.trim().parse::<f64>().ok()).unwrap_or(0.0);
+        } else if !line.is_empty() && !line.starts_with('#') {
+            last_seg = Some(line);
+            let end = at + duration;
+            at = end;
+            if out.is_empty() && end <= target {
+                continue;
+            }
+            out.push(line.to_owned());
+            if out.len() == count {
+                break;
+            }
+        }
+    }
+    if out.is_empty() {
+        if let Some(last) = last_seg {
+            out.push(last.to_owned());
+        }
+    }
+    out
+}
+
+pub(crate) fn rendition_uris(selected: &str) -> Vec<String> {
     selected
         .lines()
         .filter_map(|line| {
@@ -919,21 +1287,24 @@ fn rendition_uris(selected: &str) -> Vec<String> {
 
 fn claim(generation: u64, url: &str) -> bool {
     let mut o = OPENING.lock();
-    let Some(o) = o.as_mut().filter(|o| o.generation == generation && o.bytes < OPENING_LIMIT) else { return false };
-    if o.slots.contains_key(url) {
+    let Some(o) = o.as_mut().filter(|o| o.generation == generation) else { return false };
+    prune_expired_locked(o);
+    if o.bytes >= OPENING_LIMIT || o.slots.contains_key(url) {
         return false;
     }
     o.slots.insert(url.to_owned(), Slot::Pending);
+    ensure_reaper_locked(o);
     true
 }
 
 fn finish(generation: u64, url: &str, body: Option<Body>) {
     let mut o = OPENING.lock();
     if let Some(o) = o.as_mut().filter(|o| o.generation == generation) {
+        prune_expired_locked(o);
         let slot = match body {
             Some(b) if o.bytes + b.0.len() <= OPENING_LIMIT => {
                 o.bytes += b.0.len();
-                Slot::Ready(b)
+                Slot::Ready(b, std::time::Instant::now())
             }
             _ => Slot::Failed,
         };
@@ -953,8 +1324,14 @@ fn take_opening(url: &str) -> Option<Body> {
         match state.slots.get(url)? {
             Slot::Pending => {}
             Slot::Failed => return None,
-            Slot::Ready(_) => {
-                let Some(Slot::Ready(body)) = state.slots.remove(url) else { return None };
+            Slot::Ready(_, at) if at.elapsed() >= OPENING_TTL => {
+                if let Some(Slot::Ready(expired, _)) = state.slots.remove(url) {
+                    state.bytes = state.bytes.saturating_sub(expired.0.len());
+                }
+                return None;
+            }
+            Slot::Ready(..) => {
+                let Some(Slot::Ready(body, _)) = state.slots.remove(url) else { return None };
                 state.bytes = state.bytes.saturating_sub(body.0.len());
                 if crate::perf::on() {
                     eprintln!("[proxy] opening prefetch served {} bytes", body.0.len());
@@ -996,7 +1373,7 @@ fn fetch_bytes(url: &str) -> Option<Body> {
 
 #[cfg(test)]
 mod opening_tests {
-    use super::opening_media;
+    use super::*;
 
     const PLAYLIST: &str = "#EXTM3U
 #EXT-X-MAP:URI=\"init.mp4\"
@@ -1021,6 +1398,68 @@ s4.ts
     #[test]
     fn resuming_takes_the_first_segment_and_the_ones_at_the_position() {
         assert_eq!(opening_media(PLAYLIST, 12.0), ["init.mp4", "s0.ts", "s2.ts", "s3.ts", "s4.ts"]);
+    }
+
+    #[test]
+    fn seek_media_returns_target_and_next_segments_without_init() {
+        assert_eq!(seek_media(PLAYLIST, 12.0, 2), ["s2.ts", "s3.ts"]);
+        assert_eq!(seek_media(PLAYLIST, 999.0, 2), ["s4.ts"]);
+    }
+
+    #[test]
+    fn batch_rewrite_playlist_registers_all_entries_and_preserves_order() {
+        let p = proxy().unwrap();
+        let raw = "#EXTM3U\n#EXT-X-MAP:URI=\"https://cdn.example.com/init.mp4\"\n#EXTINF:5.0,\nhttps://cdn.example.com/seg0\n#EXTINF:5.0,\nhttps://cdn.example.com/seg1.m4s\n#EXT-X-ENDLIST\n";
+        let rewritten = rewrite_playlist(p, "https://cdn.example.com/list.m3u8", raw, 0);
+        let lines: Vec<&str> = rewritten.lines().collect();
+        assert!(lines[1].contains(".mp4\"") && lines[1].contains("/p/"));
+        assert!(lines[3].ends_with(".m4s") && lines[3].contains("/p/"));
+        assert!(lines[5].ends_with(".m4s") && lines[5].contains("/p/"));
+    }
+
+    #[test]
+    fn opening_clear_and_keep_alive_proxy_work_end_to_end() {
+        static TEST_GUARD: Mutex<()> = Mutex::new(());
+        let _lock = TEST_GUARD.lock();
+
+        clear_opening();
+        let generation = {
+            let mut o = OPENING.lock();
+            let o = o.get_or_insert_with(Opening::default);
+            o.generation += 1;
+            o.generation
+        };
+        let u1 = "https://keepalive.invalid/seg1";
+        let u2 = "https://keepalive.invalid/seg2";
+        assert!(claim(generation, u1));
+        assert!(claim(generation, u2));
+        finish(generation, u1, Some((Arc::<[u8]>::from(b"hello".as_slice()), Arc::from("video/mp2t"))));
+        finish(generation, u2, Some((Arc::<[u8]>::from(b"world!".as_slice()), Arc::from("video/mp2t"))));
+
+        let p = proxy().unwrap();
+        let id1 = register(p, u1, None, PASS);
+        let id2 = register(p, u2, None, PASS);
+
+        let mut conn = TcpStream::connect(("127.0.0.1", p.port)).unwrap();
+        conn.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
+        let req1 = format!("GET /{}/p/{id1}.ts HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", p.token);
+        let req2 = format!("GET /{}/p/{id2}.ts HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", p.token);
+        conn.write_all(req1.as_bytes()).unwrap();
+        conn.write_all(req2.as_bytes()).unwrap();
+        conn.flush().unwrap();
+
+        let mut resp = String::new();
+        conn.read_to_string(&mut resp).unwrap();
+        assert!(resp.contains("Connection: keep-alive\r\n\r\nhello"), "{resp}");
+        assert!(resp.contains("Connection: close\r\n\r\nworld!"), "{resp}");
+
+        record_next_segments(generation, "https://keepalive.invalid/pl.m3u8", "#EXTM3U\n#EXTINF:5,\nseg1\n#EXTINF:5,\nseg2\n#EXT-X-ENDLIST\n");
+        clear_opening();
+        let o = OPENING.lock();
+        let o = o.as_ref().unwrap();
+        assert_eq!(o.bytes, 0);
+        assert!(o.slots.is_empty());
+        assert!(o.next_segment.is_empty());
     }
 }
 

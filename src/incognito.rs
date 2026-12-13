@@ -32,11 +32,7 @@ pub fn set(on: bool) -> bool {
 /// history-recording revision (so background normal tabs can keep their reporting
 /// session when returning to focus). Returns `true` when the state changed.
 pub fn set_runtime(on: bool) -> bool {
-    if ACTIVE.swap(on, Ordering::AcqRel) == on {
-        return false;
-    }
-    crate::api::streams::clear_cache();
-    true
+    ACTIVE.swap(on, Ordering::AcqRel) != on
 }
 
 #[cfg(test)]

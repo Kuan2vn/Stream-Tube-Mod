@@ -118,6 +118,9 @@ fn agent() -> ureq::Agent {
             .timeout_global(Some(REQUEST_TIMEOUT))
             .http_status_as_error(false)
             .user_agent(BROWSER_UA)
+            .max_idle_connections(32)
+            .max_idle_connections_per_host(12)
+            .max_idle_age(Duration::from_secs(90))
     })
 }
 

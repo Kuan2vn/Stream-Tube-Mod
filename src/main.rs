@@ -97,6 +97,7 @@ pub(crate) fn flush_watch_history(cx: &mut App) {
         return;
     }
     cx.set_global(WatchHistoryFlushed);
+    player::proxy::clear_opening();
     player::controller::player(cx).update(cx, |p, _| p.finish_playback_history());
     // The network worker does not depend on the UI thread. GPUI only allows
     // 200 ms for async quit handlers, so wait here with a bounded exit delay.
@@ -124,6 +125,9 @@ fn main() {
     }
     store::init();
     api::web::sweep_cookie_files();
+    let _ = std::thread::Builder::new().name("cache-cleanup".into()).spawn(|| {
+        store::cleanup_stale_caches();
+    });
     perf::mark("store");
     display::choose();
     perf::mark("display");

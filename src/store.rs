@@ -1845,3 +1845,86 @@ mod progress_queue_tests {
         assert_eq!(read(), Some(77.0));
     }
 }
+
+/// Removes orphaned `playback-cache` files left behind by crashed runs and stale
+/// temporary `signin-browser-*` Chromium profiles once they are past `max_signin_age`.
+pub fn cleanup_stale_caches() {
+    cleanup_stale_caches_in(&data_dir(), std::time::Duration::from_secs(2 * 3600));
+}
+
+fn cleanup_stale_caches_in(dir: &std::path::Path, max_signin_age: std::time::Duration) {
+    let playback_cache = dir.join("playback-cache");
+    if let Ok(entries) = std::fs::read_dir(&playback_cache) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                let _ = std::fs::remove_dir_all(path);
+            } else {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+    let legacy_signin = dir.join("signin-browser");
+    if legacy_signin.exists() {
+        let _ = std::fs::remove_dir_all(legacy_signin);
+    }
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if !name.starts_with("signin-browser-") {
+                continue;
+            }
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let stale = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|modified| modified.elapsed().ok())
+                .is_some_and(|age| age >= max_signin_age);
+            if stale {
+                let _ = std::fs::remove_dir_all(path);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod cache_cleanup_tests {
+    use super::cleanup_stale_caches_in;
+    use std::time::Duration;
+
+    #[test]
+    fn cleanup_stale_caches_removes_orphaned_playback_cache_and_old_signin_dirs() {
+        let dir = std::env::temp_dir().join(format!("streamtube-cleanup-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let pb = dir.join("playback-cache");
+        std::fs::create_dir_all(pb.join("nested")).unwrap();
+        std::fs::write(pb.join("orphaned.bin"), b"junk").unwrap();
+        std::fs::write(pb.join("nested/chunk.tmp"), b"more").unwrap();
+
+        let legacy_signin = dir.join("signin-browser");
+        std::fs::create_dir_all(&legacy_signin).unwrap();
+        std::fs::write(legacy_signin.join("Preferences"), b"{}").unwrap();
+
+        let old_signin = dir.join("signin-browser-deadbeef");
+        std::fs::create_dir_all(&old_signin).unwrap();
+        std::fs::write(old_signin.join("Cache"), b"123").unwrap();
+
+        std::fs::write(dir.join("settings.json"), b"{}").unwrap();
+        std::fs::write(dir.join("streamtube.db"), b"db").unwrap();
+
+        cleanup_stale_caches_in(&dir, Duration::ZERO);
+
+        assert!(pb.is_dir(), "playback-cache folder itself remains");
+        assert_eq!(std::fs::read_dir(&pb).unwrap().count(), 0);
+        assert!(!legacy_signin.exists());
+        assert!(!old_signin.exists());
+        assert!(dir.join("settings.json").is_file());
+        assert!(dir.join("streamtube.db").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
