@@ -91,7 +91,26 @@ fn state() -> &'static Mutex<AccountStore> {
     static S: std::sync::OnceLock<Mutex<AccountStore>> = std::sync::OnceLock::new();
     S.get_or_init(|| {
         let mut store: AccountStore = crate::store::kv_get("auth_accounts")
-            .and_then(|s| serde_json::from_str(&s).ok())
+            .and_then(|s| {
+                serde_json::from_str::<AccountStore>(&s).ok().or_else(|| {
+                    let mut others: Vec<Stored> = serde_json::from_str(&s).ok()?;
+                    others.retain(|entry| !entry.refresh_token.is_empty());
+                    let active_entry: Option<Stored> = crate::store::kv_get("auth")
+                        .and_then(|a| serde_json::from_str(&a).ok())
+                        .filter(|entry: &Stored| !entry.refresh_token.is_empty());
+                    let mut accounts = Vec::new();
+                    let active = active_entry.map(|a| {
+                        accounts.push(a);
+                        0
+                    });
+                    for o in others {
+                        if !accounts.iter().any(|existing| same_account(existing, &o)) {
+                            accounts.push(o);
+                        }
+                    }
+                    Some(AccountStore { accounts, active, guest: false })
+                })
+            })
             .unwrap_or_else(|| {
                 // Migrate legacy single-account "auth" entry transparently.
                 let legacy: Option<Stored> = crate::store::kv_get("auth").and_then(|s| serde_json::from_str(&s).ok());
@@ -329,6 +348,21 @@ pub fn sign_out() -> Option<usize> {
     removed
 }
 
+fn same_account(a: &Stored, b: &Stored) -> bool {
+    if a.refresh_token == b.refresh_token {
+        return true;
+    }
+    match (&a.account, &b.account) {
+        (Some(x), Some(y)) => match (&x.handle, &y.handle) {
+            (Some(h1), Some(h2)) if !h1.is_empty() => h1 == h2,
+            (None, None) => !x.name.is_empty() && x.name == y.name,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+
 fn oauth_post(url: &str, body: Value) -> Result<(u16, Value)> {
     http::post_json_status(url, &body, &[("User-Agent", TV_UA)])
 }
@@ -383,34 +417,23 @@ impl LoginGrant {
     /// Adds or updates the account in the saved list without signing out existing accounts.
     pub fn activate(self) -> (usize, Account) {
         crate::incognito::set_runtime(false);
+        let mut candidate = Stored {
+            access_token: self.access_token,
+            refresh_token: self.refresh_token,
+            expires_at: self.expires_at,
+            account: Some(self.account.clone()),
+            session: Arc::new(()),
+            history_key: None,
+        };
         let mut store = state().lock();
-        let existing_idx = store.accounts.iter().position(|s| {
-            let Some(a) = &s.account else { return false };
-            match (&a.handle, &self.account.handle) {
-                (Some(h1), Some(h2)) if !h1.is_empty() && !h2.is_empty() => h1.eq_ignore_ascii_case(h2),
-                _ => !a.name.is_empty() && a.name == self.account.name,
-            }
-        });
+        let existing_idx = store.accounts.iter().position(|s| same_account(s, &candidate));
         let idx = if let Some(i) = existing_idx {
-            let key = store.accounts[i].history_key.unwrap_or_else(rand::random);
-            store.accounts[i] = Stored {
-                access_token: self.access_token,
-                refresh_token: self.refresh_token,
-                expires_at: self.expires_at,
-                account: Some(self.account.clone()),
-                session: Arc::new(()),
-                history_key: Some(key),
-            };
+            candidate.history_key = Some(store.accounts[i].history_key.unwrap_or_else(rand::random));
+            store.accounts[i] = candidate;
             i
         } else {
-            store.accounts.push(Stored {
-                access_token: self.access_token,
-                refresh_token: self.refresh_token,
-                expires_at: self.expires_at,
-                account: Some(self.account.clone()),
-                session: Arc::new(()),
-                history_key: Some(rand::random()),
-            });
+            candidate.history_key = Some(rand::random());
+            store.accounts.push(candidate);
             store.accounts.len() - 1
         };
         store.active = Some(idx);
@@ -1293,5 +1316,32 @@ mod account_switch_tests {
         assert!(!super::matches_web_account_in_list(&accounts, None, "Main Channel"));
         // Active Main when browser is Alt -> blocked for Main because Alt explicitly matches index 1
         assert!(!super::matches_web_account_in_list(&accounts, Some(0), "Alt Channel"));
+    }
+}
+
+#[cfg(test)]
+mod saved_account_tests {
+    use super::{Account, Stored, same_account};
+
+    fn stored(token: &str, name: &str, handle: Option<&str>) -> Stored {
+        Stored {
+            refresh_token: token.into(),
+            account: Some(Account { name: name.into(), handle: handle.map(Into::into), avatar: None }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_same_channel_signed_in_again_is_one_account() {
+        assert!(same_account(&stored("a", "Me", Some("@me")), &stored("b", "Me", Some("@me"))));
+        assert!(same_account(&stored("a", "Me", None), &stored("b", "Me", None)));
+        assert!(same_account(&stored("a", "X", None), &stored("a", "Y", None)));
+    }
+
+    #[test]
+    fn brand_accounts_with_the_same_name_stay_apart() {
+        assert!(!same_account(&stored("a", "Me", Some("@me")), &stored("b", "Me", Some("@me2"))));
+        assert!(!same_account(&stored("a", "Me", Some("@me")), &stored("b", "Me", None)));
+        assert!(!same_account(&stored("a", "", None), &stored("b", "", None)));
     }
 }
