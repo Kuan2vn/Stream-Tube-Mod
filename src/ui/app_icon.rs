@@ -7,8 +7,8 @@ use gpui_kit::*;
 
 /// Accent colours with a ready-made icon, in resource order (101, 102, ...).
 pub const ACCENTS: [u32; 7] = [0xFF0033, 0xF0307E, 0xAB47BC, 0x3EA6FF, 0x00BFA5, 0x2BA640, 0xFFA000];
-/// The brand colour: its icon is the original logo.
-pub const BRAND: u32 = 0xF0307E;
+/// The brand colour: `assets/logo.svg` and the exe's own icon are drawn in it.
+pub const BRAND: u32 = 0xFF0033;
 
 /// The closest accent that has an icon.
 pub fn icon_accent(accent: u32) -> u32 {
@@ -65,24 +65,22 @@ fn from_hls(h: f64, l: f64, s: f64) -> u32 {
     (c(r) << 16) | (c(g) << 8) | c(b)
 }
 
-fn shift(c: u32, dh: f64, sk: f64, lk: f64) -> u32 {
+fn shift(c: u32, dh: f64, lk: f64) -> u32 {
     let (h, l, s) = hls(c);
-    from_hls((h + dh / 360.).rem_euclid(1.), (l * lk).clamp(0., 1.), (s * sk).clamp(0., 1.))
+    from_hls((h + dh / 360.).rem_euclid(1.), (l * lk).clamp(0., 1.), s)
 }
 
-/// The logo's three gradient stops for an accent (same math as the icon generator).
+/// The logo's three gradient stops for an accent, top to bottom (same math as the icon generator).
 pub fn accent_stops(accent: u32) -> [u32; 3] {
-    if accent == BRAND {
-        return [0xFF5A5F, 0xF0307E, 0x7A3CF5];
-    }
-    [shift(accent, -12., 1.0, 1.18), accent, shift(accent, 32., 0.95, 0.72)]
+    [shift(accent, 0., 1.18), accent, shift(accent, -4., 0.84)]
 }
 
 /// The logo SVG recoloured for `accent` (served as `brand/logo-<rrggbb>.svg`).
 pub fn logo_svg(accent: u32) -> String {
     let base = include_str!("../../assets/logo.svg");
-    let [a, b, c] = accent_stops(accent);
-    base.replace("#FF5A5F", &format!("#{a:06X}")).replace("#F0307E", &format!("#{b:06X}")).replace("#7A3CF5", &format!("#{c:06X}"))
+    accent_stops(BRAND).iter().zip(accent_stops(accent)).fold(base.to_string(), |svg, (from, to)| {
+        svg.replace(&format!("stop-color=\"#{from:06X}\""), &format!("stop-color=\"#{to:06X}\""))
+    })
 }
 
 /// Applies the icon for the current accent everywhere outside the app's own UI.
@@ -103,7 +101,7 @@ pub fn apply(cx: &mut App) {
 }
 
 #[cfg(windows)]
-fn resource_id(accent: u32) -> u16 {
+pub(crate) fn resource_id(accent: u32) -> u16 {
     ACCENTS.iter().position(|a| *a == accent).map(|i| 101 + i as u16).unwrap_or(1)
 }
 
@@ -209,5 +207,22 @@ fn update_menu_icon(accent: u32) {
         // icon caches look at the folder's modification time
         let _ = std::process::Command::new("touch").arg(base.join("icons/hicolor")).status();
         let _ = std::process::Command::new("gtk-update-icon-cache").args(["-q", "-t", "-f"]).arg(base.join("icons/hicolor")).status();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ACCENTS, BRAND, accent_stops, logo_svg};
+
+    #[test]
+    fn the_logo_takes_every_accent_colour() {
+        assert_eq!(logo_svg(BRAND), include_str!("../../assets/logo.svg"));
+        for accent in ACCENTS {
+            let svg = logo_svg(accent);
+            for stop in accent_stops(accent) {
+                assert!(svg.contains(&format!("stop-color=\"#{stop:06X}\"")), "{accent:06x}: {stop:06X} missing");
+            }
+            assert_eq!(svg.matches("stop-color").count(), 3);
+        }
     }
 }

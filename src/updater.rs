@@ -155,7 +155,7 @@ pub fn check() -> Result<Option<Release>> {
     }))
 }
 
-fn set_status(st: Status, cx: &mut App) {
+pub(crate) fn set_status(st: Status, cx: &mut App) {
     cx.default_global::<Updates>().status = st;
     cx.refresh_windows();
 }

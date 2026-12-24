@@ -35,14 +35,17 @@ fn add_icon(window: HWND) -> bool {
     let mut icon = data(window);
     icon.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
     icon.uCallbackMessage = CALLBACK;
-    for (dest, source) in icon.szTip.iter_mut().zip("Stream Tube".encode_utf16()) {
+    for (dest, source) in icon.szTip.iter_mut().zip("Stream Tube Mod".encode_utf16()) {
         *dest = source;
     }
     // SAFETY: Both the shared icon resource and the main HWND belong to this process.
     unsafe {
         let module = GetModuleHandleW(None).ok().map(|module| HINSTANCE(module.0));
-        let Ok(app_icon) = LoadIconW(module, PCWSTR(1usize as *const u16)) else { return false };
-        icon.hIcon = app_icon;
+        // the picture made for this size, in the accent colour like the window's icon
+        let id = crate::ui::app_icon::resource_id(crate::ui::app_icon::icon_accent(crate::store::settings_snapshot().accent));
+        let size = GetSystemMetrics(SM_CXSMICON).max(16);
+        let Ok(app_icon) = LoadImageW(module, PCWSTR(id as usize as *const u16), IMAGE_ICON, size, size, LR_SHARED) else { return false };
+        icon.hIcon = HICON(app_icon.0);
         if !Shell_NotifyIconW(NIM_ADD, &icon).as_bool() {
             return false;
         }

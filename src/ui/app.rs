@@ -1301,6 +1301,16 @@ mod shots {
             window.update(cx, |_, w, cx| app.update(cx, |app, cx| app.switch_tab(2, w, cx)))?;
             wait(2500, cx).await;
             shot("4-search", cx);
+            cx.update(|cx| {
+                let release = crate::updater::Release {
+                    tag: "v9.9.9".into(), name: "Stream Tube Mod 9.9.9".into(), notes: "- A new logo".into(),
+                    page: String::new(), prerelease: false, asset: None,
+                };
+                crate::updater::set_status(crate::updater::Status::Available(release), cx);
+            });
+            window.update(cx, |_, w, cx| open_dialog(Dialog::Update, w, cx))?;
+            wait(900, cx).await;
+            shot("5-update", cx);
             Ok(())
         });
     }
@@ -5290,18 +5300,20 @@ impl AppView {
             .child(
                 div()
                     .relative()
-                    .size(px(84.))
+                    .size(px(92.))
                     .flex()
                     .items_center()
                     .justify_center()
+                    // the logo has the same colours as this background: white sets it off
+                    .child(div().absolute().inset(px(6.)).rounded_full().bg(white()))
                     .child(
-                        div().absolute().inset_0().rounded_full().bg(hsla(0., 0., 1., 0.25)).with_animation(
+                        div().absolute().inset_0().rounded_full().bg(hsla(0., 0., 1., 0.45)).with_animation(
                             "upd-glow",
                             Animation::new(std::time::Duration::from_millis(1800)).repeat().with_easing(pulsating_between(0.0, 1.0)),
                             |d, t| d.opacity(0.25 + 0.55 * t),
                         ),
                     )
-                    .child(crate::ui::logo(px(64.))),
+                    .child(crate::ui::logo(px(56.))),
             )
             .child(
                 div()
