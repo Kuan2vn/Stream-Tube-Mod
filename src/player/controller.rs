@@ -119,6 +119,19 @@ const CAPTION_SIDE_MARGIN: u32 = 48;
 /// makes mpv fetch and buffer again, which also interrupts the sound (#427, #707).
 const STOP_VIDEO_AFTER: Duration = Duration::from_secs(60);
 
+/// How long a video that plays where nobody sees it (a background tab, a minimized
+/// window) goes on being decoded. Starting the decoder again makes mpv refetch the
+/// video and restart the audio (about a second of silence), so this is well past a
+/// look at another tab, and only spares long listening sessions the extra work.
+fn stop_video_after() -> Duration {
+    // live tests: don't sit through the real wait
+    #[cfg(test)]
+    if let Some(ms) = std::env::var("STREAMTUBE_PARK_MS").ok().and_then(|v| v.parse().ok()) {
+        return Duration::from_millis(ms);
+    }
+    STOP_VIDEO_AFTER
+}
+
 pub struct Player {
     /// where captions sit above the bottom edge (see [`Player::set_caption_margin`])
     caption_margin: std::cell::Cell<u32>,
@@ -132,6 +145,8 @@ pub struct Player {
     park_generation: u64,
     in_pip: bool,
     /// the main window is minimized or hidden in the tray (see `set_window_hidden`)
+    window_covered: bool,
+    /// ... and has been for long enough to stop decoding
     window_hidden: bool,
     /// Bumped on every minimize/restore, so a pending "stop decoding" timer of an
     /// earlier minimize does nothing.
@@ -406,6 +421,7 @@ impl Player {
             tab_parked: false,
             park_generation: 0,
             in_pip: false,
+            window_covered: false,
             window_hidden: false,
             hide_generation: 0,
             init_error: None,
@@ -523,19 +539,48 @@ impl Player {
         if active {
             self.tab_parked = false;
         } else if !self.tab_parked {
-            let generation = self.park_generation;
-            cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(STOP_VIDEO_AFTER).await;
-                let _ = this.update(cx, |p, cx| {
-                    if p.park_generation == generation {
-                        p.tab_parked = true;
-                        p.update_video_output(cx);
-                    }
-                });
-            })
-            .detach();
+            self.park_later(cx);
         }
         self.update_video_output(cx);
+    }
+
+    /// Stops decoding a background tab's video after a while (see `stop_video_after`).
+    fn park_later(&mut self, cx: &mut Context<Self>) {
+        let generation = self.park_generation;
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(stop_video_after()).await;
+            let waiting = this.update(cx, |p, cx| {
+                if p.park_generation != generation {
+                    return false;
+                }
+                if p.is_idle() {
+                    return true;
+                }
+                p.tab_parked = true;
+                p.update_video_output(cx);
+                false
+            });
+            if !waiting.unwrap_or(false) {
+                return;
+            }
+        })
+        .detach();
+    }
+
+    /// The pointer is on this background tab: have its picture ready for the click.
+    pub(crate) fn prepare_to_show(&mut self, cx: &mut Context<Self>) {
+        if self.tab_parked && !self.foreground {
+            self.tab_parked = false;
+            self.park_generation = self.park_generation.wrapping_add(1);
+            self.park_later(cx);
+            self.update_video_output(cx);
+        }
+    }
+
+    /// Nothing is being decoded: a paused or finished video costs nothing to keep,
+    /// and its picture comes back at once.
+    fn is_idle(&self) -> bool {
+        self.paused || self.eof || self.video.is_none()
     }
 
     pub(crate) fn set_in_pip(&mut self, in_pip: bool, cx: &mut Context<Self>) {
@@ -559,19 +604,31 @@ impl Player {
         self.mpv.is_some()
     }
 
-    /// The picture is on screen somewhere: decoding and converting frames nobody
-    /// sees (a background tab, a minimized or tray-hidden window) only costs CPU and GPU.
+    /// The video is decoded: it is on screen somewhere, or was until not long ago.
     fn video_visible(&self) -> bool {
         (!self.tab_parked && !self.window_hidden) || self.in_pip
     }
 
+    /// The picture is on screen right now: drawing one nobody sees (a background tab,
+    /// a minimized or tray-hidden window) only costs CPU and GPU.
+    fn on_screen(&self) -> bool {
+        (self.foreground && !self.window_covered) || self.in_pip
+    }
+
+    fn sync_covered(&self) {
+        if let Some(mpv) = &self.mpv {
+            mpv.set_covered(!self.on_screen());
+        }
+    }
+
     /// Background play with the window minimized or in the tray: audio goes on,
-    /// video decoding stops until the window is back.
-    /// Decoding stops only after the window has stayed hidden for a while:
-    /// turning video back on makes mpv refetch and rebuffer it, so a quick
-    /// minimize and restore would otherwise stall on a black picture (#427).
+    /// drawing stops at once and decoding after a while: turning video back on makes
+    /// mpv refetch and rebuffer it, so a quick minimize and restore would otherwise
+    /// stall on a black picture (#427).
     pub(crate) fn set_window_hidden(&mut self, hidden: bool, cx: &mut Context<Self>) {
         self.hide_generation = self.hide_generation.wrapping_add(1);
+        self.window_covered = hidden;
+        self.sync_covered();
         if !hidden {
             if self.window_hidden {
                 self.window_hidden = false;
@@ -583,14 +640,22 @@ impl Player {
             return;
         }
         let generation = self.hide_generation;
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(STOP_VIDEO_AFTER).await;
-            let _ = this.update(cx, |p, cx| {
-                if p.hide_generation == generation && !p.window_hidden {
-                    p.window_hidden = true;
-                    p.update_video_output(cx);
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(stop_video_after()).await;
+            let waiting = this.update(cx, |p, cx| {
+                if p.hide_generation != generation || p.window_hidden {
+                    return false;
                 }
+                if p.is_idle() {
+                    return true;
+                }
+                p.window_hidden = true;
+                p.update_video_output(cx);
+                false
             });
+            if !waiting.unwrap_or(false) {
+                return;
+            }
         })
         .detach();
     }
@@ -599,6 +664,7 @@ impl Player {
     #[cfg(test)]
     pub(crate) fn hide_window_now(&mut self, hidden: bool, cx: &mut Context<Self>) {
         self.hide_generation = self.hide_generation.wrapping_add(1);
+        self.window_covered = hidden;
         self.window_hidden = hidden;
         self.update_video_output(cx);
     }
@@ -614,12 +680,12 @@ impl Player {
         if let Some(mpv) = &self.mpv {
             mpv.set("vid", if visible && !self.audio_only { "auto" } else { "no" });
         }
+        self.sync_covered();
         if !visible {
-            // A minimized window keeps its last picture: when it comes back, that shows
-            // while mpv reopens the video track, instead of a black frame (#586). A
-            // background tab lets go of it (there can be several).
-            let keep_last = self.foreground && self.window_hidden && !self.audio_only;
-            if !keep_last {
+            // The last picture stays: when the window or the tab comes back, that shows
+            // while mpv reopens the video track, instead of a black frame (#586).
+            // Only tabs with a running player have one (see MAX_BACKGROUND_PLAYERS).
+            if self.audio_only {
                 if let Some(frame) = self.frame.take() {
                     cx.drop_image(frame, None);
                 }
@@ -728,6 +794,7 @@ impl Player {
         match created {
             Ok(m) => {
                 self.mpv = Some(m.clone());
+                self.sync_covered();
                 self.engine_generation += 1;
                 self.apply_ab_loop();
                 let generation = self.engine_generation;
@@ -793,7 +860,7 @@ impl Player {
         );
         match ev {
             MpvEvent::Frame => {
-                if !self.foreground && !self.in_pip {
+                if !self.on_screen() {
                     if let Some(mpv) = &self.mpv { let _ = mpv.take_frame(); }
                     return;
                 }
@@ -889,10 +956,10 @@ impl Player {
                 }
                 // While frames are flowing, the frame event already redraws the player;
                 // only redraw for clock/cache updates when no video frames arrive.
-                // A hidden window shows no clock either: a couple of updates a second do.
+                // Out of sight there is no clock either: a couple of updates a second do.
                 let quiet = matches!(name, "time-pos" | "demuxer-cache-time" | "demuxer-cache-state")
                     && !self.paused
-                    && ((!self.audio_only && self.frame.is_some()) || self.window_hidden)
+                    && ((!self.audio_only && self.frame.is_some()) || !self.on_screen())
                     && self.last_prop_notify.elapsed() < std::time::Duration::from_millis(500);
                 match (name, val) {
                     ("time-pos", PropValue::Double(t)) => {

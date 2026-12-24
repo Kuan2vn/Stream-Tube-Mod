@@ -117,6 +117,7 @@ const EV_PLAYBACK_RESTART: c_int = 21;
 const RP_API_TYPE: c_int = 1;
 const RP_NEXT_FRAME_INFO: c_int = 11;
 const RP_BLOCK_FOR_TARGET_TIME: c_int = 12;
+const RP_SKIP_RENDERING: c_int = 13;
 const RP_SW_SIZE: c_int = 17;
 const RP_SW_FORMAT: c_int = 18;
 const RP_SW_STRIDE: c_int = 19;
@@ -481,6 +482,8 @@ struct RenderShared {
     presented_frames: AtomicU64,
     stop: AtomicBool,
     force: AtomicBool,
+    /// nobody sees the picture right now (see `set_covered`)
+    covered: AtomicBool,
 }
 
 pub struct Mpv {
@@ -534,6 +537,7 @@ impl Mpv {
                 presented_frames: AtomicU64::new(0),
                 stop: AtomicBool::new(false),
                 force: AtomicBool::new(false),
+                covered: AtomicBool::new(false),
             });
             // render context
             let api = CString::new("sw")?;
@@ -653,6 +657,34 @@ impl Mpv {
                         }
                     }
                     last_render = std::time::Instant::now();
+                    let mut info = RenderFrameInfo::default();
+                    let param = mpv_render_param { kind: RP_NEXT_FRAME_INFO, data: (&mut info as *mut RenderFrameInfo).cast() };
+                    let info_result = (f.rc_get_info)(rc_ptr.0, param);
+                    // Resizing the window and redrawing subtitles can both
+                    // repaint the last picture while the decoder is stuck.
+                    let new_picture = if info_result >= 0 {
+                        info.flags & (FRAME_PRESENT | FRAME_REDRAW | FRAME_REPEAT) == FRAME_PRESENT
+                    } else {
+                        flags & RENDER_UPDATE_FRAME != 0
+                    };
+                    let mut no_block: c_int = 0;
+                    // Nobody sees it: take the picture so mpv keeps its place in the video,
+                    // without converting, copying or uploading it. `set_covered(false)`
+                    // asks for the current one again.
+                    if r.covered.load(Ordering::Relaxed) {
+                        let mut size = [16 as c_int, 16];
+                        let mut skip: c_int = 1;
+                        let mut params = [
+                            mpv_render_param { kind: RP_SW_SIZE, data: size.as_mut_ptr() as *mut c_void },
+                            mpv_render_param { kind: RP_BLOCK_FOR_TARGET_TIME, data: &mut no_block as *mut c_int as *mut c_void },
+                            mpv_render_param { kind: RP_SKIP_RENDERING, data: &mut skip as *mut c_int as *mut c_void },
+                            mpv_render_param { kind: 0, data: std::ptr::null_mut() },
+                        ];
+                        if (f.rc_render)(rc_ptr.0, params.as_mut_ptr()) >= 0 && new_picture {
+                            r.presented_frames.fetch_add(1, Ordering::Relaxed);
+                        }
+                        continue;
+                    }
                     let (tw, th) = *r.target.lock();
                     let w = ((tw.max(16) + 15) / 16) * 16;
                     let h = th.max(16);
@@ -668,7 +700,6 @@ impl Mpv {
                     }
                     let mut size = [w as c_int, h as c_int];
                     let mut stride_v: usize = stride;
-                    let mut no_block: c_int = 0;
                     let mut params = [
                         mpv_render_param { kind: RP_SW_SIZE, data: size.as_mut_ptr() as *mut c_void },
                         mpv_render_param { kind: RP_SW_FORMAT, data: fmt.as_ptr() as *mut c_void },
@@ -678,9 +709,6 @@ impl Mpv {
                         mpv_render_param { kind: 0, data: std::ptr::null_mut() },
                     ];
                     let t0 = std::time::Instant::now();
-                    let mut info = RenderFrameInfo::default();
-                    let param = mpv_render_param { kind: RP_NEXT_FRAME_INFO, data: (&mut info as *mut RenderFrameInfo).cast() };
-                    let info_result = (f.rc_get_info)(rc_ptr.0, param);
                     let rc = (f.rc_render)(rc_ptr.0, params.as_mut_ptr());
                     crate::perf::add(&crate::perf::MPV_RENDER_US, t0.elapsed().as_micros() as u64);
                     crate::perf::add(&crate::perf::MPV_FRAMES, 1);
@@ -703,13 +731,6 @@ impl Mpv {
                     }
                     // SAFETY: the loop above wrote all `bytes` bytes (bytes is w*h*4, src has w*h pixels)
                     data.set_len(bytes);
-                    // Resizing the window and redrawing subtitles can both
-                    // repaint the last picture while the decoder is stuck.
-                    let new_picture = if info_result >= 0 {
-                        info.flags & (FRAME_PRESENT | FRAME_REDRAW | FRAME_REPEAT) == FRAME_PRESENT
-                    } else {
-                        flags & RENDER_UPDATE_FRAME != 0
-                    };
                     let picture_serial = if new_picture {
                         r.presented_frames.fetch_add(1, Ordering::Relaxed) + 1
                     } else {
@@ -742,6 +763,14 @@ impl Mpv {
         let mut w = self.render.wake.lock();
         *w = true;
         self.render.cv.notify_one();
+    }
+
+    /// A covered player goes on decoding, so its picture is there the moment it is
+    /// shown again, but stops drawing: that is most of the work, and nobody sees it.
+    pub fn set_covered(&self, covered: bool) {
+        if self.render.covered.swap(covered, Ordering::Relaxed) && !covered {
+            self.redraw();
+        }
     }
 
     pub fn presented_frames(&self) -> u64 {

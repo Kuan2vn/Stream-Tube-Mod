@@ -1025,6 +1025,92 @@ mod tab_playback_smoke {
     }
 }
 
+/// Measures leaving a playing tab and coming back: how long the picture takes to
+/// move again, whether playback stalls, and what the hidden tab costs.
+#[cfg(all(test, windows))]
+mod tab_return_live {
+    use super::*;
+    use super::watch_page_live::run_app;
+    use std::time::{Duration, Instant};
+
+    /// CPU time this process has used, in ms.
+    fn cpu_ms() -> f64 {
+        use windows::Win32::{Foundation::FILETIME, System::Threading::{GetCurrentProcess, GetProcessTimes}};
+        let mut t = [FILETIME::default(); 4];
+        let [a, b, k, u] = &mut t;
+        unsafe { GetProcessTimes(GetCurrentProcess(), a, b, k, u).unwrap() };
+        let ms = |f: &FILETIME| ((f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64) as f64 / 10_000.0;
+        ms(&t[2]) + ms(&t[3])
+    }
+
+    /// Private memory of this process, in MB.
+    fn memory_mb() -> f64 {
+        // PROCESS_MEMORY_COUNTERS_EX: two u32, then nine usize, PrivateUsage last
+        #[link(name = "kernel32")]
+        unsafe extern "system" { fn K32GetProcessMemoryInfo(process: isize, out: *mut [usize; 10], size: u32) -> i32; }
+        let mut m = [0usize; 10];
+        unsafe { K32GetProcessMemoryInfo(-1, &mut m, 80) };
+        m[9] as f64 / 1048576.0
+    }
+
+    async fn wait(ms: u64, cx: &mut AsyncApp) {
+        cx.background_executor().timer(Duration::from_millis(ms)).await;
+    }
+
+    #[::core::prelude::v1::test]
+    #[ignore = "starts a native window and plays a public YouTube video"]
+    fn coming_back_to_a_tab() {
+        let away_ms: u64 = std::env::var("AWAY_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(8000);
+        let paused = std::env::var_os("PAUSED").is_some();
+        let id = std::env::var("VID").unwrap_or_else(|_| "aqz-KE-bpKQ".into());
+        run_app(size(px(1280.), px(800.)), |s| {
+            s.independent_tab_playback = true;
+            s.default_quality = 1080;
+            s.start_page = "history".into();
+        }, async move |window, app, cx| {
+            window.update(cx, |_, w, cx| app.update(cx, |app, cx| app.go(Route::Watch { id: id.clone(), playlist: None, start: Some(20.) }, w, cx)))?;
+            let p = cx.update(|cx| player(cx));
+            for _ in 0..150 {
+                wait(150, cx).await;
+                if cx.update(|cx| p.read(cx).time > 23. && p.read(cx).frame.is_some()) { break; }
+            }
+            anyhow::ensure!(cx.update(|cx| p.read(cx).time > 23.), "the video did not start: {:?}", cx.update(|cx| p.read(cx).error.clone()));
+            if paused {
+                cx.update(|cx| p.update(cx, |p, cx| p.set_paused(true, cx)));
+                wait(500, cx).await;
+            }
+            let (c0, t0) = (cpu_ms(), Instant::now());
+            wait(3000, cx).await;
+            println!("SHOWN cpu {:.1}% of a core", (cpu_ms() - c0) / t0.elapsed().as_secs_f64() / 10.0);
+            window.update(cx, |_, w, cx| app.update(cx, |app, cx| app.new_tab(Route::Downloads, true, w, cx)))?;
+            wait(away_ms.saturating_sub(4000), cx).await;
+            let (c0, t0) = (cpu_ms(), Instant::now());
+            wait(4000, cx).await;
+            let vid = cx.update(|cx| p.read(cx).mpv().and_then(|m| m.get_string("vid"))).unwrap_or_default();
+            println!("HIDDEN cpu {:.1}% of a core, vid={vid}, memory {:.0} MB", (cpu_ms() - c0) / t0.elapsed().as_secs_f64() / 10.0, memory_mb());
+            let before = cx.update(|cx| p.read(cx).time);
+            window.update(cx, |_, w, cx| app.update(cx, |app, cx| app.switch_tab(0, w, cx)))?;
+            let back = Instant::now();
+            let picture = cx.update(|cx| p.read(cx).frame.is_some());
+            let first = cx.update(|cx| p.read(cx).frame.as_ref().map(|f| f.id));
+            let (mut fresh, mut buffering, mut any, mut last, mut stall, mut moved) = (None, 0u32, None, before, 0u128, back);
+            let (mut n, mut seen) = (0u32, first);
+            while back.elapsed() < Duration::from_secs(4) {
+                wait(5, cx).await;
+                let (frame, buf, time) = cx.update(|cx| { let p = p.read(cx); (p.frame.as_ref().map(|f| f.id), p.buffering || p.loading, p.time) });
+                let ms = back.elapsed().as_millis();
+                if any.is_none() && frame.is_some() { any = Some(ms); }
+                if frame.is_some() && frame != seen { n += 1; seen = frame; if fresh.is_none() { fresh = Some(ms); } }
+                buffering += buf as u32;
+                if time != last { stall = stall.max(moved.elapsed().as_millis()); last = time; moved = Instant::now(); }
+            }
+            stall = stall.max(moved.elapsed().as_millis());
+            println!("BACK picture at once={picture}, any picture after {any:?} ms, a new picture after {fresh:?} ms, {n} pictures in 4 s, buffering seen {buffering}x, longest clock stall {stall} ms, played {:.2} s", last - before);
+            Ok(())
+        });
+    }
+}
+
 #[cfg(all(test, windows))]
 mod watch_page_live {
     use super::*;
@@ -1561,6 +1647,10 @@ pub struct AppView {
     dl_panel: bool,
     _subs: Vec<Subscription>,
     had_mini_video: bool,
+    /// The page on screen, and whether it is shown for the first time.
+    page_shown: (EntityId, bool),
+    /// Pages that had their opening animation: coming back to one shows it at once.
+    pages_seen: std::collections::VecDeque<EntityId>,
 }
 
 impl AppView {
@@ -1935,6 +2025,9 @@ impl AppView {
             independent_tab_playback,
             latest_profile: initial_profile,
             had_mini_video: false,
+            // no page yet: the first render notes the start page
+            page_shown: (cx.entity_id(), false),
+            pages_seen: Default::default(),
             route: start,
             page,
             history: Vec::new(),
@@ -2867,7 +2960,8 @@ impl AppView {
             let player = tab.player.as_ref()?;
             (i != index && player.read(cx).has_engine()).then(|| (tab.last_active, i, player.clone()))
         }).collect();
-        running.sort_by_key(|(last_active, _, player)| (pip.as_ref() == Some(player), *last_active));
+        // the one let go loses its place in the cache and its sound: a paused one first
+        running.sort_by_key(|(last_active, _, player)| (pip.as_ref() == Some(player), !player.read(cx).paused, *last_active));
         let excess = running.len().saturating_sub(MAX_BACKGROUND_PLAYERS);
         for (_, i, player) in running.into_iter().take(excess) {
             let playback = player.read(cx);
@@ -3051,6 +3145,12 @@ impl AppView {
                     .cursor_pointer()
                     .when(active, |d| d.bg(p.surface2))
                     .when(!active, |d| d.hover(|d| d.bg(p.hover)))
+                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                        let player = this.tabs.iter().find(|t| t.id == id).and_then(|t| t.player.clone());
+                        if let Some(player) = player.filter(|_| *hovered) {
+                            player.update(cx, |p, cx| p.prepare_to_show(cx));
+                        }
+                    }))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if let Some(i) = this.tabs.iter().position(|t| t.id == id) {
                             this.switch_tab(i, window, cx);
@@ -5353,6 +5453,34 @@ impl Render for AppView {
             crate::player::shorts_preload::clear();
         }
         let page_id = self.page.entity_id();
+        if self.page_shown.0 != page_id {
+            let first = !self.pages_seen.contains(&page_id);
+            self.page_shown = (page_id, first);
+            if first {
+                self.pages_seen.push_back(page_id);
+                // more than every tab's back and forward pages in normal use
+                if self.pages_seen.len() > 200 {
+                    self.pages_seen.pop_front();
+                }
+            }
+        }
+        let first_show = self.page_shown.1;
+        // A page that is already there comes back at once: a fade and a loading bar make
+        // returning to a tab look like the page (and its video) loads again. Away from a
+        // video a hint of a fade softens the jump.
+        let page_view = div().size_full().child(self.page.clone().cached(StyleRefinement::default().size_full()));
+        let page_view = if first_show || !is_watch {
+            let (ms, from) = if first_show { (160, 0.35) } else { (110, 0.7) };
+            page_view
+                .with_animation(
+                    SharedString::from(format!("page-in-{page_id}")),
+                    Animation::new(std::time::Duration::from_millis(ms)).with_easing(ease_out_quint()),
+                    move |d, t| d.opacity(from + (1.0 - from) * t),
+                )
+                .into_any_element()
+        } else {
+            page_view.into_any_element()
+        };
         let clip = cx.global::<crate::ui::slot::PageClip>().0.clone();
         let page_area = div()
             .relative()
@@ -5377,20 +5505,10 @@ impl Render for AppView {
                 .top_0()
                 .h_0(),
             )
-            .child(
-                // each newly shown page fades in; the animation stops after 160 ms
-                div()
-                    .size_full()
-                    .child(self.page.clone().cached(StyleRefinement::default().size_full()))
-                    .with_animation(
-                        SharedString::from(format!("page-in-{}", self.page.entity_id())),
-                        Animation::new(std::time::Duration::from_millis(160)).with_easing(ease_out_quint()),
-                        |d, t| d.opacity(0.35 + 0.65 * t),
-                    ),
-            )
+            .child(page_view)
             // youtube.com's thin bar across the top while a page opens: it runs to the
-            // end and fades, once for each page shown (back and forward too)
-            .child({
+            // end and fades, once for each page
+            .when(first_show, |d| d.child({
                 let accent = pal(cx).accent;
                 div()
                     .absolute()
@@ -5399,14 +5517,14 @@ impl Render for AppView {
                     .h(px(3.))
                     .bg(accent)
                     .with_animation(
-                        SharedString::from(format!("page-bar-{}", self.page.entity_id())),
+                        SharedString::from(format!("page-bar-{page_id}")),
                         Animation::new(std::time::Duration::from_millis(650)),
                         |d, t| {
                             let grow = ease_out_quint()((t / 0.7).min(1.0));
                             d.w(relative(grow)).opacity(if t < 0.7 { 1.0 } else { 1.0 - (t - 0.7) / 0.3 })
                         },
                     )
-            });
+            }));
         if fullscreen {
             root = root.child(page_area.size_full());
         } else {
