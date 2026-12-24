@@ -1272,7 +1272,9 @@ mod shots {
             s.default_quality = 720;
             s.theme = if light { "light" } else { "dark" }.into();
             s.ui_scale = 1.25;
-            s.app_language = serde_json::from_str("\"vi\"").unwrap();
+            s.restore_tabs = false;
+            let lang = std::env::var("SHOTS_LANG").unwrap_or_else(|_| "vi".into());
+            s.app_language = serde_json::from_str(&format!("\"{lang}\"")).unwrap();
         }, async move |window, app, cx| {
             let wait = async |ms: u64, cx: &mut AsyncApp| cx.background_executor().timer(Duration::from_millis(ms)).await;
             let shot = |name: &str, cx: &mut AsyncApp| { let _ = window.update(cx, |_, w, _| save(w, name)); };

@@ -77,8 +77,9 @@ pub fn accent_stops(accent: u32) -> [u32; 3] {
 
 /// The logo SVG recoloured for `accent` (served as `brand/logo-<rrggbb>.svg`).
 pub fn logo_svg(accent: u32) -> String {
-    let base = include_str!("../../assets/logo.svg");
-    accent_stops(BRAND).iter().zip(accent_stops(accent)).fold(base.to_string(), |svg, (from, to)| {
+    // shown at about 64 px: drawn four times larger, scaling it down leaves jagged edges
+    let base = include_str!("../../assets/logo.svg").replace("width=\"256\" height=\"256\"", "width=\"64\" height=\"64\"");
+    accent_stops(BRAND).iter().zip(accent_stops(accent)).fold(base, |svg, (from, to)| {
         svg.replace(&format!("stop-color=\"#{from:06X}\""), &format!("stop-color=\"#{to:06X}\""))
     })
 }
@@ -216,7 +217,9 @@ mod tests {
 
     #[test]
     fn the_logo_takes_every_accent_colour() {
-        assert_eq!(logo_svg(BRAND), include_str!("../../assets/logo.svg"));
+        let file = include_str!("../../assets/logo.svg");
+        assert!(accent_stops(BRAND).iter().all(|stop| file.contains(&format!("\"#{stop:06X}\""))), "logo.svg and accent_stops differ");
+        assert!(logo_svg(BRAND).contains("width=\"64\" height=\"64\""));
         for accent in ACCENTS {
             let svg = logo_svg(accent);
             for stop in accent_stops(accent) {

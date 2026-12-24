@@ -22,7 +22,7 @@
 > This fork builds directly on top of upstream Stream Tube while preserving its fast, minimal, native philosophy (0 extra crates added). Upstream `main` is kept clean so future upstream releases can be merged cleanly.
 
 <p align="center">
-  <img src="docs/screenshots/home.png" alt="Home feed" width="900">
+  <img src="docs/screenshots/watch.png" alt="Watching a video, with the tabs in the title row" width="900">
 </p>
 
 ## What's New in Stream Tube Mod
@@ -35,6 +35,7 @@ Everything from upstream [Stream Tube v1.2.0](https://github.com/Avaneesh-Inamda
 - **A calmer toolbar**: no logo, navigation on the left, a centred search field (`/` to focus it), downloads, settings and account on the right.
 - **Your tabs come back** the next time you start the app (*Settings → General → Reopen last session's tabs*; Incognito tabs are never saved). Videos in them load only when you open the tab.
 - **Sleep timer** in the player's settings menu: 15 minutes to 2 hours, or at the end of the video, with the sound fading out.
+- **Its own logo**: a red screen whose play button a stream runs through, in your accent colour, with separately drawn small sizes for the taskbar and notification area (`tools/accent_icons.py` makes every icon file).
 - **Light motion**: tabs grow in, menus and suggestions fade in, thumbnails appear softly. Nothing keeps animating while idle.
 
 ### 1. Personalized Web "Up next", Playlists & YouTube Mixes + Web-Faithful Order
