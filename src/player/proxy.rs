@@ -1824,6 +1824,13 @@ pub(super) fn prefetch_seek(master_url: &str, max_height: u32, audio: Option<&st
     });
 }
 
+/// Whether everything `prefetch_seek` asked for this stream has arrived.
+pub(super) fn seek_prefetched(master_url: &str) -> bool {
+    OPENING.lock().as_ref().is_some_and(|o| {
+        o.master_url == master_url && !o.slots.is_empty() && !o.slots.values().any(|s| matches!(s, Slot::Pending))
+    })
+}
+
 /// Triggers background fetch of segment N+1 while segment N is being served.
 fn prefetch_next_segment(current_url: &str) {
     let (generation, next_url) = {

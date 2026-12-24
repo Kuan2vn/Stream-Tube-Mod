@@ -117,7 +117,7 @@ const CAPTION_SIDE_MARGIN: u32 = 48;
 
 /// How long a hidden window or background tab keeps decoding: turning video back on
 /// makes mpv fetch and buffer again, which also interrupts the sound (#427, #707).
-const STOP_VIDEO_AFTER: Duration = Duration::from_secs(60);
+const STOP_VIDEO_AFTER: Duration = Duration::from_secs(600);
 
 /// How long a video that plays where nobody sees it (a background tab, a minimized
 /// window) goes on being decoded. Starting the decoder again makes mpv refetch the
@@ -143,6 +143,8 @@ pub struct Player {
     /// This player's tab has been in the background for a while, so its video is off.
     tab_parked: bool,
     park_generation: u64,
+    /// a parked video waits for its first segments before it is decoded again
+    reopening: bool,
     in_pip: bool,
     /// the main window is minimized or hidden in the tray (see `set_window_hidden`)
     window_covered: bool,
@@ -420,6 +422,7 @@ impl Player {
             foreground: true,
             tab_parked: false,
             park_generation: 0,
+            reopening: false,
             in_pip: false,
             window_covered: false,
             window_hidden: false,
@@ -537,7 +540,9 @@ impl Player {
         self.foreground = active;
         self.park_generation = self.park_generation.wrapping_add(1);
         if active {
-            self.tab_parked = false;
+            if std::mem::take(&mut self.tab_parked) {
+                self.reopen_video(cx);
+            }
         } else if !self.tab_parked {
             self.park_later(cx);
         }
@@ -573,8 +578,37 @@ impl Player {
             self.tab_parked = false;
             self.park_generation = self.park_generation.wrapping_add(1);
             self.park_later(cx);
+            self.reopen_video(cx);
             self.update_video_output(cx);
         }
+    }
+
+    /// Selecting the video track again silences the audio until mpv has a picture to
+    /// go with it. Fetch what it will ask for first, while the audio plays on over
+    /// the last picture, so that takes a moment instead of a second or two.
+    fn reopen_video(&mut self, cx: &mut Context<Self>) {
+        if self.is_idle() || self.audio_only || self.loading || self.mpv.is_none() {
+            return;
+        }
+        let Some(info) = self.streams.as_ref().filter(|s| s.hls_only && !s.is_live) else { return };
+        let Some(url) = info.hls_url.clone() else { return };
+        let audio = streams::hls_audio_choice(info, self.audio_track.as_deref());
+        super::proxy::prefetch_seek(&url, self.quality, audio.as_deref(), self.recovering_picture, self.time);
+        self.reopening = true;
+        let generation = self.engine_generation;
+        cx.spawn(async move |this, cx| {
+            let started = Instant::now();
+            while started.elapsed() < Duration::from_millis(2500) && !super::proxy::seek_prefetched(&url) {
+                cx.background_executor().timer(Duration::from_millis(30)).await;
+            }
+            let _ = this.update(cx, |p, cx| {
+                p.reopening = false;
+                if p.engine_generation == generation {
+                    p.update_video_output(cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// Nothing is being decoded: a paused or finished video costs nothing to keep,
@@ -632,6 +666,7 @@ impl Player {
         if !hidden {
             if self.window_hidden {
                 self.window_hidden = false;
+                self.reopen_video(cx);
                 self.update_video_output(cx);
             }
             return;
@@ -669,6 +704,16 @@ impl Player {
         self.update_video_output(cx);
     }
 
+    /// Live tests: why there may be no picture.
+    #[cfg(test)]
+    pub(crate) fn picture_state(&self) -> String {
+        format!(
+            "foreground={} covered={} hidden={} parked={} hold={:?} presented={:?} frame={}",
+            self.foreground, self.window_covered, self.window_hidden, self.tab_parked, self.hold_picture,
+            self.mpv.as_ref().map(|m| m.presented_frames()), self.frame.is_some()
+        )
+    }
+
     /// Live tests: whether a picture is ready to paint.
     #[cfg(test)]
     pub(crate) fn has_frame(&self) -> bool {
@@ -678,7 +723,7 @@ impl Player {
     fn update_video_output(&mut self, cx: &mut Context<Self>) {
         let visible = self.video_visible();
         if let Some(mpv) = &self.mpv {
-            mpv.set("vid", if visible && !self.audio_only { "auto" } else { "no" });
+            mpv.set("vid", if visible && !self.audio_only && !self.reopening { "auto" } else { "no" });
         }
         self.sync_covered();
         if !visible {

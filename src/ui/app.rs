@@ -1075,6 +1075,8 @@ mod tab_return_live {
                 if cx.update(|cx| p.read(cx).time > 23. && p.read(cx).frame.is_some()) { break; }
             }
             anyhow::ensure!(cx.update(|cx| p.read(cx).time > 23.), "the video did not start: {:?}", cx.update(|cx| p.read(cx).error.clone()));
+            let state = cx.update(|cx| p.read(cx).picture_state());
+            anyhow::ensure!(cx.update(|cx| p.read(cx).has_frame()), "no picture before leaving the tab: {state}");
             if paused {
                 cx.update(|cx| p.update(cx, |p, cx| p.set_paused(true, cx)));
                 wait(500, cx).await;
