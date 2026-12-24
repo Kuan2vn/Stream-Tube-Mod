@@ -138,6 +138,12 @@ impl AppLanguage {
 /// stays 1:1 with upstream's catalog keys for clean rebases).
 fn vi_custom_extra(source: &str) -> Option<&'static str> {
     Some(match source {
+        "Sleep timer" => "Hẹn giờ tắt",
+        "End of video" => "Hết video này",
+        "{0} min" => "{0} phút",
+        "Sleep timer: playback paused" => "Hẹn giờ tắt: đã tạm dừng phát",
+        "Reopen last session's tabs" => "Mở lại các thẻ lần trước",
+        "Bring back the tabs that were open when Stream Tube closed. Each one loads when you go to it" => "Mở lại những thẻ đang mở khi đóng Stream Tube. Thẻ nào bấm vào mới tải nên không làm nặng máy",
         "Back" => "Quay lại",
         "Forward" => "Tiến tới",
         "Refresh" => "Tải lại",

@@ -74,6 +74,7 @@ impl Slot {
                     if let Some(images) = cx.try_global::<Images>().map(|i| i.0.clone()) {
                         images.update(cx, |cache, cx| {
                             if let Some(entry) = cache.items.get_mut(&cache_key) {
+                                entry.loaded_at = Some(std::time::Instant::now());
                                 record_bytes(&mut entry.bytes, &mut cache.total, bytes);
                             }
                             cache.schedule_trim(cx);
@@ -210,6 +211,8 @@ struct Entry {
     used_tick: u64,
     /// when it was last drawn
     used_at: std::time::Instant,
+    /// when it finished loading
+    loaded_at: Option<std::time::Instant>,
     bytes: usize,
 }
 
@@ -263,6 +266,15 @@ fn key(r: &Resource) -> u64 {
     h.finish()
 }
 
+/// Whether a web picture arrived this moment: it fades in then, instead of popping
+/// up. One that was already there is shown at once.
+pub fn just_loaded(url: &str, cx: &App) -> bool {
+    let key = key(&Resource::Uri(SharedUri::from(url.to_owned())));
+    cx.try_global::<Images>()
+        .and_then(|images| images.0.read(cx).items.get(&key)?.loaded_at)
+        .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(300))
+}
+
 fn size_of(img: &Arc<RenderImage>) -> usize {
     let s = img.size(0);
     (s.width.0.max(0) as usize) * (s.height.0.max(0) as usize) * 4 * img.frame_count().max(1)
@@ -276,7 +288,7 @@ impl ImageCache for LruImageCache {
     fn load(&mut self, resource: &Resource, window: &mut Window, cx: &mut App) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
         self.tick += 1;
         let (g, t, now) = (self.gen_, self.tick, std::time::Instant::now());
-        let e = self.items.entry(key(resource)).or_insert_with(|| Entry { item: Slot::new(resource, cx), used_gen: g, used_tick: t, used_at: now, bytes: 0 });
+        let e = self.items.entry(key(resource)).or_insert_with(|| Entry { item: Slot::new(resource, cx), used_gen: g, used_tick: t, used_at: now, bytes: 0, loaded_at: None });
         e.used_gen = g;
         e.used_tick = t;
         e.used_at = now;

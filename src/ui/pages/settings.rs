@@ -1121,6 +1121,12 @@ impl SettingsPage {
                 switch("tbar", s.always_show_tab_bar, |s, v| s.always_show_tab_bar = v, cx),
                 cx,
             ))
+            .child(row(
+                "Reopen last session's tabs",
+                "Bring back the tabs that were open when Stream Tube closed. Each one loads when you go to it",
+                switch("restore-tabs", s.restore_tabs, |s, v| s.restore_tabs = v, cx),
+                cx,
+            ))
             .when(cfg!(windows), |card| card.child(row(
                 "Minimize to tray",
                 "Keep Stream Tube open in the Windows notification area when you minimize or close it",

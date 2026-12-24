@@ -1070,6 +1070,68 @@ mod tab_return_live {
         cx.background_executor().timer(Duration::from_millis(ms)).await;
     }
 
+    /// Tabs: moved, paused from the row, closed, reopened and saved for the next start;
+    /// the sleep timer stops at the end of a video instead of playing on.
+    #[::core::prelude::v1::test]
+    #[ignore = "starts a native window and plays a public YouTube video"]
+    fn tab_row_and_sleep_timer() {
+        run_app(size(px(1280.), px(800.)), |s| {
+            s.independent_tab_playback = true;
+            s.start_page = "history".into();
+            s.autoplay_next = true;
+        }, async move |window, app, cx| {
+            let watch = Route::Watch { id: "aqz-KE-bpKQ".into(), playlist: None, start: Some(20.) };
+            window.update(cx, |_, w, cx| app.update(cx, |app, cx| app.new_tab(watch, true, w, cx)))?;
+            let p = cx.update(|cx| player(cx));
+            for _ in 0..150 {
+                wait(150, cx).await;
+                if cx.update(|cx| p.read(cx).time > 21. && !p.read(cx).loading) { break; }
+            }
+            anyhow::ensure!(cx.update(|cx| p.read(cx).time > 21.), "the video did not start");
+            window.update(cx, |_, w, cx| app.update(cx, |app, cx| app.new_tab(Route::Downloads, true, w, cx)))?;
+            let routes = |cx: &mut AsyncApp| cx.update(|cx| {
+                let a = app.read(cx);
+                a.tabs.iter().enumerate().map(|(i, t)| if i == a.active_tab { a.route.clone() } else { t.route.clone() }).collect::<Vec<_>>()
+            });
+            // the row of the other tab knows its video plays
+            let state = |cx: &mut AsyncApp| cx.update(|cx| AppView::video_state(p.read(cx)));
+            anyhow::ensure!(state(cx) == Some(true), "the background video does not play");
+            // move Downloads before the video
+            window.update(cx, |_, w, cx| app.update(cx, |app, cx| { let (a, b) = (app.tabs[2].id, app.tabs[1].id); app.move_tab(a, b, w, cx) }))?;
+            let r = routes(cx);
+            anyhow::ensure!(r[1] == Route::Downloads && matches!(r[2], Route::Watch { .. }), "moved: {r:?}");
+            anyhow::ensure!(cx.update(|cx| app.read(cx).active_tab) == 1, "the shown tab changed");
+            wait(2500, cx).await;
+            let saved: Vec<(Route, String)> = serde_json::from_str(&store::kv_get("open_tabs").unwrap_or_default())?;
+            println!("SAVED {saved:?}");
+            anyhow::ensure!(saved.len() == 3 && saved[2].1.contains("Bunny"), "saved: {saved:?}");
+            // close the video's tab and bring it back where it was
+            let at = cx.update(|cx| p.read(cx).time);
+            window.update(cx, |_, w, cx| app.update(cx, |app, cx| app.close_tab(2, w, cx)))?;
+            anyhow::ensure!(routes(cx).len() == 2, "not closed");
+            window.update(cx, |_, w, cx| app.update(cx, |app, cx| app.reopen_closed_tab(w, cx)))?;
+            let back = cx.update(|cx| app.read(cx).route.clone());
+            anyhow::ensure!(matches!(back, Route::Watch { start: Some(s), .. } if (s - at).abs() < 2.), "reopened: {back:?} at {at}");
+            let p = cx.update(|cx| player(cx));
+            for _ in 0..150 {
+                wait(150, cx).await;
+                if cx.update(|cx| p.read(cx).time > at + 0.5 && !p.read(cx).loading) { break; }
+            }
+            // sleep at the end of the video: it must not go on to the next one
+            cx.update(|cx| crate::sleep_timer::at_end_of_video(cx));
+            let id = cx.update(|cx| p.update(cx, |p, _| { let d = p.duration; p.seek_to(d - 4.0); p.video.as_ref().unwrap().id.clone() }));
+            for _ in 0..200 {
+                wait(150, cx).await;
+                if cx.update(|cx| p.read(cx).eof) { break; }
+            }
+            wait(7000, cx).await;
+            let (eof, now, sleep) = cx.update(|cx| (p.read(cx).eof, p.read(cx).video.as_ref().unwrap().id.clone(), crate::sleep_timer::current(cx)));
+            anyhow::ensure!(eof && now == id && sleep == crate::sleep_timer::Sleep::Off, "slept: eof={eof} {id} -> {now} {sleep:?}");
+            println!("TABS AND SLEEP TIMER OK");
+            Ok(())
+        });
+    }
+
     #[::core::prelude::v1::test]
     #[ignore = "starts a native window and plays a public YouTube video"]
     fn coming_back_to_a_tab() {
@@ -1780,6 +1842,9 @@ pub struct AppView {
     /// Tabs closed this session, last one at the end, for Ctrl+Shift+T.
     closed_tabs: Vec<Route>,
     tab_scroll: ScrollHandle,
+    /// counts changes to the open tabs (see `save_tabs_soon`)
+    tabs_changed: u64,
+    tabs_shape: (EntityId, Vec<(u64, bool)>),
     /// The page on screen, and whether it is shown for the first time.
     page_shown: (EntityId, bool),
     /// Pages that had their opening animation: coming back to one shows it at once.
@@ -2102,11 +2167,25 @@ impl AppView {
             next_tab_id += 1;
         }
         let active_tab = tabs.len();
+        // the other tabs of the last session go after the start page; like the pinned
+        // ones they are only names until they are shown
+        let restored: Vec<(Route, String)> = Some(store::settings_snapshot().restore_tabs)
+            .filter(|on| *on)
+            .and_then(|_| store::kv_get("open_tabs"))
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
         let mut first = Tab::new(next_tab_id, start.clone(), false, initial_profile);
         if independent_tab_playback { first.player = Some(p.clone()); }
         cx.set_global(ActiveTabId(Some(first.id)));
         tabs.push(first);
         next_tab_id += 1;
+        for (route, title) in restored.into_iter().filter(|(r, _)| *r != start).take(MAX_TABS.saturating_sub(tabs.len())) {
+            if let Route::Watch { id, .. } | Route::Channel(id) = &route {
+                remember_title(id, &title);
+            }
+            tabs.push(Tab::new(next_tab_id, route, false, initial_profile));
+            next_tab_id += 1;
+        }
         crate::perf::mark("app shell");
         let page = build_page(&start, window, cx);
         crate::api::streams::warm_visitor_data();
@@ -2160,6 +2239,8 @@ impl AppView {
             had_mini_video: false,
             closed_tabs: Vec::new(),
             tab_scroll: ScrollHandle::new(),
+            tabs_changed: 0,
+            tabs_shape: (cx.entity_id(), Vec::new()),
             // no page yet: the first render notes the start page
             page_shown: (cx.entity_id(), false),
             pages_seen: Default::default(),
@@ -3273,6 +3354,45 @@ impl AppView {
         }
     }
 
+    /// Notes the open tabs for the next start, shortly after the last change to them
+    /// (also when the app or the PC is then shut down abruptly).
+    fn save_tabs_soon(&mut self, cx: &mut Context<Self>) {
+        self.tabs_changed += 1;
+        let change = self.tabs_changed;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(1500)).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.tabs_changed == change {
+                    this.save_open_tabs(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn save_open_tabs(&self, cx: &App) {
+        let open: Vec<(Route, String)> = self
+            .tabs
+            .iter()
+            .enumerate()
+            // pinned tabs have their own list; incognito leaves no trace
+            .filter(|(_, tab)| !tab.pinned && !tab.profile.is_incognito())
+            .map(|(i, tab)| {
+                let mut route = if i == self.active_tab { self.route.clone() } else { tab.route.clone() };
+                if let Route::Watch { start, .. } = &mut route {
+                    // the watch history knows where the video was left
+                    *start = None;
+                }
+                let title = Self::tab_label(&route, tab.player.as_ref(), cx);
+                (route, title)
+            })
+            .collect();
+        let saved = serde_json::to_string(&open).unwrap_or_default();
+        if store::kv_get("open_tabs").as_deref() != Some(&saved) {
+            store::kv_set("open_tabs", &saved);
+        }
+    }
+
     fn save_pinned_tabs(&self) {
         let pinned: Vec<Route> = self
             .tabs
@@ -3396,8 +3516,8 @@ impl AppView {
             .size(rems(1.375))
             .rounded_md()
             .hover(move |d| d.bg(p.hover))
-            // out of the way until the pointer is on the tab
-            .when(!active, |d| d.invisible().group_hover("tab", |s| s.visible()))
+            // out of the way until the pointer is on the tab, then over the end of its name
+            .when(!active, |d| d.absolute().right_1().top(rems(0.25)).bg(p.chip).invisible().group_hover("tab", |s| s.visible()))
             .child(icon("x").size_3p5().text_color(p.text2))
             .on_click(cx.listener(move |this, _, window, cx| {
                 cx.stop_propagation();
@@ -3415,8 +3535,9 @@ impl AppView {
             .items_center()
             .gap_2()
             .h(rems(1.875))
+            .relative()
             .pl_3()
-            .pr_1()
+            .pr(if active || pinned { px(4.) } else { px(10.) })
             .rounded_lg()
             .overflow_hidden()
             .cursor_pointer()
@@ -5722,6 +5843,12 @@ impl Render for AppView {
             crate::player::shorts_preload::clear();
         }
         let page_id = self.page.entity_id();
+        // every way to another page or tab ends up here
+        let shape = (page_id, self.tabs.iter().map(|t| (t.id, t.pinned)).collect::<Vec<_>>());
+        if self.tabs_shape != shape {
+            self.tabs_shape = shape;
+            self.save_tabs_soon(cx);
+        }
         if self.page_shown.0 != page_id {
             let first = !self.pages_seen.contains(&page_id);
             self.page_shown = (page_id, first);

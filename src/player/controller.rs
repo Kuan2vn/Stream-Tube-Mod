@@ -1109,6 +1109,14 @@ impl Player {
         }
         self.eof = true;
         self.time = position;
+        // the sleep timer set to this video's end: no loop, no next video
+        if self.foreground && crate::sleep_timer::take_end_of_video(cx) {
+            self.finish_playback_history();
+            self.set_paused(true, cx);
+            self.sync_idle(cx);
+            toast(cx, translate("Sleep timer: playback paused"));
+            return;
+        }
         if looping {
             self.eof = false;
             self.save_progress(true);

@@ -338,6 +338,7 @@ enum Menu {
     AudioOnly,
     Ambient,
     Annotations,
+    Sleep,
     /// Subtitles/CC > Options: how captions look
     CaptionOptions,
     CaptionPick(CapField),
@@ -1109,7 +1110,8 @@ impl Render for PlayerView {
                 div()
                     .id("audio-only-exit")
                     .absolute()
-                    .top_3()
+                    // under the title bar that can be drawn over the picture
+                    .top(if !self.pip && store::settings_snapshot().show_player_title { px(72.) } else { px(12.) })
                     .left_3()
                     .flex()
                     .items_center()
@@ -3015,6 +3017,11 @@ impl PlayerView {
                         row("m-amb".into(), Some("sun"), translate("Ambient mode").into(), Some(translate(if ambient { "On" } else { "Off" }).into()), false)
                             .on_click(cx.listener(|t, _, _, cx| { t.menu = Some(Menu::Ambient); cx.notify() }))
                     })
+                    .child({
+                        let cur = crate::sleep_timer::label(crate::sleep_timer::current(cx));
+                        row("m-sleep".into(), Some("moon"), translate("Sleep timer").into(), Some(cur), false)
+                            .on_click(cx.listener(|t, _, _, cx| { t.menu = Some(Menu::Sleep); cx.notify() }))
+                    })
                     .when(!pl.annotations.is_empty(), |d| {
                         let on = store::settings_snapshot().annotations;
                         d.child(
@@ -3029,6 +3036,24 @@ impl PlayerView {
                     .child(row("m-c".into(), Some("captions"), translate("Subtitles/CC").into(), Some(caption), false).on_click(cx.listener(|t, _, _, cx| { t.menu = Some(Menu::Captions); cx.notify() })))
                     .child(row("m-s".into(), Some("gauge"), translate("Playback speed").into(), Some(speed_label(speed)), false).on_click(cx.listener(|t, _, _, cx| { t.menu = Some(Menu::Speed); cx.notify() })))
                     .child(row("m-q".into(), Some("sliders-horizontal"), translate("Quality").into(), Some(q), false).on_click(cx.listener(|t, _, _, cx| { t.menu = Some(Menu::Quality); cx.notify() })));
+            }
+            Menu::Sleep => {
+                use crate::sleep_timer::{self, Sleep};
+                let cur = sleep_timer::current(cx);
+                let pick = |id: String, label: String, on: bool, set: Box<dyn Fn(&mut App)>, cx: &mut Context<Self>| {
+                    row(id.into(), None, label, None, on).on_click(cx.listener(move |t, _, _, cx| {
+                        t.menu = None;
+                        set(cx);
+                        cx.notify();
+                    }))
+                };
+                panel = panel
+                    .child(header("Sleep timer", Menu::Main, cx))
+                    .child(pick("sl-off".into(), translate("Off").into(), cur == Sleep::Off, Box::new(sleep_timer::turn_off), cx))
+                    .child(pick("sl-end".into(), translate("End of video").into(), cur == Sleep::EndOfVideo, Box::new(sleep_timer::at_end_of_video), cx));
+                for m in sleep_timer::MINUTES {
+                    panel = panel.child(pick(format!("sl-{m}"), tf!("{0} min", m), false, Box::new(move |cx| sleep_timer::in_minutes(m, cx)), cx));
+                }
             }
             Menu::Quality => {
                 let cur = pl.quality;
