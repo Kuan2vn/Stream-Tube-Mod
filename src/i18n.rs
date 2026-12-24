@@ -120,7 +120,9 @@ impl AppLanguage {
     }
 
     fn translate(self, source: &str) -> &str {
-        if let Some(found) = self.catalog().and_then(|catalog| catalog.messages().get(source)) {
+        // the catalog repeats the English text where it has no translation
+        let found = self.catalog().and_then(|catalog| catalog.messages().get(source)).filter(|found| *found != source);
+        if let Some(found) = found {
             return found.as_str();
         }
         if self == Self::Vietnamese {
@@ -140,10 +142,6 @@ fn vi_custom_extra(source: &str) -> Option<&'static str> {
         "Forward" => "Tiến tới",
         "Refresh" => "Tải lại",
         "Menu" => "Trình đơn",
-        "New tab" => "Tab mới",
-        "Duplicate tab" => "Nhân đôi tab",
-        "Reopen closed tab" => "Mở lại tab vừa đóng",
-        "Close other tabs" => "Đóng các tab khác",
         "Turn on Incognito" => "Bật chế độ ẩn danh",
         "You're incognito" => "Bạn đang ẩn danh",
         "Play Mix" => "Phát danh sách tổng hợp (Mix)",
@@ -179,6 +177,93 @@ fn vi_custom_extra(source: &str) -> Option<&'static str> {
         "Shadow color" => "Màu đổ bóng",
         "Shadow opacity" => "Độ mờ đổ bóng",
         "Filter fonts (e.g. UVN, UTM, Segoe)..." => "Lọc phông chữ (vd: UVN, UTM, Segoe)...",
+        // upstream's strings it has no Vietnamese for yet; `vi.json` wins once it does
+        "Pin tab" => "Ghim thẻ",
+        "Unpin tab" => "Bỏ ghim thẻ",
+        "Duplicate tab" => "Nhân đôi thẻ",
+        "Reopen closed tab" => "Mở lại thẻ vừa đóng",
+        "Close other tabs" => "Đóng các thẻ khác",
+        "A at {0}. Mark B to repeat." => "A ở {0}. Đánh dấu B để lặp lại.",
+        "A-B repeat is not available on live streams" => "Không thể lặp đoạn A-B khi xem trực tiếp",
+        "A-B repeat off" => "Đã tắt lặp đoạn A-B",
+        "Clear A-B repeat" => "Xóa đoạn lặp A-B",
+        "B must come after A" => "B phải nằm sau A",
+        "Mark A (start)" => "Đánh dấu A (điểm đầu)",
+        "Mark A ({0})" => "Đánh dấu A ({0})",
+        "Mark A first" => "Hãy đánh dấu A trước",
+        "Mark B (end)" => "Đánh dấu B (điểm cuối)",
+        "Mark B ({0})" => "Đánh dấu B ({0})",
+        "Repeating {0} to {1}" => "Đang lặp lại từ {0} đến {1}",
+        "Accounts" => "Tài khoản",
+        "Muted" => "Đã tắt tiếng",
+        "Remove from watch history" => "Xóa khỏi nhật ký xem",
+        "Couldn't save the screenshot: {0}" => "Không lưu được ảnh chụp: {0}",
+        "Screenshot saved to {0} and copied" => "Đã lưu ảnh chụp vào {0} và sao chép vào bộ nhớ tạm",
+        "Unhide" => "Bỏ ẩn",
+        "Hidden videos" => "Video đã ẩn",
+        "Show hide button on video cards" => "Hiện nút ẩn trên thẻ video",
+        "A × in the top-right corner hides a video, like \"Not interested\"" => "Nút × ở góc trên bên phải sẽ ẩn video, giống như \"Không quan tâm\"",
+        "Group videos by day" => "Nhóm video theo ngày",
+        "Force IPv4 for new requests. Turn this off if YouTube flags your IPv4 connection." => "Dùng IPv4 cho các yêu cầu mới. Hãy tắt nếu YouTube chặn kết nối IPv4 của bạn.",
+        "YouTube-style Shorts layout" => "Bố cục Shorts kiểu YouTube",
+        "Place channel info outside the video (like YouTube) with customizable controls" => "Đặt thông tin kênh ở ngoài video (giống YouTube), tùy chỉnh được các nút",
+        "Edge navigation buttons" => "Nút chuyển ở mép màn hình",
+        "Place the up/down Short buttons on the far right edge" => "Đặt nút lên/xuống của Shorts ở sát mép phải",
+        "Show Subscribe button" => "Hiện nút Đăng ký",
+        "Show Dislike button" => "Hiện nút Không thích",
+        "Stop" => "Dừng",
+        "Start" => "Bắt đầu",
+        "Middle-click autoscroll" => "Tự cuộn bằng nút giữa chuột",
+        "Hold the middle button and move the pointer to scroll, then release to stop. You can also middle-click to start and click again to stop." => "Giữ nút giữa và di chuyển con trỏ để cuộn, thả ra để dừng. Bạn cũng có thể nhấp nút giữa để bắt đầu rồi nhấp lần nữa để dừng.",
+        "Always show tab bar" => "Luôn hiện thanh thẻ",
+        "Keep the tab bar visible even when only one tab is open" => "Vẫn hiện thanh thẻ khi chỉ mở một thẻ",
+        "Use the wider player layout when opening a video" => "Dùng khung phát rộng khi mở video",
+        "Show video title in player" => "Hiện tiêu đề trong trình phát",
+        "Display the title in the upper-left corner of the player" => "Hiện tiêu đề ở góc trên bên trái của trình phát",
+        "Crop the black bars of letterboxed films to fill an ultrawide screen, or zoom the picture. Z changes it while watching" => "Cắt viền đen của phim để lấp đầy màn hình siêu rộng, hoặc phóng to hình. Nhấn Z để đổi khi đang xem",
+        "Remember speed across videos" => "Nhớ tốc độ phát giữa các video",
+        "Show only YouTube playlists when saving" => "Chỉ hiện danh sách phát YouTube khi lưu",
+        "Hide local playlists in the Save to playlist menu when signed in" => "Ẩn danh sách phát trên máy trong menu Lưu vào danh sách phát khi đã đăng nhập",
+        "Move up" => "Chuyển lên",
+        "Move down" => "Chuyển xuống",
+        "Loop playlist" => "Lặp danh sách phát",
+        "Read further ahead" => "Tải trước nhiều hơn",
+        "Buffer about 20 minutes of the video instead of 40 seconds, so it keeps playing through a slow connection. Uses more memory; applies from the next video" => "Tải trước khoảng 20 phút video thay vì 40 giây để mạng chậm vẫn xem liền mạch. Tốn thêm bộ nhớ; áp dụng từ video tiếp theo",
+        "Picture" => "Hình ảnh",
+        "Preset effects" => "Hiệu ứng có sẵn",
+        "Brighter" => "Sáng hơn",
+        "Darker" => "Tối hơn",
+        "Warm" => "Ấm",
+        "Cool" => "Lạnh",
+        "Sepia" => "Nâu cổ điển",
+        "Tint strength" => "Độ đậm màu",
+        "Brightness" => "Độ sáng",
+        "Playback speed: scroll to change, click for normal" => "Tốc độ phát: cuộn để đổi, nhấp để về bình thường",
+        "Speed button on the player" => "Nút tốc độ trên trình phát",
+        "Shows the speed on the player bar; scroll over it to change, click for normal" => "Hiện tốc độ trên thanh điều khiển; cuộn trên nút để đổi, nhấp để về bình thường",
+        "Picture button on the player" => "Nút hình ảnh trên trình phát",
+        "Brightness and tint, with preset effects" => "Độ sáng và tông màu, có hiệu ứng sẵn",
+        "Incognito mode is off" => "Đã tắt chế độ ẩn danh",
+        "Incognito mode is on" => "Đã bật chế độ ẩn danh",
+        "Paused while Incognito is on" => "Tạm dừng khi bật ẩn danh",
+        "Playlists and history are hidden while Incognito is on." => "Danh sách phát và nhật ký được ẩn khi bật ẩn danh.",
+        "Subscriptions are hidden while Incognito is on." => "Kênh đăng ký được ẩn khi bật ẩn danh.",
+        "Turn off" => "Tắt",
+        "Turn off Incognito" => "Tắt ẩn danh",
+        "Turn off Incognito to chat" => "Tắt ẩn danh để trò chuyện",
+        "Turn off Incognito to like or dislike videos" => "Tắt ẩn danh để thích hoặc không thích video",
+        "Turn off Incognito to post comments" => "Tắt ẩn danh để bình luận",
+        "Turn off Incognito to save videos to playlists" => "Tắt ẩn danh để lưu video vào danh sách phát",
+        "Turn off Incognito to subscribe to channels" => "Tắt ẩn danh để đăng ký kênh",
+        "Watch and search history are paused while Incognito is on." => "Nhật ký xem và tìm kiếm tạm dừng khi bật ẩn danh.",
+        "YouTube blocked anonymous playback for this video. Turn off Incognito to play it with your account." => "YouTube chặn phát ẩn danh video này. Hãy tắt ẩn danh để xem bằng tài khoản của bạn.",
+        "{0} · Paused while Incognito is on" => "{0} · Tạm dừng khi bật ẩn danh",
+        "Delete downloaded installer after update" => "Xóa bộ cài sau khi cập nhật",
+        "Frees disk space once the update finishes installing" => "Giải phóng ổ đĩa khi cập nhật xong",
+        "Start with Windows" => "Khởi động cùng Windows",
+        "Open Stream Tube in the notification area when you sign in to Windows" => "Mở Stream Tube ở khay hệ thống khi bạn đăng nhập Windows",
+        "YouTube isn't translating captions right now, so these are the original ones" => "YouTube hiện không dịch được phụ đề nên đây là phụ đề gốc",
+        "Sign in through your browser so videos you watch here show in your YouTube history and resume on your phone. It also plays age-restricted videos and ones YouTube shows a bot check for" => "Đăng nhập qua trình duyệt để video xem ở đây hiện trong nhật ký YouTube và xem tiếp được trên điện thoại. Nhờ vậy cũng phát được video giới hạn độ tuổi và video bị YouTube kiểm tra bot",
         _ => return None,
     })
 }
@@ -275,6 +360,17 @@ mod tests {
             serde_json::to_value(settings).unwrap()["app_language"],
             "ru"
         );
+    }
+
+    #[test]
+    fn extra_vietnamese_fills_what_the_catalog_leaves_in_english() {
+        let vi = AppLanguage::Vietnamese;
+        assert_eq!(vi.translate("Always show tab bar"), "Luôn hiện thanh thẻ");
+        assert_eq!(vi.translate("New tab"), "Thẻ mới");
+        let placeholders = |text: &str| text.matches('{').count();
+        for (source, _) in vi.catalog().unwrap().messages() {
+            assert_eq!(placeholders(source), placeholders(vi.translate(source)), "{source}");
+        }
     }
 
     #[test]

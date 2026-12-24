@@ -1135,20 +1135,23 @@ mod shots {
     use std::time::Duration;
 
     /// Windows puts a window opened off screen back on a display: move it out again.
-    fn resize(window: &Window, w: i32, h: i32) {
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    /// Not inside an update of the window, which couldn't take the new size then.
+    fn resize(window: isize, w: i32, h: i32) {
         #[link(name = "user32")]
         unsafe extern "system" { fn SetWindowPos(hwnd: isize, after: isize, x: i32, y: i32, w: i32, h: i32, flags: u32) -> i32; }
-        if let Ok(handle) = HasWindowHandle::window_handle(window) {
-            if let RawWindowHandle::Win32(win) = handle.as_raw() {
-                unsafe { SetWindowPos(win.hwnd.get(), 0, -9000, 100, w, h, 0x10 | 0x4) };
-            }
+        unsafe { SetWindowPos(window, 0, -9000, 100, w, h, 0x10 | 0x4) };
+    }
+
+    fn hwnd(window: &Window) -> isize {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        match HasWindowHandle::window_handle(window).map(|h| h.as_raw()) {
+            Ok(RawWindowHandle::Win32(win)) => win.hwnd.get(),
+            _ => 0,
         }
     }
 
     /// Saves what the window shows (it may be off screen or covered).
     fn save(window: &Window, name: &str) {
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
         #[link(name = "user32")]
         unsafe extern "system" {
             fn PrintWindow(hwnd: isize, dc: isize, flags: u32) -> i32;
@@ -1165,9 +1168,7 @@ mod shots {
             fn DeleteObject(o: isize) -> i32;
             fn DeleteDC(dc: isize) -> i32;
         }
-        let Ok(h) = HasWindowHandle::window_handle(window) else { return };
-        let RawWindowHandle::Win32(h) = h.as_raw() else { return };
-        let hwnd = h.hwnd.get();
+        let hwnd = hwnd(window);
         unsafe {
             let mut r = [0; 4];
             GetClientRect(hwnd, &mut r);
@@ -1208,7 +1209,8 @@ mod shots {
         }, async move |window, app, cx| {
             let wait = async |ms: u64, cx: &mut AsyncApp| cx.background_executor().timer(Duration::from_millis(ms)).await;
             let shot = |name: &str, cx: &mut AsyncApp| { let _ = window.update(cx, |_, w, _| save(w, name)); };
-            window.update(cx, |_, win, cx| { crate::ui::apply_theme(Some(win), cx); resize(win, w as i32, 900); })?;
+            let hwnd = window.update(cx, |_, win, cx| { crate::ui::apply_theme(Some(win), cx); hwnd(win) })?;
+            resize(hwnd, w as i32, 900);
             wait(5000, cx).await;
             shot("1-home", cx);
             if one_tab { return Ok(()); }
