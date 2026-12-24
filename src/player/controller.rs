@@ -1919,6 +1919,12 @@ impl Player {
             opts.push("demuxer-lavf-o=reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=5".into());
         } else {
             opts.push("cache-secs=40".into());
+            // Not a second connection for the segment after the one just asked for:
+            // mpv waits for its answer before it reads the first one, and the proxy
+            // fetches ahead by itself.
+            if info.hls_only {
+                opts.push("demuxer-lavf-o=http_multiple=0".into());
+            }
         }
         if let Some(t) = start.filter(|t| *t > 0.0) {
             opts.push(format!("start={t}"));
@@ -2331,8 +2337,9 @@ impl Player {
         self.seek(t, if remote_jump { "absolute+keyframes" } else { "absolute+exact" });
     }
 
-    /// Starts prefetching the target HLS segments when the user presses down on the seek bar.
-    pub fn prefetch_seek_preview(&self, t: f64) {
+    /// Starts prefetching the target HLS segments when the user presses down on the seek
+    /// bar, or the start of them while the pointer rests there (`hover`).
+    pub fn prefetch_seek_preview(&self, t: f64, hover: bool) {
         let t = clamp_seek(t, self.duration);
         if !self.foreground || self.loading || self.is_buffered(t) {
             return;
@@ -2340,7 +2347,7 @@ impl Player {
         if let Some(info) = &self.streams {
             if info.hls_only && !info.is_live {
                 if let Some(url) = info.hls_url.as_deref() {
-                    super::proxy::prefetch_seek_preview(url, t);
+                    super::proxy::prefetch_seek_preview(url, t, hover);
                 }
             }
         }

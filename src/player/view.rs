@@ -387,6 +387,10 @@ pub struct PlayerView {
     cap_bounds: Rc<Cell<Bounds<Pixels>>>,
     align_bounds: Rc<Cell<Bounds<Pixels>>>,
     hover_frac: Option<f32>,
+    /// When the pointer last moved on the seek bar, and whether something waits for
+    /// it to rest there
+    bar_moved: Instant,
+    rest_waiting: bool,
     drag_seek: Option<f32>,
     /// A press near the seek bar started a seek; the click layer ignores it.
     zone_seek: Option<Instant>,
@@ -436,6 +440,8 @@ impl PlayerView {
             cap_bounds: Rc::new(Cell::new(Bounds::default())),
             align_bounds: Rc::new(Cell::new(Bounds::default())),
             hover_frac: None,
+            bar_moved: Instant::now(),
+            rest_waiting: false,
             drag_seek: None,
             zone_seek: None,
             drag_vol: false,
@@ -474,6 +480,36 @@ impl PlayerView {
                     cx.notify();
                 }
             });
+        })
+        .detach();
+    }
+
+    /// A click on the seek bar mostly comes a moment after the pointer stopped there:
+    /// fetch the start of that place meanwhile, so it plays at once.
+    fn prepare_when_resting(&mut self, cx: &mut Context<Self>) {
+        const REST: Duration = Duration::from_millis(80);
+        self.bar_moved = Instant::now();
+        if self.hover_frac.is_none() || std::mem::replace(&mut self.rest_waiting, true) {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(REST).await;
+                let moving = this.update(cx, |v, cx| {
+                    if v.hover_frac.is_some() && v.bar_moved.elapsed() < REST {
+                        return true;
+                    }
+                    v.rest_waiting = false;
+                    if let Some(f) = v.hover_frac {
+                        let p = v.player.read(cx);
+                        p.prefetch_seek_preview(f as f64 * p.duration, true);
+                    }
+                    false
+                });
+                if !moving.unwrap_or(false) {
+                    return;
+                }
+            }
         })
         .detach();
     }
@@ -882,6 +918,7 @@ impl Render for PlayerView {
                 } else {
                     this.hover_frac = Self::over_seek_bar(this.seek_bounds.get(), ev.position).then(|| Self::frac_in(this.seek_bounds.get(), ev.position.x));
                 }
+                this.prepare_when_resting(cx);
                 this.poke(cx);
             }))
             // a press anywhere the seek preview shows (just above/below the
@@ -897,6 +934,8 @@ impl Render for PlayerView {
                     this.drag_seek = Some(f);
                     this.hover_frac = Some(f);
                     this.zone_seek = Some(Instant::now());
+                    let p = this.player.read(cx);
+                    p.prefetch_seek_preview(f as f64 * p.duration, false);
                     cx.notify();
                 }),
             )
@@ -1235,7 +1274,10 @@ impl Render for PlayerView {
                         Animation::new(Duration::from_millis(900)).repeat(),
                         |svg, d| svg.with_transformation(Transformation::rotate(percentage(d))),
                     ),
-                ),
+                )
+                // most seeks are over before this shows: a ring that only flashes looks
+                // slower than none
+                .with_animation("player-spin-in", Animation::new(Duration::from_millis(600)), |d, t| d.opacity((t * 2.0 - 1.0).max(0.0))),
             );
         }
 
@@ -2789,7 +2831,7 @@ impl PlayerView {
                             this.drag_seek = Some(f);
                             this.hover_frac = Some(f);
                             let p = this.player.read(cx);
-                            p.prefetch_seek_preview(f as f64 * p.duration);
+                            p.prefetch_seek_preview(f as f64 * p.duration, false);
                             cx.notify();
                         }),
                     )

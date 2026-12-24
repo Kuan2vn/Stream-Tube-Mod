@@ -812,21 +812,91 @@ fn resume_pass_span(
     Ok(0)
 }
 
+/// The body of a media response. It carries on where it stopped when the
+/// connection to YouTube breaks off.
+struct MediaReader<'a> {
+    url: &'a str,
+    body: ureq::BodyReader<'static>,
+    span: PassSpan,
+    expected: Option<u64>,
+    etag: Option<String>,
+    read: u64,
+    resumes: u32,
+}
+
+impl<'a> MediaReader<'a> {
+    fn new(url: &'a str, r: ureq::http::Response<ureq::Body>, span: PassSpan) -> Self {
+        // A strong validator, when supplied, helps detect a changed representation.
+        let etag = r.headers().get("etag").and_then(|v| v.to_str().ok())
+            .filter(|tag| tag.starts_with('"') && tag.ends_with('"')).map(str::to_string);
+        Self { url, body: r.into_body().into_reader(), span, expected: span.len, etag, read: 0, resumes: 0 }
+    }
+
+    /// The next bytes, or 0 once everything the response promised has been read.
+    fn next(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            if self.expected == Some(self.read) {
+                return Ok(0);
+            }
+            let limit = self.expected.map_or(buf.len() as u64, |n| (n - self.read).min(buf.len() as u64)) as usize;
+            let error = match self.body.read(&mut buf[..limit]) {
+                Ok(0) if self.expected.is_none() => return Ok(0),
+                Ok(0) => std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "incomplete media response"),
+                Ok(n) => {
+                    self.read += n as u64;
+                    return Ok(n);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => e,
+            };
+            if crate::perf::on() {
+                eprintln!("[proxy] segment read error after {} bytes: {error}", self.read);
+            }
+            self.resumes += 1;
+            if self.resumes > 5 {
+                return Err(error);
+            }
+            let offset = self.span.start.checked_add(self.read)
+                .ok_or_else(|| invalid_pass("media resume offset overflow"))?;
+            let end = self.expected.map(|len| self.span.start + (len - 1));
+            let Some(r) = open_pass(self.url, Some((offset, end))) else { return Err(error) };
+            if let Some(tag) = self.etag.as_deref() {
+                if r.headers().get("etag").is_some_and(|v| v.to_str().ok() != Some(tag)) {
+                    return Err(invalid_pass("media ETag changed during resume"));
+                }
+            }
+            let skip = resume_pass_span(&r, &mut self.span, offset, &mut self.expected)?;
+            self.body = r.into_body().into_reader();
+            if skip != 0 && std::io::copy(&mut (&mut self.body).take(skip), &mut std::io::sink())? != skip {
+                return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "incomplete media prefix"));
+            }
+        }
+    }
+}
+
 /// Plain pass-through (HLS segments): forwards the request and streams the reply.
 fn serve_pass(conn: &mut TcpStream, url: &str, range: Option<(u64, Option<u64>)>, head_only: bool, keep_alive: bool) -> std::io::Result<bool> {
     let conn_hdr = if keep_alive { "keep-alive" } else { "close" };
     if matches!(range, None | Some((0, None))) && !head_only {
-        if let Some((body, mime)) = cached_init(url).or_else(|| take_opening(url)).or_else(|| take_prewarm(url)) {
-            maybe_cache_init(url, &(body.clone(), mime.clone()));
-            prefetch_next_segment(url);
-            write!(
-                conn,
-                "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: {conn_hdr}\r\n\r\n",
-                body.len()
-            )?;
-            conn.write_all(&body)?;
-            conn.flush()?;
-            return Ok(keep_alive);
+        match cached_init(url).map(Taken::Whole).or_else(|| take_media(url)) {
+            Some(Taken::Whole((body, mime))) => {
+                maybe_cache_init(url, &(body.clone(), mime.clone()));
+                prefetch_next_segment(url);
+                write!(
+                    conn,
+                    "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: {conn_hdr}\r\n\r\n",
+                    body.len()
+                )?;
+                conn.write_all(&body)?;
+                conn.flush()?;
+                return Ok(keep_alive);
+            }
+            Some(Taken::Arriving(flow)) => {
+                if let Some(served) = serve_flow(conn, url, &flow, keep_alive)? {
+                    return Ok(served);
+                }
+            }
+            None => {}
         }
     }
     if let Some(media) = super::shorts_preload::cached(url) {
@@ -856,7 +926,7 @@ fn serve_pass(conn: &mut TcpStream, url: &str, range: Option<(u64, Option<u64>)>
         return Ok(false);
     };
     let status = r.status().as_u16();
-    let mut span = match pass_span(&r, range) {
+    let span = match pass_span(&r, range) {
         Ok(span) => span,
         Err(e) => {
             if crate::perf::on() {
@@ -870,8 +940,7 @@ fn serve_pass(conn: &mut TcpStream, url: &str, range: Option<(u64, Option<u64>)>
         prefetch_next_segment(url);
     }
     let hdr = |k: &str| r.headers().get(k).and_then(|v| v.to_str().ok()).map(str::to_string);
-    let mut expected = span.len;
-    let chunked = expected.is_none();
+    let chunked = span.len.is_none();
     // Every early exit below closes the connection; reaching the end means the whole
     // validated span was sent, so mpv can ask for the next segment on the same one.
     let reuse = keep_alive && !head_only;
@@ -881,7 +950,7 @@ fn serve_pass(conn: &mut TcpStream, url: &str, range: Option<(u64, Option<u64>)>
         if status == 206 { "Partial Content" } else { "OK" },
         hdr("content-type").unwrap_or_else(|| "application/octet-stream".into())
     );
-    if let Some(l) = expected {
+    if let Some(l) = span.len {
         head.push_str(&format!("Content-Length: {l}\r\n"));
     } else {
         head.push_str("Transfer-Encoding: chunked\r\n");
@@ -889,63 +958,28 @@ fn serve_pass(conn: &mut TcpStream, url: &str, range: Option<(u64, Option<u64>)>
     if let Some(cr) = hdr("content-range") {
         head.push_str(&format!("Content-Range: {cr}\r\n"));
     }
-    // A strong validator, when supplied, helps detect a changed representation.
-    let etag = hdr("etag").filter(|tag| tag.starts_with('"') && tag.ends_with('"'));
     head.push_str("\r\n");
     conn.write_all(head.as_bytes())?;
     if head_only {
         conn.flush()?;
         return Ok(false);
     }
-    let mut body = r.into_body().into_reader();
-    let mut sent = 0u64;
-    let mut resumes = 0;
+    let mut media = MediaReader::new(url, r, span);
     let mut buf = [0; 32 * 1024];
     let mut writer = std::io::BufWriter::with_capacity(buf.len() + 32, conn);
     loop {
-        if expected == Some(sent) {
+        let n = media.next(&mut buf)?;
+        if n == 0 {
             break;
         }
-        let limit = expected.map_or(buf.len() as u64, |n| (n - sent).min(buf.len() as u64)) as usize;
-        let error = match body.read(&mut buf[..limit]) {
-            Ok(0) if expected.is_none() => break,
-            Ok(0) => std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "incomplete media response"),
-            Ok(n) => {
-                if chunked {
-                    write!(writer, "{n:x}\r\n")?;
-                    writer.write_all(&buf[..n])?;
-                    writer.write_all(b"\r\n")?;
-                } else {
-                    writer.write_all(&buf[..n])?;
-                }
-                writer.flush()?;
-                sent += n as u64;
-                continue;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => e,
-        };
-        if crate::perf::on() {
-            eprintln!("[proxy] segment read error after {sent} bytes: {error}");
+        if chunked {
+            write!(writer, "{n:x}\r\n")?;
+            writer.write_all(&buf[..n])?;
+            writer.write_all(b"\r\n")?;
+        } else {
+            writer.write_all(&buf[..n])?;
         }
-        resumes += 1;
-        if resumes > 5 {
-            return Err(error);
-        }
-        let offset = span.start.checked_add(sent)
-            .ok_or_else(|| invalid_pass("media resume offset overflow"))?;
-        let end = expected.map(|len| span.start + (len - 1));
-        let Some(r) = open_pass(url, Some((offset, end))) else { return Err(error) };
-        if let Some(tag) = etag.as_deref() {
-            if r.headers().get("etag").is_some_and(|v| v.to_str().ok() != Some(tag)) {
-                return Err(invalid_pass("media ETag changed during resume"));
-            }
-        }
-        let skip = resume_pass_span(&r, &mut span, offset, &mut expected)?;
-        body = r.into_body().into_reader();
-        if skip != 0 && std::io::copy(&mut (&mut body).take(skip), &mut std::io::sink())? != skip {
-            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "incomplete media prefix"));
-        }
+        writer.flush()?;
     }
     // Only finish a chunked response after the original span has completed.
     // Errors above close the connection without sending the terminating chunk.
@@ -1249,19 +1283,220 @@ fn serve_ranged_stream(
 // mpv opens an HLS video one request at a time: the rendition playlists, then
 // the first segments of each rendition, each a fresh round trip to YouTube.
 // For the video being opened, the proxy fetches those in parallel as soon as
-// playback starts, and mpv's requests wait for (or take) the copies.
+// playback starts, and mpv reads the copies while they still arrive: waiting for
+// whole segments kept a click in a long video from playing for seconds.
+//
+// Only what mpv needs first is fetched at once (each track's segment at the
+// position, and the next one of the small audio track). The segment after it
+// starts when the one before is complete, so it doesn't slow that one down, and a
+// download nobody waits for any more (the place before a seek) stops.
 
 /// A prefetched response body and its content type.
 type Body = (Arc<[u8]>, Arc<str>);
 
 enum Slot {
     Pending,
+    /// A media segment on its way
+    Arriving(Arc<Flow>),
     Ready(Body, std::time::Instant),
     Failed,
 }
 
+/// A media segment that is read while it is downloaded.
+#[derive(Default)]
+struct Flow {
+    state: Mutex<FlowState>,
+    more: parking_lot::Condvar,
+}
+
+#[derive(Default)]
+struct FlowState {
+    /// Content type and length, once YouTube has answered
+    head: Option<(Arc<str>, Option<u64>)>,
+    data: Vec<u8>,
+    /// Whether everything arrived, once the download is over
+    done: Option<bool>,
+    /// mpv reads it
+    taken: bool,
+    /// Bytes to stop at until mpv asks for it
+    hold: Option<usize>,
+}
+
+/// What mpv gets for a segment that was fetched ahead.
+enum Taken {
+    Whole(Body),
+    Arriving(Arc<Flow>),
+}
+
+/// A place the pointer only rests on is fetched up to here: enough to start
+/// playing from, without the cost of the whole segment.
+const HOVER_BYTES: usize = 384 << 10;
+/// With this much of each track a position plays at once.
+const START_BYTES: usize = 512 << 10;
+const MAX_MEDIA_BYTES: usize = 32 << 20;
+
+impl Flow {
+    fn holding(hold: Option<usize>) -> Arc<Self> {
+        Arc::new(Self { state: Mutex::new(FlowState { hold, ..Default::default() }), ..Default::default() })
+    }
+
+    /// Hands the flow to the connection that serves it. True when it was complete
+    /// already, so its download can't start the next one any more.
+    fn take(&self) -> bool {
+        let mut s = self.state.lock();
+        s.taken = true;
+        self.more.notify_all();
+        s.done.is_some()
+    }
+
+    /// Lets a held download run on.
+    fn release(&self) {
+        self.state.lock().hold = None;
+        self.more.notify_all();
+    }
+
+    fn started(&self) -> bool {
+        let s = self.state.lock();
+        s.done.is_some() || s.data.len() >= START_BYTES
+    }
+}
+
+/// Nobody but the downloading thread knows the flow any more.
+fn abandoned(flow: &Arc<Flow>) -> bool {
+    Arc::strong_count(flow) == 1
+}
+
+/// Downloads `url` into `flow`, for as long as somebody wants it.
+fn fill_flow(flow: &Arc<Flow>, url: &str) -> bool {
+    let started = std::time::Instant::now();
+    let Some(r) = open_pass(url, None) else { return false };
+    let Ok(span) = pass_span(&r, None) else { return false };
+    if span.len.is_some_and(|n| n > MAX_MEDIA_BYTES as u64) {
+        return false;
+    }
+    let answered = started.elapsed();
+    let mime: Arc<str> = r.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("application/octet-stream").into();
+    let mut media = MediaReader::new(url, r, span);
+    {
+        let mut s = flow.state.lock();
+        s.data.reserve_exact(span.len.unwrap_or(0) as usize);
+        s.head = Some((mime, span.len));
+    }
+    flow.more.notify_all();
+    let mut buf = vec![0; 64 * 1024];
+    loop {
+        {
+            let mut s = flow.state.lock();
+            let since = std::time::Instant::now();
+            while !s.taken && s.hold.is_some_and(|n| s.data.len() >= n) && !abandoned(flow) {
+                if since.elapsed() > OPENING_TTL {
+                    return false;
+                }
+                flow.more.wait_for(&mut s, std::time::Duration::from_millis(500));
+            }
+        }
+        if abandoned(flow) {
+            return false;
+        }
+        match media.next(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let mut s = flow.state.lock();
+                if s.data.len() + n > MAX_MEDIA_BYTES {
+                    return false;
+                }
+                s.data.extend_from_slice(&buf[..n]);
+                drop(s);
+                flow.more.notify_all();
+            }
+            Err(_) => return false,
+        }
+    }
+    if crate::perf::on() {
+        eprintln!("[proxy] segment of {} bytes: first byte {} ms, all {} ms", media.read, answered.as_millis(), started.elapsed().as_millis());
+    }
+    true
+}
+
+/// Marks the download of `flow` as over. True when mpv reads it already, so the
+/// next segment is due.
+fn end_flow(flow: &Flow, whole: bool) -> bool {
+    let mut s = flow.state.lock();
+    s.done = Some(whole);
+    flow.more.notify_all();
+    s.taken
+}
+
+/// The finished download of a flow that nobody took yet.
+fn flow_body(flow: &Flow) -> Option<Body> {
+    let mut s = flow.state.lock();
+    let mime = s.head.as_ref()?.0.clone();
+    Some((std::mem::take(&mut s.data).into(), mime))
+}
+
+/// Sends a segment to mpv while it arrives. None when YouTube never answered:
+/// the caller then asks once more itself.
+fn serve_flow(conn: &mut TcpStream, url: &str, flow: &Arc<Flow>, keep_alive: bool) -> std::io::Result<Option<bool>> {
+    if flow.take() {
+        prefetch_next_segment(url);
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
+    let (mime, len) = {
+        let mut s = flow.state.lock();
+        loop {
+            if let Some(head) = s.head.clone() {
+                break head;
+            }
+            if s.done.is_some() || flow.more.wait_until(&mut s, deadline).timed_out() {
+                return Ok(None);
+            }
+        }
+    };
+    let length = len.map_or("Transfer-Encoding: chunked".to_string(), |n| format!("Content-Length: {n}"));
+    let conn_hdr = if keep_alive { "keep-alive" } else { "close" };
+    write!(conn, "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\n{length}\r\nConnection: {conn_hdr}\r\n\r\n")?;
+    let mut sent = 0;
+    let mut chunk = Vec::new();
+    loop {
+        chunk.clear();
+        let done = {
+            let mut s = flow.state.lock();
+            while s.data.len() == sent && s.done.is_none() {
+                // the download has its own time limits; this one is for a lost thread
+                if flow.more.wait_for(&mut s, std::time::Duration::from_secs(60)).timed_out() {
+                    return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "stalled media segment"));
+                }
+            }
+            chunk.extend_from_slice(&s.data[sent..s.data.len().min(sent + 256 * 1024)]);
+            s.done
+        };
+        if chunk.is_empty() {
+            if done != Some(true) {
+                return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "incomplete media segment"));
+            }
+            break;
+        }
+        sent += chunk.len();
+        if len.is_none() {
+            write!(conn, "{:x}\r\n", chunk.len())?;
+            chunk.extend_from_slice(b"\r\n");
+        }
+        conn.write_all(&chunk)?;
+    }
+    if len.is_none() {
+        conn.write_all(b"0\r\n\r\n")?;
+    }
+    conn.flush()?;
+    if sent <= MAX_INIT_CACHE_ENTRY {
+        let body = flow.state.lock().data.as_slice().into();
+        maybe_cache_init(url, &(body, mime));
+    }
+    Ok(Some(keep_alive))
+}
+
 struct IndexedPlaylist {
     init_url: Option<Arc<str>>,
+    audio: bool,
     /// Sorted ascending by cumulative end timestamp (seconds).
     segments: Vec<(f64, Arc<str>)>,
 }
@@ -1278,6 +1513,8 @@ struct Opening {
     segment_index: HashMap<Arc<str>, (usize, usize)>,
     /// Active video's tiny fMP4 #EXT-X-MAP init sections (<= 64 KiB each, max 8) so seeks never refetch init.mp4.
     init_cache: HashMap<Arc<str>, Body>,
+    /// Segments fetched for a place the pointer rested on
+    hovered: Vec<Arc<str>>,
     reaper_active: bool,
 }
 
@@ -1294,8 +1531,11 @@ static OPENING: Mutex<Option<Opening>> = Mutex::new(None);
 static OPENING_READY: parking_lot::Condvar = parking_lot::Condvar::new();
 static PREWARM: Mutex<Option<Prewarm>> = Mutex::new(None);
 static PREWARM_READY: parking_lot::Condvar = parking_lot::Condvar::new();
-const OPENING_SEGMENTS: usize = 3;
-const SEEK_SEGMENTS: usize = 2;
+/// Segments fetched at once at a position. Audio ones are small, and mpv often reads
+/// past the first: it is cut elsewhere than the video's.
+fn segments_ahead(audio: bool) -> usize {
+    if audio { 2 } else { 1 }
+}
 const OPENING_LIMIT: usize = 24 << 20;
 const OPENING_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 const PREWARM_LIMIT: usize = 4 << 20;
@@ -1336,7 +1576,7 @@ fn ensure_reaper_locked(o: &mut Opening) {
                 break;
             }
             prune_expired_locked(o);
-            let still_active = o.bytes > 0 || o.slots.values().any(|s| matches!(s, Slot::Pending));
+            let still_active = o.bytes > 0 || o.slots.values().any(|s| matches!(s, Slot::Pending | Slot::Arriving(_)));
             if !still_active {
                 o.reaper_active = false;
                 break;
@@ -1360,7 +1600,7 @@ fn ensure_prewarm_reaper_locked(p: &mut Prewarm) {
                 break;
             }
             prune_slots_locked(&mut p.slots, &mut p.bytes, PREWARM_TTL);
-            let still_active = p.bytes > 0 || p.slots.values().any(|s| matches!(s, Slot::Pending));
+            let still_active = p.bytes > 0 || p.slots.values().any(|s| matches!(s, Slot::Pending | Slot::Arriving(_)));
             if !still_active {
                 p.reaper_active = false;
                 break;
@@ -1380,6 +1620,7 @@ pub(crate) fn clear_opening() {
             o.playlists.clear();
             o.segment_index.clear();
             o.init_cache.clear();
+            o.hovered.clear();
             o.bytes = 0;
             o.reaper_active = false;
         }
@@ -1427,8 +1668,9 @@ pub(crate) fn prewarm_vod_media(owner_master: &str, playlist_base: &str, text: &
         let mut claimed = Vec::with_capacity(media_urls.len());
         for url in media_urls {
             if p.bytes < PREWARM_LIMIT && !p.slots.contains_key(&url) {
-                p.slots.insert(url.clone(), Slot::Pending);
-                claimed.push(url);
+                let flow = Flow::holding(None);
+                p.slots.insert(url.clone(), Slot::Arriving(flow.clone()));
+                claimed.push((url, flow));
             }
         }
         if !claimed.is_empty() {
@@ -1436,24 +1678,27 @@ pub(crate) fn prewarm_vod_media(owner_master: &str, playlist_base: &str, text: &
         }
         (p.generation, claimed)
     };
-    for url in to_fetch {
+    for (url, flow) in to_fetch {
         std::thread::spawn(move || {
-            let body = fetch_bytes(&url);
+            let whole = fill_flow(&flow, &url);
             let mut guard = PREWARM.lock();
             if let Some(p) = guard.as_mut().filter(|p| p.generation == generation) {
-                if matches!(p.slots.get(&url), Some(Slot::Pending)) {
+                if matches!(p.slots.get(&url), Some(Slot::Arriving(f)) if Arc::ptr_eq(f, &flow)) {
                     prune_slots_locked(&mut p.slots, &mut p.bytes, PREWARM_TTL);
-                    let slot = match body {
+                    let slot = match whole.then(|| flow_body(&flow)).flatten() {
                         Some(b) if p.bytes + b.0.len() <= PREWARM_LIMIT => {
                             p.bytes += b.0.len();
                             Slot::Ready(b, std::time::Instant::now())
                         }
                         _ => Slot::Failed,
                     };
-                    p.slots.insert(url, slot);
+                    p.slots.insert(url.clone(), slot);
                 }
             }
             drop(guard);
+            if end_flow(&flow, whole) && whole {
+                prefetch_next_segment(&url);
+            }
             PREWARM_READY.notify_all();
         });
     }
@@ -1463,16 +1708,20 @@ fn has_prewarm(url: &str) -> bool {
     let mut guard = PREWARM.lock();
     let Some(p) = guard.as_mut() else { return false };
     prune_slots_locked(&mut p.slots, &mut p.bytes, PREWARM_TTL);
-    matches!(p.slots.get(url), Some(Slot::Pending | Slot::Ready(..)))
+    matches!(p.slots.get(url), Some(Slot::Pending | Slot::Arriving(_) | Slot::Ready(..)))
 }
 
-fn take_prewarm(url: &str) -> Option<Body> {
+fn take_prewarm(url: &str) -> Option<Taken> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
     let mut guard = PREWARM.lock();
     loop {
         let p = guard.as_mut()?;
         match p.slots.get(url)? {
             Slot::Pending => {}
+            Slot::Arriving(_) => {
+                let Some(Slot::Arriving(flow)) = p.slots.remove(url) else { return None };
+                return Some(Taken::Arriving(flow));
+            }
             Slot::Failed => return None,
             Slot::Ready(_, at) if at.elapsed() >= PREWARM_TTL => {
                 if let Some(Slot::Ready(expired, _)) = p.slots.remove(url) {
@@ -1486,7 +1735,7 @@ fn take_prewarm(url: &str) -> Option<Body> {
                 if crate::perf::on() {
                     eprintln!("[proxy] prewarm served {} bytes", body.0.len());
                 }
-                return Some(body);
+                return Some(Taken::Whole(body));
             }
         }
         if PREWARM_READY.wait_until(&mut guard, deadline).timed_out() {
@@ -1508,7 +1757,7 @@ fn first_opening_media(text: &str) -> Vec<String> {
     out
 }
 
-fn build_indexed_playlist(base: &str, text: &str) -> IndexedPlaylist {
+fn build_indexed_playlist(base: &str, text: &str, audio: bool) -> IndexedPlaylist {
     let base_parsed = url::Url::parse(base).ok();
     let mut init_url: Option<Arc<str>> = None;
     let mut segments = Vec::new();
@@ -1538,11 +1787,11 @@ fn build_indexed_playlist(base: &str, text: &str) -> IndexedPlaylist {
             }
         }
     }
-    IndexedPlaylist { init_url, segments }
+    IndexedPlaylist { init_url, audio, segments }
 }
 
-fn install_indexed_playlist(generation: u64, base: &str, text: &str) {
-    let pl = build_indexed_playlist(base, text);
+fn install_indexed_playlist(generation: u64, base: &str, text: &str, audio: bool) {
+    let pl = build_indexed_playlist(base, text, audio);
     if pl.segments.is_empty() {
         return;
     }
@@ -1595,12 +1844,40 @@ fn maybe_cache_init(url: &str, body: &Body) {
     }
 }
 
-fn spawn_claimed_fetches(generation: u64, urls: Vec<String>) {
+/// Downloads claimed segments, each on its own thread. `hold`: see `FlowState::hold`.
+fn spawn_claimed_fetches(generation: u64, urls: Vec<String>, hold: Option<usize>) {
     for url in urls {
+        let flow = Flow::holding(hold);
+        {
+            let mut guard = OPENING.lock();
+            let Some(o) = guard.as_mut().filter(|o| o.generation == generation) else { return };
+            match o.slots.get_mut(&url) {
+                Some(slot @ Slot::Pending) => *slot = Slot::Arriving(flow.clone()),
+                _ => continue,
+            }
+        }
+        OPENING_READY.notify_all();
         std::thread::spawn(move || {
-            let body = fetch_bytes(&url);
-            finish(generation, &url, body);
+            let whole = fill_flow(&flow, &url);
+            finish_flow(generation, &url, &flow, whole);
         });
+    }
+}
+
+fn finish_flow(generation: u64, url: &str, flow: &Arc<Flow>, whole: bool) {
+    {
+        let mut guard = OPENING.lock();
+        if let Some(o) = guard.as_mut().filter(|o| o.generation == generation) {
+            // still waiting to be asked for: keep it like any fetched copy
+            if matches!(o.slots.get(url), Some(Slot::Arriving(f)) if Arc::ptr_eq(f, flow)) {
+                o.store(url, whole.then(|| flow_body(flow)).flatten());
+            }
+        }
+    }
+    let due = end_flow(flow, whole);
+    OPENING_READY.notify_all();
+    if due && whole {
+        prefetch_next_segment(url);
     }
 }
 
@@ -1615,6 +1892,7 @@ pub(super) fn prefetch_opening(master_url: &str, max_height: u32, audio: Option<
         o.playlists.clear();
         o.segment_index.clear();
         o.init_cache.clear();
+        o.hovered.clear();
         o.bytes = 0;
         o.reaper_active = false;
         o.generation
@@ -1625,32 +1903,33 @@ pub(super) fn prefetch_opening(master_url: &str, max_height: u32, audio: Option<
     if let Some(master) = cached_playlist(master_url) {
         if let Some(selected) = select_master(&master, max_height, audio, prefer_avc) {
             let mut immediate_media = Vec::new();
-            let mut index_jobs: Vec<(String, Arc<str>)> = Vec::new();
+            let mut index_jobs: Vec<(String, Arc<str>, bool)> = Vec::new();
             let mut missing_playlists = Vec::new();
             for uri in rendition_uris(&selected) {
+                let audio = is_audio(&selected, &uri);
                 let Some(url) = playlist_url(master_url, &uri) else { continue };
                 if let Some(text) = cached_playlist(&url) {
                     if !text.contains("#EXT-X-BYTERANGE") && text.lines().any(|l| l.trim() == "#EXT-X-ENDLIST") {
-                        for media in opening_media(&text, start).into_iter().filter_map(|u| playlist_url(&url, &u)) {
+                        for media in opening_media(&text, start, segments_ahead(audio)).into_iter().filter_map(|u| playlist_url(&url, &u)) {
                             if !has_prewarm(&media) && claim(generation, &media) {
                                 immediate_media.push(media);
                             }
                         }
-                        index_jobs.push((url, text));
+                        index_jobs.push((url, text, audio));
                     }
                 } else if claim(generation, &url) {
-                    missing_playlists.push(url);
+                    missing_playlists.push((url, audio));
                 }
             }
-            spawn_claimed_fetches(generation, immediate_media);
+            spawn_claimed_fetches(generation, immediate_media, None);
             if !index_jobs.is_empty() {
                 std::thread::spawn(move || {
-                    for (url, text) in index_jobs {
-                        install_indexed_playlist(generation, &url, &text);
+                    for (url, text, audio) in index_jobs {
+                        install_indexed_playlist(generation, &url, &text, audio);
                     }
                 });
             }
-            for url in missing_playlists {
+            for (url, audio) in missing_playlists {
                 std::thread::spawn(move || {
                     let text = fetch_text(&url);
                     finish(generation, &url, text.as_ref().map(|t| (Arc::<[u8]>::from(t.as_bytes()), Arc::from("application/vnd.apple.mpegurl"))));
@@ -1659,13 +1938,13 @@ pub(super) fn prefetch_opening(master_url: &str, max_height: u32, audio: Option<
                         return;
                     }
                     let mut media_urls = Vec::new();
-                    for media in opening_media(&text, start).into_iter().filter_map(|u| playlist_url(&url, &u)) {
+                    for media in opening_media(&text, start, segments_ahead(audio)).into_iter().filter_map(|u| playlist_url(&url, &u)) {
                         if !has_prewarm(&media) && claim(generation, &media) {
                             media_urls.push(media);
                         }
                     }
-                    spawn_claimed_fetches(generation, media_urls);
-                    install_indexed_playlist(generation, &url, &text);
+                    spawn_claimed_fetches(generation, media_urls, None);
+                    install_indexed_playlist(generation, &url, &text, audio);
                 });
             }
             return;
@@ -1678,19 +1957,20 @@ pub(super) fn prefetch_opening(master_url: &str, max_height: u32, audio: Option<
         let Some(master) = master else { return };
         let Some(selected) = select_master(&master, max_height, audio.as_deref(), prefer_avc) else { return };
         for uri in rendition_uris(&selected) {
+            let audio = is_audio(&selected, &uri);
             let Some(url) = playlist_url(&master_url, &uri) else { continue };
             if let Some(text) = cached_playlist(&url) {
                 if text.contains("#EXT-X-BYTERANGE") || !text.lines().any(|l| l.trim() == "#EXT-X-ENDLIST") {
                     continue;
                 }
                 let mut media_urls = Vec::new();
-                for media in opening_media(&text, start).into_iter().filter_map(|u| playlist_url(&url, &u)) {
+                for media in opening_media(&text, start, segments_ahead(audio)).into_iter().filter_map(|u| playlist_url(&url, &u)) {
                     if !has_prewarm(&media) && claim(generation, &media) {
                         media_urls.push(media);
                     }
                 }
-                spawn_claimed_fetches(generation, media_urls);
-                install_indexed_playlist(generation, &url, &text);
+                spawn_claimed_fetches(generation, media_urls, None);
+                install_indexed_playlist(generation, &url, &text, audio);
                 continue;
             }
             if !claim(generation, &url) {
@@ -1705,21 +1985,22 @@ pub(super) fn prefetch_opening(master_url: &str, max_height: u32, audio: Option<
                     return;
                 }
                 let mut media_urls = Vec::new();
-                for media in opening_media(&text, start).into_iter().filter_map(|u| playlist_url(&url, &u)) {
+                for media in opening_media(&text, start, segments_ahead(audio)).into_iter().filter_map(|u| playlist_url(&url, &u)) {
                     if !has_prewarm(&media) && claim(generation, &media) {
                         media_urls.push(media);
                     }
                 }
-                spawn_claimed_fetches(generation, media_urls);
-                install_indexed_playlist(generation, &url, &text);
+                spawn_claimed_fetches(generation, media_urls, None);
+                install_indexed_playlist(generation, &url, &text, audio);
             });
         }
     });
 }
 
-/// Starts prefetching 1 segment per track when the user presses down on the seek bar,
+/// Starts fetching what playing from `target` needs when the user presses down on
+/// the seek bar, or (`hover`) only its first part while the pointer rests there,
 /// without clearing existing buffered playback slots.
-pub(super) fn prefetch_seek_preview(master_url: &str, target: f64) {
+pub(super) fn prefetch_seek_preview(master_url: &str, target: f64, hover: bool) {
     let (generation, to_fetch) = {
         let mut guard = OPENING.lock();
         let Some(o) = guard.as_mut() else { return };
@@ -1731,12 +2012,26 @@ pub(super) fn prefetch_seek_preview(master_url: &str, target: f64) {
         for pl in &o.playlists {
             targets.extend(seek_segments_indexed(pl, target, 1));
         }
+        // the pointer went on: what the last place had is not needed any more
+        for url in std::mem::take(&mut o.hovered) {
+            if targets.contains(&url) {
+                o.hovered.push(url);
+            } else if let Some(Slot::Ready(body, _)) = o.slots.remove(url.as_ref()) {
+                o.bytes = o.bytes.saturating_sub(body.0.len());
+            }
+        }
         let mut claimed = Vec::with_capacity(targets.len());
         for url in targets {
             let key = url.as_ref();
+            if let (false, Some(Slot::Arriving(flow))) = (hover, o.slots.get(key)) {
+                flow.release();
+            }
             if o.bytes < OPENING_LIMIT && !o.slots.contains_key(key) {
                 o.slots.insert(key.to_owned(), Slot::Pending);
                 claimed.push(key.to_owned());
+                if hover {
+                    o.hovered.push(url);
+                }
             }
         }
         if claimed.is_empty() {
@@ -1745,7 +2040,7 @@ pub(super) fn prefetch_seek_preview(master_url: &str, target: f64) {
         ensure_reaper_locked(o);
         (o.generation, claimed)
     };
-    spawn_claimed_fetches(generation, to_fetch);
+    spawn_claimed_fetches(generation, to_fetch, hover.then_some(HOVER_BYTES));
 }
 
 /// Starts fetching the target video+audio HLS segments synchronously BEFORE mpv seeks,
@@ -1756,10 +2051,11 @@ pub(super) fn prefetch_seek(master_url: &str, max_height: u32, audio: Option<&st
         let o = guard.get_or_insert_with(Opening::default);
         if o.master_url == master_url && !o.playlists.is_empty() {
             prune_expired_locked(o);
-            let mut targets: Vec<Arc<str>> = Vec::with_capacity(o.playlists.len() * SEEK_SEGMENTS);
+            let mut targets: Vec<Arc<str>> = Vec::with_capacity(o.playlists.len() * 2);
             for pl in &o.playlists {
-                targets.extend(seek_segments_indexed(pl, target, SEEK_SEGMENTS));
+                targets.extend(seek_segments_indexed(pl, target, segments_ahead(pl.audio)));
             }
+            o.hovered.clear();
             o.slots.retain(|k, slot| {
                 !matches!(slot, Slot::Failed) && targets.iter().any(|u| u.as_ref() == k.as_str())
             });
@@ -1774,6 +2070,9 @@ pub(super) fn prefetch_seek(master_url: &str, max_height: u32, audio: Option<&st
             let mut to_fetch = Vec::with_capacity(targets.len());
             for url in targets {
                 let key = url.as_ref();
+                if let Some(Slot::Arriving(flow)) = o.slots.get(key) {
+                    flow.release();
+                }
                 if o.bytes < OPENING_LIMIT && !o.slots.contains_key(key) {
                     o.slots.insert(key.to_owned(), Slot::Pending);
                     to_fetch.push(key.to_owned());
@@ -1790,6 +2089,7 @@ pub(super) fn prefetch_seek(master_url: &str, max_height: u32, audio: Option<&st
             o.playlists.clear();
             o.segment_index.clear();
             o.init_cache.clear();
+            o.hovered.clear();
             o.bytes = 0;
             o.reaper_active = false;
             None
@@ -1797,7 +2097,7 @@ pub(super) fn prefetch_seek(master_url: &str, max_height: u32, audio: Option<&st
     };
     OPENING_READY.notify_all();
     if let Some((generation, to_fetch)) = fast_result {
-        spawn_claimed_fetches(generation, to_fetch);
+        spawn_claimed_fetches(generation, to_fetch, None);
         return;
     }
     let generation = OPENING.lock().as_ref().map(|o| o.generation).unwrap_or(0);
@@ -1807,31 +2107,37 @@ pub(super) fn prefetch_seek(master_url: &str, max_height: u32, audio: Option<&st
         let Some(master) = cached_playlist(&master_url) else { return };
         let Some(selected) = select_master(&master, max_height, audio.as_deref(), prefer_avc) else { return };
         for uri in rendition_uris(&selected) {
+            let audio = is_audio(&selected, &uri);
             let Some(url) = playlist_url(&master_url, &uri) else { continue };
             let Some(text) = cached_playlist(&url) else { continue };
             if text.contains("#EXT-X-BYTERANGE") || !text.lines().any(|l| l.trim() == "#EXT-X-ENDLIST") {
                 continue;
             }
             let mut media_urls = Vec::new();
-            for media in seek_media(&text, target, SEEK_SEGMENTS).into_iter().filter_map(|u| playlist_url(&url, &u)) {
+            for media in seek_media(&text, target, segments_ahead(audio)).into_iter().filter_map(|u| playlist_url(&url, &u)) {
                 if claim(generation, &media) {
                     media_urls.push(media);
                 }
             }
-            spawn_claimed_fetches(generation, media_urls);
-            install_indexed_playlist(generation, &url, &text);
+            spawn_claimed_fetches(generation, media_urls, None);
+            install_indexed_playlist(generation, &url, &text, audio);
         }
     });
 }
 
-/// Whether everything `prefetch_seek` asked for this stream has arrived.
+/// Whether what `prefetch_seek` asked for this stream is there, or enough of it to play.
 pub(super) fn seek_prefetched(master_url: &str) -> bool {
     OPENING.lock().as_ref().is_some_and(|o| {
-        o.master_url == master_url && !o.slots.is_empty() && !o.slots.values().any(|s| matches!(s, Slot::Pending))
+        o.master_url == master_url && !o.slots.is_empty() && o.slots.values().all(|s| match s {
+            Slot::Pending => false,
+            Slot::Arriving(flow) => flow.started(),
+            _ => true,
+        })
     })
 }
 
-/// Triggers background fetch of segment N+1 while segment N is being served.
+/// Starts fetching the segment after `current_url`, which mpv reads and which has
+/// arrived: together they would share the connection's speed.
 fn prefetch_next_segment(current_url: &str) {
     let (generation, next_url) = {
         let mut guard = OPENING.lock();
@@ -1849,16 +2155,13 @@ fn prefetch_next_segment(current_url: &str) {
         ensure_reaper_locked(o);
         (o.generation, key.to_owned())
     };
-    let _ = std::thread::Builder::new().name("hls-lookahead".into()).spawn(move || {
-        let body = fetch_bytes(&next_url);
-        finish(generation, &next_url, body);
-    });
+    spawn_claimed_fetches(generation, vec![next_url], None);
 }
 
 /// The init section and the segments mpv plays first from `start` seconds, in
 /// order. Opening a stream reads its first segment to learn the format, also
 /// when playback then starts further in, so that one is always included.
-fn opening_media(text: &str, start: f64) -> Vec<String> {
+fn opening_media(text: &str, start: f64, count: usize) -> Vec<String> {
     let mut out = Vec::new();
     let mut segments = 0;
     let mut first = true;
@@ -1881,7 +2184,7 @@ fn opening_media(text: &str, start: f64) -> Vec<String> {
             first = false;
             out.push(line.to_owned());
             segments += 1;
-            if segments == OPENING_SEGMENTS {
+            if segments == count {
                 break;
             }
         }
@@ -1919,6 +2222,11 @@ fn seek_media(text: &str, target: f64, count: usize) -> Vec<String> {
     out
 }
 
+/// Whether `uri` is an audio track of its own in this master playlist.
+fn is_audio(selected: &str, uri: &str) -> bool {
+    selected.lines().any(|line| line.starts_with("#EXT-X-MEDIA:") && hls_attr(line, "URI").as_deref() == Some(uri))
+}
+
 pub(crate) fn rendition_uris(selected: &str) -> Vec<String> {
     selected
         .lines()
@@ -1952,18 +2260,35 @@ fn finish(generation: u64, url: &str, body: Option<Body>) {
         if !matches!(o.slots.get(url), Some(Slot::Pending)) {
             return;
         }
-        prune_expired_locked(o);
+        o.store(url, body);
+    }
+    drop(o);
+    OPENING_READY.notify_all();
+}
+
+impl Opening {
+    fn store(&mut self, url: &str, body: Option<Body>) {
+        prune_expired_locked(self);
         let slot = match body {
-            Some(b) if o.bytes + b.0.len() <= OPENING_LIMIT => {
-                o.bytes += b.0.len();
+            Some(b) if self.bytes + b.0.len() <= OPENING_LIMIT => {
+                self.bytes += b.0.len();
                 Slot::Ready(b, std::time::Instant::now())
             }
             _ => Slot::Failed,
         };
-        o.slots.insert(url.to_owned(), slot);
+        self.slots.insert(url.to_owned(), slot);
     }
-    drop(o);
-    OPENING_READY.notify_all();
+}
+
+/// What was fetched ahead of a segment mpv asks for, whole or still arriving.
+fn take_media(url: &str) -> Option<Taken> {
+    if let Some(o) = OPENING.lock().as_mut() {
+        if matches!(o.slots.get(url), Some(Slot::Arriving(_))) {
+            let Some(Slot::Arriving(flow)) = o.slots.remove(url) else { return None };
+            return Some(Taken::Arriving(flow));
+        }
+    }
+    take_opening(url).map(Taken::Whole).or_else(|| take_prewarm(url))
 }
 
 /// The prefetched body of `url`, waiting while its download is still running.
@@ -1974,7 +2299,7 @@ fn take_opening(url: &str) -> Option<Body> {
     loop {
         let state = o.as_mut()?;
         match state.slots.get(url)? {
-            Slot::Pending => {}
+            Slot::Pending | Slot::Arriving(_) => {}
             Slot::Failed => return None,
             Slot::Ready(_, at) if at.elapsed() >= OPENING_TTL => {
                 if let Some(Slot::Ready(expired, _)) = state.slots.remove(url) {
@@ -2058,12 +2383,12 @@ s4.ts
 
     #[test]
     fn from_the_start_takes_the_init_and_first_segments() {
-        assert_eq!(opening_media(PLAYLIST, 0.0), ["init.mp4", "s0.ts", "s1.ts", "s2.ts"]);
+        assert_eq!(opening_media(PLAYLIST, 0.0, 2), ["init.mp4", "s0.ts", "s1.ts"]);
     }
 
     #[test]
     fn resuming_takes_the_first_segment_and_the_ones_at_the_position() {
-        assert_eq!(opening_media(PLAYLIST, 12.0), ["init.mp4", "s0.ts", "s2.ts", "s3.ts", "s4.ts"]);
+        assert_eq!(opening_media(PLAYLIST, 12.0, 2), ["init.mp4", "s0.ts", "s2.ts", "s3.ts"]);
     }
 
     #[test]
@@ -2118,7 +2443,7 @@ s4.ts
         assert!(resp.contains("Connection: keep-alive\r\n\r\nhello"), "{resp}");
         assert!(resp.contains("Connection: close\r\n\r\nworld!"), "{resp}");
 
-        install_indexed_playlist(generation, "https://keepalive.invalid/pl.m3u8", "#EXTM3U\n#EXTINF:5,\nseg1\n#EXTINF:5,\nseg2\n#EXT-X-ENDLIST\n");
+        install_indexed_playlist(generation, "https://keepalive.invalid/pl.m3u8", "#EXTM3U\n#EXTINF:5,\nseg1\n#EXTINF:5,\nseg2\n#EXT-X-ENDLIST\n", false);
         clear_opening();
         let o = OPENING.lock();
         let o = o.as_ref().unwrap();
@@ -2142,7 +2467,7 @@ s4.ts
             o.master_url = master_url.into();
             o.generation
         };
-        install_indexed_playlist(generation, "https://seektest.invalid/video.m3u8", PLAYLIST);
+        install_indexed_playlist(generation, "https://seektest.invalid/audio.m3u8", PLAYLIST, true);
 
         // Build expected resolved URLs from PLAYLIST (5s per segment: seg0=0-5, seg1=5-10, seg2=10-15, seg3=15-20)
         let s2 = "https://seektest.invalid/s2.ts";
@@ -2180,6 +2505,96 @@ s4.ts
         clear_opening();
     }
 
+    /// mpv gets the start of a segment while the rest is still on its way.
+    #[test]
+    fn a_segment_is_served_while_it_arrives() {
+        let _lock = TEST_GUARD.lock();
+        let p = proxy().unwrap();
+        let ask = |url: &str| {
+            let id = register(p, url, None, PASS);
+            let mut conn = TcpStream::connect(("127.0.0.1", p.port)).unwrap();
+            conn.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+            conn.write_all(format!("GET /{}/p/{id}.ts HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", p.token).as_bytes()).unwrap();
+            conn
+        };
+        let arriving = |url: &str| {
+            clear_opening();
+            let flow = Flow::holding(None);
+            let mut o = OPENING.lock();
+            o.get_or_insert_with(Opening::default).slots.insert(url.into(), Slot::Arriving(flow.clone()));
+            flow
+        };
+
+        let url = "https://flow.invalid/a.ts";
+        let flow = arriving(url);
+        let mut conn = ask(url);
+        flow.state.lock().head = Some((Arc::from("video/mp2t"), Some(10)));
+        flow.state.lock().data.extend_from_slice(b"first");
+        flow.more.notify_all();
+        let mut got = String::new();
+        let mut buf = [0; 512];
+        while !got.ends_with("first") {
+            let n = conn.read(&mut buf).unwrap();
+            assert_ne!(n, 0, "closed early: {got}");
+            got.push_str(std::str::from_utf8(&buf[..n]).unwrap());
+        }
+        assert!(got.contains("Content-Length: 10\r\n"), "{got}");
+        assert!(!abandoned(&flow), "mpv reads it");
+        flow.state.lock().data.extend_from_slice(b" last");
+        assert!(end_flow(&flow, true), "the next segment is due");
+        conn.read_to_string(&mut got).unwrap();
+        assert!(got.ends_with("\r\n\r\nfirst last"), "{got}");
+
+        // without a length, and broken off: mpv must see that it is incomplete
+        let url = "https://flow.invalid/b.ts";
+        let flow = arriving(url);
+        let mut conn = ask(url);
+        flow.state.lock().head = Some((Arc::from("video/mp2t"), None));
+        flow.state.lock().data.extend_from_slice(b"part");
+        end_flow(&flow, false);
+        let mut got = String::new();
+        let _ = conn.read_to_string(&mut got);
+        assert!(got.contains("chunked") && got.ends_with("4\r\npart\r\n"), "{got}");
+        clear_opening();
+    }
+
+    /// Hovering keeps one place, a seek keeps what it needs, and the rest stops.
+    #[test]
+    fn what_nobody_waits_for_is_dropped() {
+        let _lock = TEST_GUARD.lock();
+        clear_opening();
+        let master = "https://drop.invalid/master.m3u8";
+        let generation = {
+            let mut o = OPENING.lock();
+            let o = o.get_or_insert_with(Opening::default);
+            o.master_url = master.into();
+            o.generation
+        };
+        install_indexed_playlist(generation, "https://drop.invalid/video.m3u8", PLAYLIST, false);
+        let flow = |url: &str| match OPENING.lock().as_ref().unwrap().slots.get(url) {
+            Some(Slot::Arriving(flow)) => Some(flow.clone()),
+            _ => None,
+        };
+        let (s1, s3) = ("https://drop.invalid/s1.ts", "https://drop.invalid/s3.ts");
+        prefetch_seek_preview(master, 7.0, true);
+        let first = flow(s1).expect("the place under the pointer");
+        assert_eq!(first.state.lock().hold, Some(HOVER_BYTES));
+        prefetch_seek_preview(master, 17.0, true);
+        assert!(flow(s1).is_none(), "the pointer went on");
+        // a click there: the whole segment, and no second copy of it
+        let held = flow(s3).expect("the new place");
+        prefetch_seek_preview(master, 17.0, false);
+        assert!(Arc::ptr_eq(&held, &flow(s3).unwrap()));
+        assert_eq!(held.state.lock().hold, None);
+        prefetch_seek(master, 1080, None, false, 17.0);
+        assert!(Arc::ptr_eq(&held, &flow(s3).unwrap()));
+        assert!(flow("https://drop.invalid/s4.ts").is_none(), "the next one waits its turn");
+        drop(held);
+        prefetch_seek(master, 1080, None, false, 1.0);
+        assert!(flow(s3).is_none(), "another seek");
+        clear_opening();
+    }
+
     #[test]
     fn prewarm_vod_media_populates_and_clear_opening_drops_it() {
         let _lock = TEST_GUARD.lock();
@@ -2200,7 +2615,7 @@ s4.ts
             p.bytes = 9;
         }
         assert!(has_prewarm(url));
-        let taken = take_prewarm(url).expect("prewarm hit");
+        let Some(Taken::Whole(taken)) = take_prewarm(url) else { panic!("prewarm missed") };
         assert_eq!(&*taken.0, b"seg0-data");
         assert!(!has_prewarm(url));
 

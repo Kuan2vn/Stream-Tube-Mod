@@ -1137,6 +1137,73 @@ mod tab_return_live {
         });
     }
 
+    /// How long a click at a random place of a long video takes to play from there.
+    #[::core::prelude::v1::test]
+    #[ignore = "starts a native window and plays a public YouTube video"]
+    fn seeking_in_a_long_video() {
+        let id = std::env::var("VID").unwrap_or_else(|_| "zOjov-2OZ0E".into());
+        let quality = std::env::var("QUALITY").ok().and_then(|v| v.parse().ok()).unwrap_or(1080);
+        crate::perf::init();
+        run_app(size(px(1280.), px(800.)), move |s| {
+            s.default_quality = quality;
+            s.start_page = "history".into();
+        }, async move |window, app, cx| {
+            window.update(cx, |_, w, cx| app.update(cx, |app, cx| app.go(Route::Watch { id: id.clone(), playlist: None, start: Some(20.) }, w, cx)))?;
+            let p = cx.update(|cx| player(cx));
+            for _ in 0..150 {
+                wait(150, cx).await;
+                if cx.update(|cx| p.read(cx).time > 23. && p.read(cx).frame.is_some()) { break; }
+            }
+            anyhow::ensure!(cx.update(|cx| p.read(cx).time > 23.), "the video did not start: {:?}", cx.update(|cx| p.read(cx).error.clone()));
+            let (duration, size) = cx.update(|cx| (p.read(cx).duration, p.read(cx).video_size));
+            println!("VIDEO {duration:.0} s, picture {size:?}");
+            let mut at: Vec<(u128, u128)> = Vec::new();
+            let env = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+            // other places than last time: YouTube keeps what was asked for lately at hand
+            let (shift, hover_ms) = (env("SHIFT"), env("HOVER_MS") as u64);
+            for f in [0.62, 0.31, 0.87, 0.12, 0.49, 0.73, 0.22, 0.95, 0.55, 0.05] {
+                let t = duration * (f + shift);
+                if hover_ms > 0 {
+                    cx.update(|cx| p.read(cx).prefetch_seek_preview(t, true));
+                    wait(hover_ms, cx).await;
+                }
+                // a click: the press prepares, the release seeks
+                cx.update(|cx| p.read(cx).prefetch_seek_preview(t, false));
+                wait(80, cx).await;
+                let mut seen = cx.update(|cx| p.read(cx).frame.as_ref().map(|f| f.id));
+                cx.update(|cx| p.update(cx, |p, _| p.seek_interactive(t)));
+                eprintln!("SEEK to {t:.0}");
+                let start = Instant::now();
+                // the last pictures from before the seek still arrive: the new place's
+                // first one is the one that ends the longest pause
+                let (mut last, mut longest, mut picture, mut playing, mut first) = (0, 0, None, None, None);
+                while start.elapsed() < Duration::from_secs(15) && (picture.is_none() || playing.is_none()) {
+                    wait(5, cx).await;
+                    let (frame, busy, time) = cx.update(|cx| { let p = p.read(cx); (p.frame.as_ref().map(|f| f.id), p.buffering || p.loading || p.seeking, p.time) });
+                    if frame != seen {
+                        let now = start.elapsed().as_millis();
+                        if now - last > longest { (longest, picture) = (now - last, Some(now)); }
+                        (seen, last) = (frame, now);
+                    }
+                    if !busy && picture.is_some() {
+                        let from = *first.get_or_insert(time);
+                        if playing.is_none() && time > from + 0.1 { playing = Some(start.elapsed().as_millis()); }
+                    }
+                }
+                let (picture, playing) = (picture.unwrap_or(99999), playing.unwrap_or(99999));
+                // afterwards it must keep playing
+                let (from, watch) = (cx.update(|cx| p.read(cx).time), Instant::now());
+                wait(4000, cx).await;
+                let played = cx.update(|cx| p.read(cx).time) - from;
+                println!("SEEK {:>5.0} s: picture {picture} ms, playing {playing} ms, then {played:.2} s played in {:.2} s", t, watch.elapsed().as_secs_f64());
+                at.push((picture, playing));
+            }
+            let mid = |mut v: Vec<u128>| { v.sort(); (v[v.len() / 2], v[v.len() - 1]) };
+            println!("MEDIAN/WORST picture {:?} ms, playing {:?} ms", mid(at.iter().map(|a| a.0).collect()), mid(at.iter().map(|a| a.1).collect()));
+            Ok(())
+        });
+    }
+
     #[::core::prelude::v1::test]
     #[ignore = "starts a native window and plays a public YouTube video"]
     fn coming_back_to_a_tab() {
