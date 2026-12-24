@@ -13,7 +13,7 @@
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux-0078D6" alt="Windows and Linux">
   <a href="https://github.com/Kuan2vn/Stream-Tube-Mod/releases"><img src="https://img.shields.io/github/v/release/Kuan2vn/Stream-Tube-Mod?include_prereleases&sort=semver&label=release" alt="Latest release"></a>
   <a href="https://github.com/Kuan2vn/Stream-Tube-Mod/releases"><img src="https://img.shields.io/github/downloads/Kuan2vn/Stream-Tube-Mod/total?label=downloads&color=FF0033&cacheSeconds=3600" alt="Total downloads"></a>
-  <img src="https://img.shields.io/badge/upstream-Stream%20Tube%20v1.0.7-222222" alt="Based on Stream Tube v1.0.7">
+  <img src="https://img.shields.io/badge/upstream-Stream%20Tube%20v1.2.0-222222" alt="Based on Stream Tube v1.2.0">
   <img src="https://img.shields.io/badge/built%20with-Rust-B7410E" alt="Rust">
   <img src="https://img.shields.io/badge/license-MIT-green" alt="MIT license">
 </p>
@@ -27,7 +27,15 @@
 
 ## What's New in Stream Tube Mod
 
-Everything from upstream [Stream Tube v1.0.7](https://github.com/Avaneesh-Inamdar/Stream-Tube-Desktop/releases/tag/v1.0.7) is included (Incognito mode, volume normalization, audio-stream fallback for silent HLS videos, mini-player & PiP improvements with automatic PiP on minimize and position/display memory, smooth 50–150% interface scaling + `Ctrl +/-/0`, caption size & 3-place alignment sliders, smooth scrolling + middle-click autoscroll, Home feed hiding & real card *Not interested* `×`, narrow-window foldable comments, side-by-side Live chat, download progress pill, wheel volume over video, full-res toggle, Polish/Portuguese + updated translations), plus these additions:
+Everything from upstream [Stream Tube v1.2.0](https://github.com/Avaneesh-Inamdar/Stream-Tube-Desktop/releases/tag/v1.2.0) is included, together with the changes merged upstream right after it (caption auto-translate, mini player while scrolling the comments, taskbar progress, screenshot to clipboard, Picture and speed buttons, *Read further ahead*, hardware decoding modes, richer Windows media controls, *Start with Windows*, history by day), plus these additions:
+
+### 0. New in 1.2.0-mod.1
+- **Coming back to a video tab is instant**: with *Independent tab playback*, a tab you leave keeps its last picture and goes on playing without being drawn, so returning shows the moving picture right away instead of reloading. A tab left for more than 10 minutes stops decoding the picture to save work; its video segments are fetched before it is shown again, so the sound does not drop out.
+- **Tabs on top, like a browser**: tabs live in the title row next to the window buttons; drag to reorder, middle-click to close, right-click for *Pin / Duplicate / Reopen closed / Close others*, `Ctrl+Shift+T` to reopen a closed tab. A tab whose video plays in the background shows it, and its icon pauses it.
+- **A calmer toolbar**: no logo, navigation on the left, a centred search field (`/` to focus it), downloads, settings and account on the right.
+- **Your tabs come back** the next time you start the app (*Settings → General → Reopen last session's tabs*; Incognito tabs are never saved). Videos in them load only when you open the tab.
+- **Sleep timer** in the player's settings menu: 15 minutes to 2 hours, or at the end of the video, with the sound fading out.
+- **Light motion**: tabs grow in, menus and suggestions fade in, thumbnails appear softly. Nothing keeps animating while idle.
 
 ### 1. Personalized Web "Up next", Playlists & YouTube Mixes + Web-Faithful Order
 - Shows **Playlists and YouTube Mixes (`RD...`)** directly in the Home feed (both TV OAuth and connected Web session clients), instead of filtering Home down to single videos only.
@@ -45,7 +53,7 @@ Everything from upstream [Stream Tube v1.0.7](https://github.com/Avaneesh-Inamda
 - **Latest-choice inheritance**: newly opened tabs automatically inherit the most recent profile change (whether an account switch or Incognito toggle), while existing tabs keep their own assigned profile and show a subtle tab badge when profiles differ.
 - **Privacy & cookie isolation**: background Incognito playback never leaks into local watch history or watchtime reporting when another normal tab is active, and saved TV accounts are isolated from conflicting browser cookie sessions.
 - **Multiple saved accounts**: sign in to multiple Google/YouTube accounts and switch between them anytime from the top-right account menu or *Settings → General → YouTube accounts*, without logging out your previous account.
-- **Full v1.0.7 Incognito integration**: uses upstream's `crate::incognito` engine (top banner, clean local history/search/rating/speed isolation, resets on restart) seamlessly alongside saved accounts and upstream brand-account matching (`same_account`).
+- **Full Incognito integration**: uses upstream's `crate::incognito` engine (top banner, clean local history/search/rating/speed isolation, resets on restart) seamlessly alongside saved accounts and upstream brand-account matching (`same_account`).
 
 ### 4. System Fonts (UI & Captions)
 - Pick **any font installed on your computer** (including Vietnamese font families like **UVN**, **UTM**, Segoe UI, etc.) for both the **Interface font** and **Caption font**.
@@ -53,7 +61,7 @@ Everything from upstream [Stream Tube v1.0.7](https://github.com/Avaneesh-Inamda
 
 ### 5. Crisp Native HiDPI Captions with Full Styling
 - Subtitles are rendered **natively by GPUI / DirectWrite at full monitor DPI** (fed via libmpv's `sub-text` property with `sub-visibility=no`), eliminating the blurry / low-resolution scaling that happens when subtitles are burned into libmpv's software video buffer.
-- Combines upstream v1.0.7's smooth **Font size** & **3-place alignment** (*Left / Center / Right*) sliders with full, **independent** caption styling in both *Settings → Player* (live preview) and *Subtitles/CC → Options*:
+- Combines upstream's smooth **Font size** & **3-place alignment** (*Left / Center / Right*) sliders with full, **independent** caption styling in both *Settings → Player* (live preview) and *Subtitles/CC → Options*:
   - Font family (presets or any installed OS font), size, alignment, color, opacity
   - **Bold** & **Italic** toggles
   - **Background box** toggle, color, and opacity
@@ -62,14 +70,14 @@ Everything from upstream [Stream Tube v1.0.7](https://github.com/Avaneesh-Inamda
 
 ### 6. Resizable Miniplayer (8 Edges/Corners) & Floating PiP Window
 - **In-app Mini Player**: drag any of the **4 edges or 4 corners** cleanly (without blocking the top-left expand or top-right close buttons) while automatically locking to the **video's original aspect ratio** (e.g. 16:9, 4:3, 9:16 Shorts). Dragging the left/right half of a horizontal edge expands left/right, and dragging the top/bottom half of a vertical edge expands up/down.
-- **Floating Always-on-Top PiP Window**: native OS border/corner resize (`WS_THICKFRAME` + `WM_SIZING` aspect-ratio lock + cursor half-edge directional expansion on Windows, defaulting upward/leftward from bottom-right), combined with upstream v1.0.7's position/display persistence, *Automatic picture-in-picture* on minimize, and aspect-fitted restoration across sessions.
+- **Floating Always-on-Top PiP Window**: native OS border/corner resize (`WS_THICKFRAME` + `WM_SIZING` aspect-ratio lock + cursor half-edge directional expansion on Windows, defaulting upward/leftward from bottom-right), combined with upstream's position/display persistence, *Automatic picture-in-picture* on minimize, and aspect-fitted restoration across sessions.
 
 ### 7. Clickable Audio-Only Exit Pill & Extended Vietnamese UI (`Tiếng Việt`)
 - When **Audio only** mode is enabled (including accidentally pressing hotkey `A`), the top-left `Audio only` badge in the main player is clickable with a close icon and tooltip to switch straight back to video.
-- Uses upstream v1.0.7's built-in Vietnamese catalog (`src/i18n/locales/vi.json`) plus Vietnamese translations (`vi_custom_extra`) for every mod-specific setting and menu item.
+- Uses upstream's built-in Vietnamese catalog (`src/i18n/locales/vi.json`) plus Vietnamese translations (`vi_custom_extra`) for every mod-specific setting and menu item, and for the newer upstream texts its catalog still leaves in English.
 
 ### 8. Instant Video Start, Snappy Seeking & Auto-Cleaning Caches
-- **Near-instant cold playback & hover/click prewarm**: pre-warms TLS + INNERTUBE `visitor_data` in the background, triggers stream/opening segment prefetch on hover (100 ms) and mouse-down before click release, and pre-buffers the `init` + first media segment (`PREWARM` 4 MiB / 30 s TTL, `OPENING` 24 MiB / 30 s TTL) so local HLS `/p/` & `/h/` playback starts immediately without cold DASH wait.
+- **Near-instant cold playback & hover/click prewarm**: pre-warms TLS + INNERTUBE `visitor_data` in the background, triggers stream/opening segment prefetch on hover (200 ms) and mouse-down before click release, and pre-buffers the `init` + first media segment (`PREWARM` 4 MiB / 30 s TTL, `OPENING` 24 MiB / 30 s TTL) so local HLS `/p/` & `/h/` playback starts immediately without cold DASH wait.
 - **$O(\log N)$ Binary-Search Seeking + `N+1` Lookahead**: parses HLS byte-range playlists into `IndexedPlaylist` with synchronous `prefetch_opening` / `prefetch_seek` / `prefetch_seek_preview`, lookahead segment prefetching, and persistent HTTP/1.1 keep-alive loopback pooling + `ureq` 90 s connection pool.
 - **Zero-bloat auto-cleaning caches**: strict bounded RAM caps (`PREWARM` 4 MiB, `OPENING` 24 MiB, `PLAYLISTS` 12 MiB / 12 entries, `StreamTable` 60k LRU, `ProfileCacheKey` 64-entry stream cache) plus startup `cleanup_stale_caches()` sweeping temporary files so disk & memory usage never grows unbounded.
 
@@ -78,7 +86,7 @@ Everything from upstream [Stream Tube v1.0.7](https://github.com/Avaneesh-Inamda
 
 ---
 
-## Upstream Stream Tube v1.0.7 Highlights
+## Upstream Stream Tube Highlights
 
 All core features from [Avaneesh-Inamdar/Stream-Tube-Desktop](https://github.com/Avaneesh-Inamdar/Stream-Tube-Desktop) remain intact:
 - **Zero ads**: direct stream playback, no pre-roll/mid-roll/promoted cards, built-in **SponsorBlock**, **DeArrow**, and **Return YouTube Dislike**.
@@ -105,7 +113,7 @@ Download the latest release from the [Releases page](https://github.com/Kuan2vn/
 Every release asset is built publicly on GitHub Actions by [`.github/workflows/release.yml`](.github/workflows/release.yml) with `SHA256SUMS.txt` and signed Sigstore build provenance attestations:
 
 ```sh
-gh attestation verify StreamTubeMod-1.0.7-mod.1-setup.exe --repo Kuan2vn/Stream-Tube-Mod
+gh attestation verify StreamTubeMod-1.2.0-mod.1-setup.exe --repo Kuan2vn/Stream-Tube-Mod
 ```
 
 ## Building from Source
@@ -123,7 +131,7 @@ cargo build --release --locked
 The binary is built at `target\release\streamtube.exe`. To build the Windows installer with [Inno Setup 6](https://jrsoftware.org/isinfo.php):
 
 ```powershell
-ISCC.exe /DAppVersion=1.0.7-mod.1 installer\streamtube.iss
+ISCC.exe /DAppVersion=1.2.0-mod.1 installer\streamtube.iss
 ```
 
 ### Keeping Up with Upstream
@@ -134,7 +142,7 @@ Branch `main` mirrors `Avaneesh-Inamdar/Stream-Tube-Desktop` untouched, and all 
 git remote add upstream https://github.com/Avaneesh-Inamdar/Stream-Tube-Desktop.git
 git fetch upstream --tags
 git checkout main && git merge --ff-only upstream/main
-git checkout custom && git merge v1.0.7
+git checkout custom && git merge v1.2.0
 ```
 
 ## Credits & License

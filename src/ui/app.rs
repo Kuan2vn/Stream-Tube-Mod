@@ -970,9 +970,14 @@ mod tab_playback_smoke {
     #[ignore = "starts native windows and plays public YouTube videos"]
     fn tabs_keep_playing_and_pip_stays_with_its_tab() {
         assert!(std::env::var_os("STREAMTUBE_DATA_DIR").is_some(), "use a dedicated test profile");
+        if std::env::var_os("STREAMTUBE_PARK_MS").is_none() {
+            // SAFETY: live tests run one per process and nothing else has started yet
+            unsafe { std::env::set_var("STREAMTUBE_PARK_MS", "20000") };
+        }
         crate::store::init();
         crate::store::update_settings(|s| {
             s.independent_tab_playback = true;
+            s.restore_tabs = false;
             s.start_page = "history".into();
             s.volume = 0.;
             s.sponsorblock = false;
@@ -1008,7 +1013,7 @@ mod tab_playback_smoke {
                         anyhow::ensure!(!video_off(&first, cx), "the background tab lost its picture at once (#707)");
                         Ok(())
                     })?;
-                    // The picture is dropped once the tab has been in the background for a minute.
+                    // Decoding stops once the tab has been in the background for long (STREAMTUBE_PARK_MS here).
                     let mut dropped = false;
                     for _ in 0..75 {
                         cx.background_executor().timer(Duration::from_secs(1)).await;

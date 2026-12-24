@@ -49,7 +49,10 @@ pub fn prefetch_on_hover(video_id: &str) {
     let seq = SEQ.fetch_add(1, Ordering::SeqCst) + 1;
     let id = video_id.to_string();
     std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        // long enough to skip the cards the pointer only passes over: each of these is a
+        // request to YouTube, and many of them get the connection flagged as a bot. A
+        // quick click is covered by the press itself (`prefetch_mousedown`).
+        std::thread::sleep(std::time::Duration::from_millis(200));
         if SEQ.load(Ordering::SeqCst) == seq {
             prefetch(&id);
         }

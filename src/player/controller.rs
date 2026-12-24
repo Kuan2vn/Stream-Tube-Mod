@@ -118,6 +118,9 @@ const CAPTION_SIDE_MARGIN: u32 = 48;
 /// How long a hidden window or background tab keeps decoding: turning video back on
 /// makes mpv fetch and buffer again, which also interrupts the sound (#427, #707).
 const STOP_VIDEO_AFTER: Duration = Duration::from_secs(600);
+/// A paused video takes no work, only the memory of its buffer (about 150 MB at
+/// 1080p): it is kept for this many times as long.
+const IDLE_ROUNDS: u32 = 3;
 
 /// How long a video that plays where nobody sees it (a background tab, a minimized
 /// window) goes on being decoded. Starting the decoder again makes mpv refetch the
@@ -552,21 +555,25 @@ impl Player {
     /// Stops decoding a background tab's video after a while (see `stop_video_after`).
     fn park_later(&mut self, cx: &mut Context<Self>) {
         let generation = self.park_generation;
-        cx.spawn(async move |this, cx| loop {
-            cx.background_executor().timer(stop_video_after()).await;
-            let waiting = this.update(cx, |p, cx| {
-                if p.park_generation != generation {
-                    return false;
+        cx.spawn(async move |this, cx| {
+            let mut round = 0;
+            loop {
+                cx.background_executor().timer(stop_video_after()).await;
+                round += 1;
+                let waiting = this.update(cx, |p, cx| {
+                    if p.park_generation != generation {
+                        return false;
+                    }
+                    if p.is_idle() && round < IDLE_ROUNDS {
+                        return true;
+                    }
+                    p.tab_parked = true;
+                    p.update_video_output(cx);
+                    false
+                });
+                if !waiting.unwrap_or(false) {
+                    return;
                 }
-                if p.is_idle() {
-                    return true;
-                }
-                p.tab_parked = true;
-                p.update_video_output(cx);
-                false
-            });
-            if !waiting.unwrap_or(false) {
-                return;
             }
         })
         .detach();
@@ -611,8 +618,8 @@ impl Player {
         .detach();
     }
 
-    /// Nothing is being decoded: a paused or finished video costs nothing to keep,
-    /// and its picture comes back at once.
+    /// Nothing is being decoded: a paused or finished video only takes memory, so it is
+    /// kept longer (see `IDLE_ROUNDS`).
     fn is_idle(&self) -> bool {
         self.paused || self.eof || self.video.is_none()
     }
@@ -675,21 +682,25 @@ impl Player {
             return;
         }
         let generation = self.hide_generation;
-        cx.spawn(async move |this, cx| loop {
-            cx.background_executor().timer(stop_video_after()).await;
-            let waiting = this.update(cx, |p, cx| {
-                if p.hide_generation != generation || p.window_hidden {
-                    return false;
+        cx.spawn(async move |this, cx| {
+            let mut round = 0;
+            loop {
+                cx.background_executor().timer(stop_video_after()).await;
+                round += 1;
+                let waiting = this.update(cx, |p, cx| {
+                    if p.hide_generation != generation || p.window_hidden {
+                        return false;
+                    }
+                    if p.is_idle() && round < IDLE_ROUNDS {
+                        return true;
+                    }
+                    p.window_hidden = true;
+                    p.update_video_output(cx);
+                    false
+                });
+                if !waiting.unwrap_or(false) {
+                    return;
                 }
-                if p.is_idle() {
-                    return true;
-                }
-                p.window_hidden = true;
-                p.update_video_output(cx);
-                false
-            });
-            if !waiting.unwrap_or(false) {
-                return;
             }
         })
         .detach();
