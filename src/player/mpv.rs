@@ -420,9 +420,6 @@ pub enum MpvEvent {
 pub enum PropValue {
     Double(f64),
     Flag(bool),
-    /// A string property (for example `hwdec-current`). Nothing reads it yet,
-    /// but the event is kept instead of being silently dropped.
-    #[allow(dead_code)]
     Str(String),
     Cache { ranges: Vec<(f64, f64)>, disk_bytes: u64 },
 }
@@ -444,6 +441,7 @@ const OBSERVED: &[(&str, c_int)] = &[
     ("container-fps", MPV_FORMAT_DOUBLE),
     ("core-idle", MPV_FORMAT_FLAG),
     ("sub-text", MPV_FORMAT_STRING),
+    ("audio-device-list", MPV_FORMAT_STRING),
 ];
 
 #[cfg(windows)]
@@ -490,6 +488,9 @@ pub struct Mpv {
     render: Arc<RenderShared>,
     threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
 }
+
+/// The shortest time between two rendered pictures (60 a second).
+const MIN_FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_micros(16_400);
 
 unsafe extern "C" fn on_render_update(ctx: *mut c_void) {
     let shared = unsafe { &*(ctx as *const RenderShared) };
@@ -623,6 +624,7 @@ impl Mpv {
                 let (_, f) = lib().unwrap();
                 let mut buf: Vec<Block> = Vec::new();
                 let mut last_size = (0u32, 0u32);
+                let mut last_render = std::time::Instant::now() - MIN_FRAME_INTERVAL;
                 let fmt = CString::new("bgr0").unwrap();
                 loop {
                     {
@@ -640,6 +642,17 @@ impl Mpv {
                     if flags & RENDER_UPDATE_FRAME == 0 && !forced {
                         continue;
                     }
+                    // At most 60 pictures a second: a 60 fps video at 2x would otherwise
+                    // render, copy and upload 120 full frames a second and fall behind
+                    // (stutter, then freezes). mpv drops the frames that arrive meanwhile
+                    // and the next render shows the newest one.
+                    if !forced {
+                        let since = last_render.elapsed();
+                        if since < MIN_FRAME_INTERVAL {
+                            std::thread::sleep(MIN_FRAME_INTERVAL - since);
+                        }
+                    }
+                    last_render = std::time::Instant::now();
                     let (tw, th) = *r.target.lock();
                     let w = ((tw.max(16) + 15) / 16) * 16;
                     let h = th.max(16);
