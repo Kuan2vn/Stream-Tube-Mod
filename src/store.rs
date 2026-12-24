@@ -50,6 +50,8 @@ pub struct Settings {
     pub minimize_to_tray: bool,
     /// start the app when Windows starts (an entry under HKCU\...\Run)
     pub start_with_windows: bool,
+    /// off: nothing fades or slides (gpui's `reduce_motion`)
+    pub animations: bool,
     pub grid_columns: u32,
     pub up_next_thumbnail_width: u32,
     // Region
@@ -186,6 +188,8 @@ pub struct Settings {
     pub caption_blur: f32,
     pub controls_hide_ms: u64,
     pub show_storyboard: bool,
+    /// look of the seek bar's played part (see `player::bar_style`)
+    pub progress_style: String,
     // SponsorBlock account (private ID, used for voting)
     pub sb_user_id: String,
     // Premium-style features
@@ -421,6 +425,8 @@ impl Default for Settings {
             caption_blur: 0.0,
             controls_hide_ms: 2500,
             show_storyboard: true,
+            animations: true,
+            progress_style: "classic".into(),
             sb_user_id: String::new(),
             show_heatmap: true,
             jump_ahead: true,

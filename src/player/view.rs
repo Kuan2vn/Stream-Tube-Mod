@@ -1,5 +1,6 @@
 //! Video surface + YouTube-style controls.
 use super::aspect;
+use super::bar_style;
 use super::controller::{KeyboardFeedback, Player, CAPTION_MARGIN, caption_align_at, caption_align_frac, caption_size_at, caption_size_frac, caption_size_percent};
 use crate::i18n::{t as translate, tf};
 use crate::api::json::format_duration;
@@ -418,6 +419,10 @@ pub struct PlayerView {
     hover_annotation: Option<String>,
     /// whether the controls were showing at the last render (see `render`)
     controls_shown: bool,
+    /// how far the controls are faded in (0 to 1), and when that was last moved
+    /// while they come or go
+    controls_alpha: f32,
+    alpha_at: Option<Instant>,
     _sub: Subscription,
 }
 
@@ -458,8 +463,29 @@ impl PlayerView {
             area: Rc::new(Cell::new(Bounds::default())),
             hover_annotation: None,
             controls_shown: true,
+            controls_alpha: 1.0,
+            alpha_at: None,
             _sub: sub,
         }
+    }
+
+    /// Moves the controls' fade on towards shown or hidden and returns where it is.
+    /// Asks for frames only while it moves; none with animations off in Windows.
+    fn fade_controls(&mut self, show: bool, window: &mut Window, cx: &App) -> f32 {
+        let target = if show { 1.0 } else { 0.0 };
+        if self.controls_alpha == target || cx.reduce_motion() {
+            self.controls_alpha = target;
+            self.alpha_at = None;
+            return target;
+        }
+        // in faster than out, like youtube.com
+        let seconds = if show { 0.12 } else { 0.22 };
+        // a slow frame must not skip the fade
+        let passed = self.alpha_at.map_or(0.0, |at| at.elapsed().as_secs_f32()).min(0.05) / seconds;
+        self.controls_alpha = if show { (self.controls_alpha + passed).min(1.0) } else { (self.controls_alpha - passed).max(0.0) };
+        self.alpha_at = Some(Instant::now());
+        window.request_animation_frame();
+        self.controls_alpha
     }
 
     fn poke(&mut self, cx: &mut Context<Self>) {
@@ -661,7 +687,10 @@ impl Render for PlayerView {
         // a mini player that went away from under the pointer never hears it leave,
         // so ask where the pointer is too
         let pointed = self.hovering && self.root_bounds.get().contains(&window.mouse_position());
-        let show = self.controls_visible(paused) || mini && pointed;
+        // a seek from the keyboard brings them too: its "+5" sits on the seek bar
+        let seeking = matches!(self.player.read(cx).keyboard_feedback(), Some(KeyboardFeedback::Seek(_)));
+        let show = self.controls_visible(paused) || !mini && seeking || mini && pointed;
+        let alpha = self.fade_controls(show, window, cx);
         // like youtube.com, captions move up over the controls while they show
         // and back down when they hide
         let caption_margin = {
@@ -1282,7 +1311,7 @@ impl Render for PlayerView {
         }
 
         if mini {
-            return root.child(self.render_mini_controls(show, paused, time, duration, radius, cx)).into_any_element();
+            return root.child(self.render_mini_controls(alpha, paused, time, duration, radius, cx)).into_any_element();
         }
 
         if let Some(video) = video.filter(|v| ui.shorts && !self.pip && v.is_short) {
@@ -1370,13 +1399,15 @@ impl Render for PlayerView {
             // the controls faded out under a still pointer: no hover-out comes for them
             self.vol_hover = false;
         }
-        if show {
+        if show || alpha > 0. {
+            // covers the picture but takes no clicks itself
+            let mut controls = div().absolute().inset_0().opacity(alpha);
             if !self.mini && !self.pip && store::settings_snapshot().show_player_title {
                 if let Some(v) = &self.player.read(cx).video {
                     // youtube.com's top bar: a shade fading down from the top edge,
                     // the title and the channel under it
                     let big = ui.fullscreen || ui.windowed;
-                    root = root.child(
+                    controls = controls.child(
                         div()
                             .absolute()
                             .top_0()
@@ -1416,7 +1447,7 @@ impl Render for PlayerView {
                     );
                 }
             }
-            root = root.child(self.render_controls(time, duration, ui, window, cx));
+            root = root.child(controls.child(self.render_controls(time, duration, ui, window, cx)));
         }
         if let Some(m) = self.menu {
             root = root.child(self.render_menu(m, cx));
@@ -1912,6 +1943,54 @@ fn speed_text(speed: f64) -> String {
     format!("{}x", (speed * 100.0).round() / 100.0)
 }
 
+/// "+5" over the seek bar's handle (at `x` of `w` px, `up` px above the bar's foot)
+/// after a seek from the keyboard, None when it went nowhere.
+fn seek_bubble(by: f64, serial: u64, x: f32, w: f32, up: f32) -> Option<AnyElement> {
+    let seconds = by.round();
+    if seconds == 0.0 || w <= 0.0 {
+        return None;
+    }
+    const BOX: f32 = 72.0;
+    let label = format!("{}{}", if seconds > 0.0 { "+" } else { "\u{2212}" }, seconds.abs());
+    // it stays inside the bar's ends
+    let left = (x - BOX / 2.0).clamp(-BOX / 4.0, (w - BOX * 0.75).max(-BOX / 4.0));
+    let pill = div()
+        .px(px(9.))
+        .py(px(3.))
+        .rounded_full()
+        .bg(hsla(0., 0., 0., 0.72))
+        .border_1()
+        .border_color(hsla(0., 0., 1., 0.22))
+        .shadow_md()
+        .text_color(white())
+        .text_size(px(13.))
+        .line_height(px(16.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(label);
+    Some(
+        div()
+            .absolute()
+            .left(px(left))
+            .bottom(px(up))
+            .w(px(BOX))
+            .flex()
+            .justify_center()
+            // comes up once, then every further press gives it a small hop
+            .child(pill.with_animation(("seek-bubble", serial), Animation::new(Duration::from_millis(170)).with_easing(ease_out_quint()), |d, t| {
+                d.opacity(t).mt(px(8. * (1. - t))).mb(px(-8. * (1. - t)))
+            }))
+            .with_animation(
+                ("seek-bubble-hop", serial.wrapping_mul(100_000).wrapping_add(seconds.abs() as u64)),
+                Animation::new(Duration::from_millis(900)),
+                move |d, t| {
+                    let hop = (t * 6.0).min(1.0);
+                    d.bottom(px(up + 3. * (hop * std::f32::consts::PI).sin())).opacity(((1.0 - t) * 6.0).min(1.0))
+                },
+            )
+            .into_any_element(),
+    )
+}
+
 /// youtube.com's feedback over the video: the round "bezel" in the middle that
 /// grows and fades out (play, pause, mute, volume, speed), the box near the top
 /// with the volume or speed, the ripple at the side when seeking, and the "2x"
@@ -2062,7 +2141,7 @@ pub(crate) fn feedback_layers(feedback: Option<KeyboardFeedback>, serial: u64, b
 }
 
 impl PlayerView {
-    fn render_mini_controls(&self, show: bool, paused: bool, time: f64, duration: f64, radius: Pixels, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_mini_controls(&self, alpha: f32, paused: bool, time: f64, duration: f64, radius: Pixels, cx: &mut Context<Self>) -> impl IntoElement {
         let frac = if duration > 0.0 { (time / duration) as f32 } else { 0.0 };
         let pp = self.player.clone();
         let pp2 = self.player.clone();
@@ -2078,8 +2157,8 @@ impl PlayerView {
             .absolute()
             .inset_0()
             .rounded_t(radius)
-            .when(show, |d| {
-                d.bg(hsla(0., 0., 0., 0.4))
+            .when(alpha > 0., |d| {
+                d.child(div().absolute().inset_0().rounded_t(radius).opacity(alpha).bg(hsla(0., 0., 0., 0.4))
                     // volume: click = mute, mouse wheel anywhere on the player = louder/quieter
                     .child(
                         div().absolute().bottom_2().left_1().child(
@@ -2180,7 +2259,7 @@ impl PlayerView {
                                     }
                                 })),
                         ),
-                    )
+                    ))
             })
             .child({
                 // The strip is the mini player's seek bar: it is measured like the
@@ -2248,6 +2327,9 @@ impl PlayerView {
         let multi = spans.len() > 1;
         let base_h = if active { 5. } else { 3. };
         let sb_spans = visible_sb_spans(&segments, duration, sb_show, &sb_actions);
+        // the chosen look of the played part; the plain one is drawn below as before
+        let style = bar_style::current();
+        let mut styled = bar_style::played(style, bar_style::Bar { w: bar_w, h: base_h, frac, time, held: self.drag_seek.is_some(), accent });
         let mut bar = div()
             .id("seekbar")
             .relative()
@@ -2272,11 +2354,11 @@ impl PlayerView {
                     (right > left).then(|| div().absolute().top_0().left(relative(left)).h_full().w(relative(right - left)).bg(hsla(0., 0., 1., 0.4)))
                 }))
                 .when_some(hover, |d, hv| d.child(div().absolute().top_0().left_0().h_full().w(relative(local(hv))).bg(hsla(0., 0., 1., 0.5))))
-                .child(div().absolute().top_0().left_0().h_full().w(relative(local(frac))).bg(accent))
+                .when(styled.is_none(), |d| d.child(div().absolute().top_0().left_0().h_full().w(relative(local(frac))).bg(accent)))
                 // SponsorBlock segments sit above played progress with 0.7 opacity
                 // (matching the SponsorBlock extension) so passed segments stay visible
                 // while the played bar shows through underneath
-                .children(sb_spans.iter().filter_map(|s| {
+                .children(sb_spans.iter().filter(|_| styled.is_none()).filter_map(|s| {
                     let left = local(s.start);
                     let right = local(s.end);
                     (right > left).then(|| div().absolute().top_0().left(relative(left)).h_full().w(relative(right - left)).bg(sb_segment_bg(s.color)))
@@ -2291,6 +2373,15 @@ impl PlayerView {
                     .when(multi && i + 1 < spans.len(), |d| d.pr(px(2.)))
                     .child(seg),
             );
+        }
+        if let Some(styled) = &mut styled {
+            // it runs over the chapters, so their gaps and the sponsor segments are
+            // drawn again on top of it
+            let gaps = spans.iter().skip(1).map(|(a, _)| *a).filter(|a| *a < frac);
+            bar = bar
+                .children(styled.trail.drain(..))
+                .children(gaps.map(|a| div().absolute().top_0().h_full().left(relative(a)).ml(px(-2.)).w(px(2.)).bg(hsla(0., 0., 0., 0.55))))
+                .children(sb_spans.iter().map(|s| div().absolute().top_0().h_full().left(relative(s.start)).w(relative(s.end - s.start)).bg(sb_segment_bg(s.color))));
         }
         // A-B repeat: shade the looped section and mark each point
         if duration > 0.0 {
@@ -2325,17 +2416,26 @@ impl PlayerView {
         if show_heatmap {
             bar = bar.child(render_heatmap(&heatmap, duration, base_h));
         }
-        bar = bar.child(
-            div()
-                .absolute()
-                .top(px(base_h / 2. - 6.5))
-                .left(relative(frac))
-                .ml(px(-6.5))
-                .size(px(13.))
-                .rounded_full()
-                .bg(accent)
-                .when(!active, |d| d.invisible()),
-        );
+        match styled {
+            Some(styled) if bar_style::has_figure(style) => bar = bar.children(styled.figure),
+            _ => {
+                bar = bar.child(
+                    div()
+                        .absolute()
+                        .top(px(base_h / 2. - 6.5))
+                        .left(relative(frac))
+                        .ml(px(-6.5))
+                        .size(px(13.))
+                        .rounded_full()
+                        .bg(accent)
+                        .when(!active, |d| d.invisible()),
+                )
+            }
+        }
+        // how far the keyboard just seeked, over the place it went to
+        if let Some(KeyboardFeedback::Seek(by)) = pl.keyboard_feedback().filter(|_| hover.is_none() && duration > 0.0) {
+            bar = bar.children(seek_bubble(by, pl.feedback_serial(), bar_w * frac, bar_w, base_h / 2. + bar_style::reach(style).max(7.) + 7.));
+        }
 
         // hover preview: storyboard frame, chapter title, SponsorBlock category, time
         let preview = hover.zip(hover_t).map(|(h, t)| {

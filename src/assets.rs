@@ -32,6 +32,9 @@ impl AssetSource for Assets {
                 return Ok(Some(Cow::Owned(crate::ui::app_icon::logo_svg(accent).into_bytes())));
             }
         }
+        if let Some(name) = path.strip_prefix("bar/").and_then(|p| p.strip_suffix(".svg")) {
+            return Ok(crate::player::bar_style::drawing(name).map(Cow::Borrowed));
+        }
         if let Some((_, body)) = EXTRA.iter().find(|(p, _)| *p == path) {
             return Ok(Some(Cow::Owned(format!("{SVG_HEAD}{body}</svg>").into_bytes())));
         }

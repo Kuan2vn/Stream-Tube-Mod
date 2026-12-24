@@ -109,6 +109,7 @@ pub fn apply_theme(window: Option<&mut Window>, cx: &mut App) {
     };
     let p = Pal::new(dark, s.accent);
     cx.set_global(p);
+    cx.set_reduce_motion(!s.animations);
     let rem = rem_size_for_scale(s.ui_scale);
     gpui_kit::component::Theme::change(
         if dark { gpui_kit::component::ThemeMode::Dark } else { gpui_kit::component::ThemeMode::Light },

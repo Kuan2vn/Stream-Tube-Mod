@@ -36,7 +36,12 @@ Everything from upstream [Stream Tube v1.2.0](https://github.com/Avaneesh-Inamda
 - **Your tabs come back** the next time you start the app (*Settings → General → Reopen last session's tabs*; Incognito tabs are never saved). Videos in them load only when you open the tab.
 - **Sleep timer** in the player's settings menu: 15 minutes to 2 hours, or at the end of the video, with the sound fading out.
 - **Its own logo**: a red screen whose play button a stream runs through, in your accent colour, with separately drawn small sizes for the taskbar and notification area (`tools/accent_icons.py` makes every icon file).
-- **Light motion**: tabs grow in, menus and suggestions fade in, thumbnails appear softly. Nothing keeps animating while idle.
+- **Clicking anywhere in a long video plays sooner**: a segment is handed to the player while it still downloads, one at a time instead of two at once, and resting the pointer on the progress bar fetches the start of that place ahead (at most 384 KB per track).
+- **A slimmer sidebar you can drag** wider, narrower or down to icons; double-click its edge for the normal width.
+- **"+5 / −5" over the progress bar** when you seek with the keyboard, adding up as you press again.
+- **Progress bar styles** (*Settings → Player*): classic, rainbow, rainbow cat, pop cat, rocket, rubber duck, a dachshund that grows as the video plays, or your own picture or GIF. The figures are drawn for this app and move with the video's clock, so they need no redraws of their own.
+- **Settings sorted by what you want to do**: small groups with headings, the section list stays in place while you scroll, and the search also understands Vietnamese typed without accents and the English names.
+- **Light motion**: tabs grow in, menus and suggestions fade in, thumbnails appear softly, the player's controls, the sidebar and settings fade instead of popping. Nothing keeps animating while idle, and *Settings → Appearance → Animations* turns it all off.
 
 ### 1. Personalized Web "Up next", Playlists & YouTube Mixes + Web-Faithful Order
 - Shows **Playlists and YouTube Mixes (`RD...`)** directly in the Home feed (both TV OAuth and connected Web session clients), instead of filtering Home down to single videos only.
@@ -62,7 +67,7 @@ Everything from upstream [Stream Tube v1.2.0](https://github.com/Avaneesh-Inamda
 
 ### 5. Crisp Native HiDPI Captions with Full Styling
 - Subtitles are rendered **natively by GPUI / DirectWrite at full monitor DPI** (fed via libmpv's `sub-text` property with `sub-visibility=no`), eliminating the blurry / low-resolution scaling that happens when subtitles are burned into libmpv's software video buffer.
-- Combines upstream's smooth **Font size** & **3-place alignment** (*Left / Center / Right*) sliders with full, **independent** caption styling in both *Settings → Player* (live preview) and *Subtitles/CC → Options*:
+- Combines upstream's smooth **Font size** & **3-place alignment** (*Left / Center / Right*) sliders with full, **independent** caption styling in both *Settings → Captions* (live preview) and *Subtitles/CC → Options*:
   - Font family (presets or any installed OS font), size, alignment, color, opacity
   - **Bold** & **Italic** toggles
   - **Background box** toggle, color, and opacity

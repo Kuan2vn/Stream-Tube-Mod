@@ -65,7 +65,18 @@ pub struct UiState {
 }
 impl Global for UiState {}
 
-const COLLAPSED_SIDEBAR_WIDTH: f32 = 88.0;
+const COLLAPSED_SIDEBAR_WIDTH: f32 = 78.0;
+/// The full menu's width in rem: what it starts with, and how far its edge can be
+/// dragged. Dragged clearly narrower than the least, it becomes the rail.
+const SIDEBAR_WIDTH: f32 = 13.5;
+const SIDEBAR_WIDTHS: std::ops::RangeInclusive<f32> = 11.0..=22.0;
+
+/// Where a drag to `rem` leaves the menu: its width, or None for the rail.
+fn sidebar_width_at(rem: f32) -> Option<f32> {
+    let (least, most) = (*SIDEBAR_WIDTHS.start(), *SIDEBAR_WIDTHS.end());
+    // steps of an eighth: the page beside it lays itself out anew for each
+    (rem >= least - 2.5).then(|| (rem.clamp(least, most) * 8.0).round() / 8.0)
+}
 /// youtube.com's menu breakpoints: narrower than the first, the menu shrinks to the rail;
 /// narrower than the second it is hidden. Either way the menu button then slides the
 /// full menu over the page, as it does on watch pages.
@@ -1383,6 +1394,144 @@ mod shots {
             Ok(())
         });
     }
+
+    /// What the motion costs: CPU time (of one core) and private memory of this process
+    /// in a few states, with animations and without.
+    #[::core::prelude::v1::test]
+    #[ignore = "starts a native window, needs the network"]
+    fn cost_of_motion() {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> isize;
+            fn GetProcessTimes(p: isize, a: *mut u64, b: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
+            fn K32GetProcessMemoryInfo(p: isize, m: *mut [usize; 10], size: u32) -> i32;
+        }
+        let cpu = || unsafe {
+            let (mut a, mut b, mut k, mut u) = (0, 0, 0, 0);
+            GetProcessTimes(GetCurrentProcess(), &mut a, &mut b, &mut k, &mut u);
+            (k + u) as f64 / 1e4 // ms
+        };
+        let memory = || unsafe {
+            let mut m = [0usize; 10];
+            K32GetProcessMemoryInfo(GetCurrentProcess(), &mut m, size_of::<[usize; 10]>() as u32);
+            m[9] as f64 / 1048576.0
+        };
+        run_app(size(px(1600.), px(900.)), |s| {
+            s.default_quality = 1080;
+            s.restore_tabs = false;
+        }, async move |window, app, cx| {
+            let wait = async |ms: u64, cx: &mut AsyncApp| cx.background_executor().timer(Duration::from_millis(ms)).await;
+            let secs: u64 = std::env::var("COST_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
+            let go = |r: Route, cx: &mut AsyncApp| { let _ = window.update(cx, |_, w, cx| app.update(cx, |app, cx| app.go(r, w, cx))); };
+            // `controls`: 0 hidden, 1 kept on screen, 2 coming and going every 0.75 s
+            let measure = async |name: &str, controls: u8, cx: &mut AsyncApp| {
+                wait(600, cx).await;
+                let (from, at) = (cpu(), std::time::Instant::now());
+                for i in 0..secs * 4 {
+                    if controls == 1 || controls == 2 && i % 6 == 0 {
+                        // a seek by nothing brings the controls for 0.9 s, without a bubble
+                        cx.update(|cx| crate::player::controller::player(cx).update(cx, |p, cx| p.show_keyboard_feedback(crate::player::controller::KeyboardFeedback::Seek(0.), cx)));
+                    }
+                    wait(250, cx).await;
+                }
+                let took = at.elapsed().as_secs_f64();
+                println!("COST {name:<34} {:5.1} % of a core  {:6.0} MB", (cpu() - from) / took / 10.0, memory());
+            };
+            go(Route::Settings, cx);
+            wait(9000, cx).await;
+            measure("settings page, still", 0, cx).await;
+            if std::env::var_os("COST_IDLE_ONLY").is_some() { return Ok(()); }
+            go(Route::Watch { id: "aqz-KE-bpKQ".into(), playlist: None, start: Some(60.) }, cx);
+            wait(9000, cx).await;
+            for (motion, name) in [(false, "without"), (true, "with")] {
+                cx.update(|cx| cx.set_reduce_motion(!motion));
+                measure(&format!("{name}: video alone"), 0, cx).await;
+                measure(&format!("{name}: controls come and go"), 2, cx).await;
+            }
+            for key in ["classic", "rainbow", "rainbow-cat", "pop-cat", "rocket", "duck", "dachshund", "classic"] {
+                cx.update(|_| store::update_settings(|s| s.progress_style = key.into()));
+                measure(&format!("controls on, {key}"), 1, cx).await;
+            }
+            Ok(())
+        });
+    }
+
+    /// The settings' sections, the progress bar styles with a seek's "+5", and the
+    /// sidebar dragged wider, narrower and to the rail.
+    #[::core::prelude::v1::test]
+    #[ignore = "starts a native window, needs the network"]
+    fn settings_and_bars() {
+        let light = std::env::var_os("SHOTS_LIGHT").is_some();
+        let w: f32 = std::env::var("SHOTS_W").ok().and_then(|v| v.parse().ok()).unwrap_or(1600.);
+        let part = std::env::var("SHOTS_PART").unwrap_or_default();
+        run_app(size(px(w), px(900.)), |s| {
+            s.default_quality = 720;
+            s.theme = if light { "light" } else { "dark" }.into();
+            s.ui_scale = 1.25;
+            s.restore_tabs = false;
+            s.app_language = serde_json::from_str(&format!("\"{}\"", std::env::var("SHOTS_LANG").unwrap_or_else(|_| "vi".into()))).unwrap();
+        }, async move |window, app, cx| {
+            let wait = async |ms: u64, cx: &mut AsyncApp| cx.background_executor().timer(Duration::from_millis(ms)).await;
+            let shot = |name: &str, cx: &mut AsyncApp| { let _ = window.update(cx, |_, w, _| save(w, name)); };
+            let hwnd = window.update(cx, |_, win, cx| { crate::ui::apply_theme(Some(win), cx); hwnd(win) })?;
+            resize(hwnd, w as i32, 900);
+            if part != "bars" {
+                window.update(cx, |_, w, cx| app.update(cx, |app, cx| app.go(Route::Settings, w, cx)))?;
+                wait(1500, cx).await;
+                let page = cx.update(|cx| app.read(cx).page.clone().downcast::<crate::ui::pages::settings::SettingsPage>().unwrap());
+                for (name, search) in [
+                    ("General", ""), ("Appearance", ""), ("Player", ""), ("Playback", ""), ("Mini player & background", ""), ("Captions", ""), ("Shorts", ""),
+                    ("SponsorBlock & DeArrow", ""), ("Content filters", ""), ("Privacy & data", ""), ("General", "phu de"), ("General", "tab"),
+                ] {
+                    window.update(cx, |_, w, cx| page.update(cx, |p, cx| p.show_section(name, search, w, cx)))?;
+                    wait(450, cx).await;
+                    shot(&format!("set-{}{search}", name.split(' ').next().unwrap()), cx);
+                }
+                // the sidebar's edge
+                let mouse = |event: fn(Point<Pixels>) -> PlatformInput, x: f32, cx: &mut AsyncApp| { let _ = window.update(cx, |_, w, cx| { w.dispatch_event(event(point(px(x), px(400.))), cx); }); };
+                let down = |position| PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position, click_count: 1, ..Default::default() });
+                let to = |position| PlatformInput::MouseMove(MouseMoveEvent { position, pressed_button: Some(MouseButton::Left), ..Default::default() });
+                let up = |position| PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position, click_count: 1, ..Default::default() });
+                let width = |cx: &mut AsyncApp| cx.update(|cx| (cx.global::<UiState>().sidebar_open, app.read(cx).sidebar_width));
+                if window.update(cx, |_, w, _| w.viewport_size().width >= px(RAIL_BELOW))? {
+                    let rem = window.update(cx, |_, w, _| f32::from(w.rem_size()))?;
+                    let edge = width(cx).1 * rem - 3.;
+                    for (name, x) in [("wide", 18. * rem), ("narrowest", 10. * rem), ("rail", 3. * rem), ("back", 14. * rem)] {
+                        mouse(down, if width(cx).0 { width(cx).1 * rem - 3. } else { COLLAPSED_SIDEBAR_WIDTH - 3. }, cx);
+                        wait(60, cx).await;
+                        mouse(to, x, cx);
+                        wait(200, cx).await;
+                        shot(&format!("side-{name}"), cx);
+                        mouse(up, x, cx);
+                        wait(60, cx).await;
+                        println!("SIDEBAR {name}: {:?}", width(cx));
+                    }
+                    anyhow::ensure!(width(cx).0 && (width(cx).1 * rem - 14. * rem).abs() < rem, "dragged back to {:?} from {edge}", width(cx));
+                    anyhow::ensure!(store::kv_get("sidebar_width").is_some(), "the width was not kept");
+                }
+            }
+            if part != "settings" {
+                window.update(cx, |_, w, cx| app.update(cx, |app, cx| app.go(Route::Watch { id: "aqz-KE-bpKQ".into(), playlist: None, start: Some(240.) }, w, cx)))?;
+                wait(8000, cx).await;
+                for (i, (key, ..)) in crate::player::bar_style::STYLES.iter().enumerate() {
+                    if *key == "custom" {
+                        let own = std::path::PathBuf::from(std::env::var("SHOTS_DIR").unwrap()).join("own.gif");
+                        std::fs::write(&own, crate::player::bar_style::tests::gif(4, 120, 120))?;
+                        anyhow::ensure!(crate::player::bar_style::set_custom(&own).is_some(), "the GIF was not taken");
+                    }
+                    cx.update(|cx| {
+                        store::update_settings(|s| s.progress_style = key.to_string());
+                        let player = crate::player::controller::player(cx);
+                        player.update(cx, |p, cx| { p.seek_by_with_feedback(if i % 2 == 0 { 5. } else { -5. }, cx); p.seek_by_with_feedback(if i % 2 == 0 { 5. } else { -5. }, cx); });
+                    });
+                    wait(500, cx).await;
+                    shot(&format!("bar-{key}"), cx);
+                    wait(700, cx).await;
+                }
+            }
+            Ok(())
+        });
+    }
 }
 
 #[cfg(all(test, windows))]
@@ -1708,7 +1857,7 @@ mod watch_page_live {
                     let page = app.read(cx).page.clone().downcast::<crate::ui::pages::watch::WatchPage>().ok()?;
                     page.read(cx).chat_layout()
                 });
-                let Some((bounds, max, n, offset)) = layout else { continue };
+                let Some((bounds, max, n, _offset)) = layout else { continue };
                 // wait for a scrollable amount of messages and a laid-out frame
                 if n < 25 || bounds.size.height <= px(0.) {
                     eprintln!("waiting: {n} messages, list {:?}, can scroll {:?}", bounds.size, max);
@@ -1885,6 +2034,10 @@ pub struct AppView {
     /// Mini player placement: distance from the window's right and bottom edges, and width
     mini_geom: (f32, f32, f32),
     mini_drag: Option<MiniDrag>,
+    /// the full menu's width in rem, and while its edge is dragged where the pointer
+    /// holds it (px from the edge)
+    sidebar_width: f32,
+    sidebar_drag: Option<f32>,
     /// the last press on the mini player's title moved it (so its click doesn't open the video)
     mini_dragged: bool,
     /// the user asked for the mini player explicitly; automatic navigation must
@@ -2343,6 +2496,8 @@ impl AppView {
             music_bar,
             mini_geom: load_mini_geom(),
             mini_drag: None,
+            sidebar_width: store::kv_get("sidebar_width").and_then(|s| s.parse().ok()).and_then(sidebar_width_at).unwrap_or(SIDEBAR_WIDTH),
+            sidebar_drag: None,
             mini_dragged: false,
             explicit_miniplayer: false,
             main_view,
@@ -4947,7 +5102,7 @@ impl AppView {
                 .flex()
                 .flex_none()
                 .items_center()
-                .gap_5()
+                .gap_4()
                 .px_3()
                 .h(rems(2.375))
                 .rounded_lg()
@@ -4985,7 +5140,7 @@ impl AppView {
             .flex()
             .flex_col()
             .flex_none()
-            .w(rems(16.))
+            .w(rems(self.sidebar_width))
             .h_full()
             .px_2()
             .pt_1()
@@ -5105,6 +5260,118 @@ impl AppView {
         col.into_any_element()
     }
 
+    /// The sidebar with its right edge to drag: wider, narrower, or (far enough) the
+    /// rail and back. A double click gives the normal width again.
+    fn render_sized_sidebar(&mut self, full: bool, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        // the menu and the rail fade in for each other; the page takes its new width
+        // at once, laying it out for every step in between would cost too much
+        let sidebar = div()
+            .h_full()
+            .flex()
+            .flex_none()
+            .child(self.render_sidebar(full, cx))
+            .with_animation(("sidebar-in", full as usize), Animation::new(std::time::Duration::from_millis(160)).with_easing(ease_out_quint()), |d, t| {
+                d.opacity(0.25 + 0.75 * t)
+            });
+        // a window too narrow for the full menu always shows the rail
+        if window.viewport_size().width < px(RAIL_BELOW) {
+            return sidebar.into_any_element();
+        }
+        let accent = pal(cx).accent;
+        let dragging = self.sidebar_drag.is_some();
+        div()
+            .relative()
+            .flex()
+            .flex_none()
+            .h_full()
+            .child(sidebar)
+            .child(
+                div()
+                    .id("sidebar-edge")
+                    .group("sidebar-edge")
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .right_0()
+                    .w(px(7.))
+                    .flex()
+                    .justify_end()
+                    .cursor(CursorStyle::ResizeLeftRight)
+                    .tooltip(|window, cx| component::tooltip::Tooltip::new(t("Drag to resize, double-click to reset")).build(window, cx))
+                    .child(
+                        div()
+                            .w(px(2.))
+                            .h_full()
+                            .rounded_full()
+                            .when(dragging, |d| d.bg(accent))
+                            .when(!dragging, |d| d.group_hover("sidebar-edge", move |s| s.bg(accent.opacity(0.7)))),
+                    )
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        if ev.click_count == 2 {
+                            this.sidebar_drag = None;
+                            this.set_sidebar(Some(SIDEBAR_WIDTH), cx);
+                            this.save_sidebar(cx);
+                            return;
+                        }
+                        let edge = if full { window.rem_size() * this.sidebar_width } else { px(COLLAPSED_SIDEBAR_WIDTH) };
+                        this.sidebar_drag = Some((ev.position.x - edge).into());
+                        cx.notify();
+                    })),
+            )
+            .into_any_element()
+    }
+
+    /// While the menu's edge is dragged: takes the pointer everywhere in the window.
+    fn render_sidebar_drag(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        self.sidebar_drag?;
+        let end = |this: &mut Self, cx: &mut Context<Self>| {
+            this.sidebar_drag = None;
+            this.save_sidebar(cx);
+            cx.notify();
+        };
+        Some(
+            deferred(
+                div()
+                    .id("sidebar-drag")
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .cursor(CursorStyle::ResizeLeftRight)
+                    .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, window, cx| {
+                        let Some(held) = this.sidebar_drag else { return };
+                        if ev.pressed_button != Some(MouseButton::Left) {
+                            end(this, cx);
+                            return;
+                        }
+                        let x: f32 = ev.position.x.into();
+                        this.set_sidebar(sidebar_width_at((x - held) / f32::from(window.rem_size())), cx);
+                    }))
+                    .on_mouse_up(MouseButton::Left, cx.listener(move |this, _, _, cx| end(this, cx)))
+                    .on_mouse_up_out(MouseButton::Left, cx.listener(move |this, _, _, cx| end(this, cx))),
+            )
+            .with_priority(2)
+            .into_any_element(),
+        )
+    }
+
+    /// The menu this wide, or the rail.
+    fn set_sidebar(&mut self, width: Option<f32>, cx: &mut Context<Self>) {
+        if cx.global::<UiState>().sidebar_open != width.is_some() {
+            cx.global_mut::<UiState>().sidebar_open = width.is_some();
+            cx.notify();
+        }
+        if let Some(width) = width.filter(|w| *w != self.sidebar_width) {
+            self.sidebar_width = width;
+            cx.notify();
+        }
+    }
+
+    fn save_sidebar(&self, cx: &App) {
+        store::kv_set("sidebar_open", &cx.global::<UiState>().sidebar_open.to_string());
+        store::kv_set("sidebar_width", &self.sidebar_width.to_string());
+    }
+
     /// The sidebar as a slide-over (watch pages and narrow windows).
     fn render_drawer(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.drawer_open || !self.menu_is_drawer(window) {
@@ -5112,6 +5379,7 @@ impl AppView {
         }
         let p = pal(cx);
         let side = self.render_sidebar(true, cx);
+        let width = window.rem_size() * self.sidebar_width;
         Some(
             div()
                 .absolute()
@@ -5152,7 +5420,7 @@ impl AppView {
                         .with_animation(
                             "drawer-slide-in",
                             Animation::new(std::time::Duration::from_millis(220)).with_easing(ease_out_quint()),
-                            |d, t| d.left(px(-250. * (1. - t))),
+                            move |d, t| d.left(width * (t - 1.)),
                         ),
                 )
                 .into_any_element(),
@@ -6014,7 +6282,7 @@ impl Render for AppView {
                 // on watch pages and very narrow windows the menu is only the drawer (like YouTube)
                 None
             } else {
-                Some(self.render_sidebar(ui.sidebar_open && vp.width >= px(RAIL_BELOW), cx))
+                Some(self.render_sized_sidebar(ui.sidebar_open && vp.width >= px(RAIL_BELOW), window, cx))
             };
             let incognito_banner = crate::incognito::active().then(|| {
                 div()
@@ -6065,7 +6333,7 @@ impl Render for AppView {
                 let aspect = mini_aspect(player(cx).read(cx).video_size);
                 self.mini_geom = clamp_mini(self.mini_geom, vp.width.into(), vp.height.into(), aspect);
             }
-            root = root.children(self.render_mini_player(cx)).children(self.render_mini_drag(cx));
+            root = root.children(self.render_mini_player(cx)).children(self.render_mini_drag(cx)).children(self.render_sidebar_drag(cx));
             // deferred: drawn above the player, which `Shell` draws over this view
             root = root.children(self.render_drawer(window, cx).map(deferred));
         }
@@ -6475,7 +6743,16 @@ fn clamp_mini((right, bottom, w): (f32, f32, f32), vw: f32, vh: f32, aspect: f32
 
 #[cfg(test)]
 mod mini_resize_tests {
-    use super::{MINI_INFO_H, MiniResizeEdge, apply_mini_drag, mini_aspect};
+    use super::{MINI_INFO_H, MiniResizeEdge, apply_mini_drag, mini_aspect, sidebar_width_at};
+
+    #[::core::prelude::v1::test]
+    fn the_menu_stays_in_its_widths_and_ends_as_the_rail() {
+        assert_eq!(sidebar_width_at(14.06), Some(14.0));
+        assert_eq!(sidebar_width_at(50.0), Some(22.0));
+        assert_eq!(sidebar_width_at(9.5), Some(11.0), "a bit narrower than it can be");
+        assert_eq!(sidebar_width_at(5.0), None);
+        assert_eq!(sidebar_width_at(-3.0), None);
+    }
 
     #[test]
     fn top_left_keeps_right_and_bottom_anchored() {

@@ -192,6 +192,35 @@ fn animated(bytes: &[u8]) -> Option<smallvec::SmallVec<[image::Frame; 1]>> {
     )
 }
 
+/// The frames of a picture (animated or not) at most `height` px tall, as images of
+/// their own with their durations in ms: the caller decides which one to show.
+pub(crate) fn small_frames(bytes: &[u8], height: u32) -> Option<Vec<(Arc<RenderImage>, u32)>> {
+    let frames = match animated(bytes) {
+        Some(frames) => frames.into_vec(),
+        None => {
+            let mut still = image::load_from_memory(bytes).ok()?.into_rgba8();
+            for px in still.chunks_exact_mut(4) {
+                px.swap(0, 2);
+            }
+            vec![image::Frame::new(still)]
+        }
+    };
+    let small = frames.into_iter().map(|f| {
+        let (n, d) = f.delay().numer_denom_ms();
+        let buf = f.into_buffer();
+        let (w, h) = buf.dimensions();
+        // very wide ones would cover the bar
+        let k = (height as f32 / h.max(1) as f32).min(height as f32 * 3.0 / w.max(1) as f32).min(1.0);
+        let buf = if k < 1.0 {
+            image::imageops::resize(&buf, ((w as f32 * k) as u32).max(1), ((h as f32 * k) as u32).max(1), image::imageops::FilterType::Triangle)
+        } else {
+            buf
+        };
+        (Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(buf)])), (n / d.max(1)).max(20))
+    });
+    Some(small.collect::<Vec<_>>()).filter(|f| !f.is_empty())
+}
+
 /// Decoded images above this are freed, least recently shown first.
 const BUDGET_BYTES: usize = 48 * 1024 * 1024;
 

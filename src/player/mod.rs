@@ -1,4 +1,5 @@
 pub mod aspect;
+pub(crate) mod bar_style;
 pub mod controller;
 pub mod mpv;
 pub mod view;
