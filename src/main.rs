@@ -13,7 +13,7 @@ mod links;
 mod locale;
 #[cfg(windows)]
 mod media_controls;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod media_session;
 #[cfg(target_os = "linux")]
 mod mpris;
@@ -21,6 +21,7 @@ mod perf;
 mod player;
 mod recommend;
 mod store;
+mod taskbar_progress;
 #[cfg(windows)]
 mod tray;
 mod ui;
@@ -128,6 +129,9 @@ fn main() {
     let _ = std::thread::Builder::new().name("cache-cleanup".into()).spawn(|| {
         store::cleanup_stale_caches();
     });
+    if store::settings_snapshot().start_with_windows {
+        store::sync_autostart();
+    }
     perf::mark("store");
     display::choose();
     perf::mark("display");
@@ -179,6 +183,7 @@ fn main() {
                 media_controls::init(window, cx);
                 #[cfg(target_os = "linux")]
                 mpris::init(cx);
+                taskbar_progress::init(window, cx);
                 let app = cx.new(|cx| ui::app::AppView::new(window, cx));
                 cx.new(|_| ui::app::Shell::new(app))
             })

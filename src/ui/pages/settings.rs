@@ -215,6 +215,9 @@ impl SettingsPage {
 
 /// Applies a changed setting to the running app (theme, palette, current playback).
 fn after_change(id: &str, window: &mut Window, cx: &mut App) {
+    if id == "autostart" {
+        store::sync_autostart();
+    }
     if id == "app-language" {
         crate::i18n::apply_component_locale();
         window.set_window_title(&format!("{} - Stream Tube", t("Settings")));
@@ -1124,6 +1127,12 @@ impl SettingsPage {
                 switch("minimize-to-tray", s.minimize_to_tray, |s, v| s.minimize_to_tray = v, cx),
                 cx,
             )))
+            .when(cfg!(windows), |card| card.child(row(
+                "Start with Windows",
+                "Open Stream Tube in the notification area when you sign in to Windows",
+                switch("autostart", s.start_with_windows, |s, v| s.start_with_windows = v, cx),
+                cx,
+            )))
             .child(row("Density", "", self.choice("density", &[("compact".to_string(), "Compact"), ("default".to_string(), "Default"), ("comfortable".to_string(), "Comfortable")], s.density.clone(), |s, v| s.density = v, cx), cx))
             .child(row("Thumbnail corners", "", self.choice("radius", &[(0.0f32, "Square"), (6.0, "Small"), (12.0, "Rounded"), (18.0, "Large")], s.thumb_radius, |s, v| s.thumb_radius = v, cx), cx))
             .child(row("Up next thumbnail size", "", self.choice("up-next-thumbnail-size", store::UP_NEXT_THUMBNAIL_SIZES, s.up_next_thumbnail_width, |s, v| s.up_next_thumbnail_width = v, cx), cx))
@@ -1148,6 +1157,12 @@ impl SettingsPage {
                 "Full-height theater mode",
                 "Fit the video in the space below the top bar and tabs.",
                 switch("theater-full-height", s.theater_full_height, |s, v| s.theater_full_height = v, cx),
+                cx,
+            ))
+            .child(row(
+                "Mini player while scrolling",
+                "Show the mini player when you scroll past the video on the watch page",
+                switch("scroll-mini-player", s.scroll_mini_player, |s, v| s.scroll_mini_player = v, cx),
                 cx,
             ))
             .child(row(
@@ -1180,7 +1195,15 @@ impl SettingsPage {
             .child(row("Remember speed across videos", "", switch("rspeed", s.remember_speed, |s, v| s.remember_speed = v, cx), cx))
             .child(row("Remember speed per channel", "", switch("rsp", s.remember_speed_per_channel, |s, v| s.remember_speed_per_channel = v, cx), cx))
             .child(row("Autoplay next video", "", switch("autoplay", s.autoplay_next, |s, v| s.autoplay_next = v, cx), cx))
+            .child(row("Speed button on the player", "Shows the speed on the player bar; scroll over it to change, click for normal", switch("speed-btn", s.speed_button, |s, v| s.speed_button = v, cx), cx))
+            .child(row("Picture button on the player", "Brightness and tint, with preset effects", switch("picture-btn", s.picture_button, |s, v| s.picture_button = v, cx), cx))
             .child(row("Resume where you left off", "", switch("resume", s.resume_playback, |s, v| s.resume_playback = v, cx), cx))
+            .child(row(
+                "Read further ahead",
+                "Buffer about 20 minutes of the video instead of 40 seconds, so it keeps playing through a slow connection. Uses more memory; applies from the next video",
+                switch("read-ahead", s.read_ahead, |s, v| s.read_ahead = v, cx),
+                cx,
+            ))
             .child(row("Loop videos by default", "", switch("loop", s.loop_video, |s, v| s.loop_video = v, cx), cx))
             .child(row("Audio only mode", "", switch("ao", s.audio_only, |s, v| s.audio_only = v, cx), cx))
             .child(row(
@@ -1195,7 +1218,22 @@ impl SettingsPage {
                 switch("yt-pl-only", s.only_youtube_playlists_in_save, |s, v| s.only_youtube_playlists_in_save = v, cx),
                 cx,
             ))
-            .child(row("Hardware decoding", "Takes effect after restart", switch("hw", s.hwdec, |s, v| s.hwdec = v, cx), cx))
+            .child(row(
+                "Hardware decoding",
+                "Takes effect after restart. Direct may avoid a decoder copy, but frames still reach the CPU for rendering",
+                self.choice(
+                    "hwdec",
+                    &[
+                        ("auto".to_string(), "Auto (direct)"),
+                        ("auto-copy".to_string(), "Auto (copy)"),
+                        ("no".to_string(), "Off"),
+                    ],
+                    s.hwdec.clone(),
+                    |s, v| s.hwdec = v,
+                    cx,
+                ),
+                cx,
+            ))
             .child(row(
                 "Full-resolution rendering",
                 "Render video at its native size, up to 4K, instead of downscaling it to the player. Sharper, but uses more CPU and GPU",

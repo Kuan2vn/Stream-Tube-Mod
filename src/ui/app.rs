@@ -269,6 +269,9 @@ pub(crate) fn return_to_player_tab(route: Route, player: &Entity<Player>, window
         _ => None,
     };
     app.update(cx, |a, cx| {
+        if a.scroll_to_player(cx) {
+            return;
+        }
         let owns = |t: &Tab| t.player.as_ref() == Some(player) || video.as_ref().is_some_and(|v| matches!(&t.route, Route::Watch { id, .. } if id == v));
         let current_owns = a.tabs.get(a.active_tab).and_then(|t| t.player.as_ref()) == Some(player)
             || video.as_ref().is_some_and(|v| matches!(&a.route, Route::Watch { id, .. } if id == v));
@@ -1131,6 +1134,47 @@ mod watch_page_live {
         expand_from_another_tab(true);
     }
 
+    #[::core::prelude::v1::test]
+    #[ignore = "starts a native window and plays a public YouTube video"]
+    fn scrolling_past_the_video_shows_the_mini_player() {
+        use crate::ui::slot::{MiniSlot, dismiss_scroll_mini, scroll_mini};
+        run_app(size(px(1280.), px(800.)), |s| { s.auto_pip = false; s.scroll_mini_player = true; }, async move |window, app, cx| {
+            window.update(cx, |_, w, cx| app.update(cx, |app, cx| app.go(Route::Watch { id: "dQw4w9WgXcQ".into(), playlist: None, start: Some(5.) }, w, cx)))?;
+            let p = cx.update(|cx| player(cx));
+            for _ in 0..100 {
+                cx.background_executor().timer(Duration::from_millis(150)).await;
+                if cx.update(|cx| p.read(cx).time > 5.5) { break; }
+            }
+            cx.background_executor().timer(Duration::from_secs(5)).await;
+            let scroll = async |y: f32, cx: &mut AsyncApp| {
+                cx.update(|cx| {
+                    let page = app.read(cx).page.clone().downcast::<crate::ui::pages::watch::WatchPage>().unwrap();
+                    page.update(cx, |page, cx| { page.scroll_to(px(-y)); cx.notify(); });
+                });
+                cx.background_executor().timer(Duration::from_millis(600)).await;
+                cx.update(|cx| scroll_mini(cx))
+            };
+            anyhow::ensure!(!scroll(0., cx).await, "shown at the top");
+            anyhow::ensure!(!scroll(100., cx).await, "shown while the video is still partly visible");
+            anyhow::ensure!(scroll(900., cx).await, "not shown after scrolling past the video");
+            anyhow::ensure!(cx.update(|cx| cx.global::<MiniSlot>().0.get()).is_some(), "the mini player was not drawn");
+            // expand: scrolls back up instead of reloading the page
+            window.update(cx, |_, w, cx| super::return_to_player_tab(Route::Watch { id: "dQw4w9WgXcQ".into(), playlist: None, start: None }, &p, w, cx))?;
+            cx.background_executor().timer(Duration::from_millis(600)).await;
+            anyhow::ensure!(!cx.update(|cx| scroll_mini(cx)), "expand did not scroll back to the video");
+            // close: hidden, still playing, back after the video has been seen again
+            anyhow::ensure!(scroll(900., cx).await, "not shown the second time");
+            anyhow::ensure!(cx.update(|cx| dismiss_scroll_mini(cx)), "close did nothing");
+            anyhow::ensure!(!scroll(950., cx).await, "came back while still scrolled down");
+            anyhow::ensure!(cx.update(|cx| !p.read(cx).paused && p.read(cx).video.is_some()), "closing stopped the video");
+            anyhow::ensure!(!scroll(0., cx).await);
+            anyhow::ensure!(scroll(900., cx).await, "did not come back after closing");
+            cx.update(|_| store::update_settings(|s| s.scroll_mini_player = false));
+            anyhow::ensure!(!scroll(950., cx).await, "shown with the setting off");
+            Ok(())
+        });
+    }
+
     fn history_count() -> i64 {
         store::db().lock().query_row("SELECT COUNT(*) FROM history", [], |r| r.get(0)).unwrap_or(-1)
     }
@@ -1420,6 +1464,7 @@ impl Render for Shell {
             Route::Shorts(_) => true,
             _ => false,
         };
+        let has_slot = has_slot && !crate::ui::slot::scroll_mini(cx);
         let clip = cx.global::<crate::ui::slot::PageClip>().0.clone();
         let main = has_slot.then(|| crate::ui::pip::main_surface(&a.main_view, cx).clip(clip.clone()));
         // only over a thumbnail drawn on this page (the slot is cleared when a
@@ -1583,6 +1628,19 @@ impl AppView {
         }
         p.update(cx, |p, cx| p.stop(cx));
         self.explicit_miniplayer = false;
+    }
+
+    /// From the scroll mini player, "back to the video" is just a scroll up.
+    fn scroll_to_player(&mut self, cx: &mut Context<Self>) -> bool {
+        if !crate::ui::slot::scroll_mini(cx) {
+            return false;
+        }
+        let Ok(page) = self.page.clone().downcast::<super::pages::watch::WatchPage>() else { return false };
+        page.update(cx, |page, cx| {
+            page.scroll_to(px(0.));
+            cx.notify();
+        });
+        true
     }
 
     fn mini_video(player: &Player) -> Option<&VideoItem> {
@@ -1838,6 +1896,13 @@ impl AppView {
         }).detach();
         crate::perf::mark("start page");
         crate::updater::check_on_startup(cx);
+        #[cfg(windows)]
+        if store::started_by_autostart() {
+            // started at sign-in: go straight to the notification area
+            window.on_next_frame(|window, _| {
+                window.on_next_frame(|window, _| { crate::tray::hide_now(window); });
+            });
+        }
         if let Route::Search(q) = &start {
             let q = q.clone();
             search.update(cx, |st, cx| st.set_value(q, window, cx));
@@ -3117,6 +3182,10 @@ impl AppView {
                 self.remember_tab_video(&id, cx);
             }
             self.forward.push((cur_r, cur_p));
+            // back on History after watching: bring YouTube's list up to date
+            if self.route == Route::History {
+                super::history::refresh_current(cx, true);
+            }
             if cx.global::<UiState>().fullscreen && !matches!(self.route, Route::Watch { .. } | Route::Shorts(_)) {
                 toggle_fullscreen(window, cx);
             }
@@ -3933,9 +4002,15 @@ impl AppView {
                             .when(!can_forward, |d| d.opacity(0.35))
                             .on_click(cx.listener(|this, _, window, cx| this.forward(window, cx))),
                     )
+                    .when(roomy, |d| d.child(icon_button("refresh", "rotate-cw", cx).on_click(cx.listener(|this, _, window, cx| this.refresh(window, cx)))))
+                    // like a browser's home button, after reload: back to the home page
+                    .child(
+                        icon_button("home", "house", cx)
+                            .tooltip(|window, cx| component::tooltip::Tooltip::new(t("Home")).build(window, cx))
+                            .on_click(|_, window, cx| navigate(Route::Home, window, cx)),
+                    )
                     .when(roomy, |d| {
-                        d.child(icon_button("refresh", "rotate-cw", cx).on_click(cx.listener(|this, _, window, cx| this.refresh(window, cx))))
-                            .child(
+                        d.child(
                                 icon_button("new-tab", "plus", cx)
                                     .on_click(cx.listener(|this, _, window, cx| this.new_tab(Route::Home, true, window, cx))),
                             )
@@ -4517,7 +4592,7 @@ impl AppView {
         let p = pal(cx);
         let pl = player(cx);
         let video = Self::mini_video(pl.read(cx))?.clone();
-        if matches!(self.route, Route::Watch { .. } | Route::Shorts(_)) {
+        if matches!(self.route, Route::Watch { .. } | Route::Shorts(_)) && !crate::ui::slot::scroll_mini(cx) {
             return None;
         }
         let id = video.id.clone();
@@ -4576,7 +4651,7 @@ impl AppView {
                     .cursor_grab()
                     .on_mouse_down(MouseButton::Left, start(MiniResizeEdge::Move))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        if std::mem::take(&mut this.mini_dragged) {
+                        if std::mem::take(&mut this.mini_dragged) || this.scroll_to_player(cx) {
                             return;
                         }
                         let route = if is_short && !store::settings_snapshot().shorts_in_player {

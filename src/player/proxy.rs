@@ -8,6 +8,7 @@ use parking_lot::Mutex;
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 const FIRST_CHUNK: u64 = 1 << 20; // small first chunk: fast start and seeks
@@ -339,6 +340,21 @@ fn render_caption(raw: &str, auto: bool, srv3_url: Option<&str>) -> Option<(Stri
     }
 }
 
+/// Set when YouTube refused to translate a caption track and the original was served instead.
+static TRANSLATION_REFUSED: AtomicBool = AtomicBool::new(false);
+
+/// Whether a caption translation was refused since the last call.
+pub(super) fn take_translation_refused() -> bool {
+    TRANSLATION_REFUSED.swap(false, Ordering::Relaxed)
+}
+
+/// The untranslated version of a caption URL, or None when it asks for no translation.
+fn without_translation(url: &str) -> Option<String> {
+    let (base, query) = url.split_once('?')?;
+    let kept: Vec<&str> = query.split('&').filter(|p| !p.starts_with("tlang=")).collect();
+    (kept.len() < query.split('&').count()).then(|| format!("{base}?{}", kept.join("&")))
+}
+
 type CaptionBody = (Arc<[u8]>, &'static str);
 
 // mpv can probe and reopen the same caption track; keep its ranges consistent. `key` is the
@@ -349,7 +365,19 @@ fn caption_body(key: &str, url: &str, auto: bool, srv3_url: Option<&str>) -> Opt
     if let Some(body) = CACHE.lock().iter().find(|(k, _)| k == key).map(|(_, body)| body.clone()) {
         return Some(body);
     }
-    let raw = crate::api::http::get_bytes(url, &[]).ok()?;
+    let Ok(raw) = crate::api::http::get_bytes(url, &[]) else {
+        // YouTube limits how often it translates (HTTP 429): show the original captions then.
+        let original = without_translation(url)?;
+        let body = caption_body(&format!("{key}#original"), &original, auto, srv3_url.and_then(without_translation).as_deref())?;
+        // mpv opens a track more than once: report it once.
+        static REPORTED: Mutex<Option<(String, std::time::Instant)>> = Mutex::new(None);
+        let mut reported = REPORTED.lock();
+        if !reported.as_ref().is_some_and(|(k, at)| k == key && at.elapsed().as_secs() < 10) {
+            *reported = Some((key.to_string(), std::time::Instant::now()));
+            TRANSLATION_REFUSED.store(true, Ordering::Relaxed);
+        }
+        return Some(body);
+    };
     let (bytes, mime, cache) = std::str::from_utf8(&raw)
         .ok()
         .and_then(|text| render_caption(text, auto, srv3_url))
@@ -2178,6 +2206,18 @@ s4.ts
         clear_opening();
         assert!(!has_prewarm(url));
         assert_eq!(PREWARM.lock().as_ref().unwrap().bytes, 0);
+    }
+}
+
+#[cfg(test)]
+mod caption_fallback_tests {
+    use super::without_translation;
+
+    #[test]
+    fn only_translated_captions_have_an_original_to_fall_back_to() {
+        assert_eq!(without_translation("https://x/api/timedtext?v=a&fmt=vtt&tlang=de").as_deref(), Some("https://x/api/timedtext?v=a&fmt=vtt"));
+        assert_eq!(without_translation("https://x/api/timedtext?v=a&fmt=vtt"), None);
+        assert_eq!(without_translation("https://x/api/timedtext"), None);
     }
 }
 

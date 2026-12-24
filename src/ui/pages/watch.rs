@@ -161,6 +161,10 @@ fn jump_to(t: f64, window: &mut Window, cx: &mut App) {
 }
 
 impl WatchPage {
+    pub(crate) fn scroll_to(&self, y: Pixels) {
+        self.scroll.set_offset(point(px(0.), y));
+    }
+
     /// Live tests: (one column, comments open, comments loaded, related loaded).
     #[cfg(test)]
     pub(crate) fn narrow_state(&self) -> (bool, bool, usize, usize) {
@@ -2506,6 +2510,8 @@ impl Render for WatchPage {
             .flex_none()
             .when(theater, |d| d.bg(black()))
             .when(!theater, |d| d.rounded_xl().overflow_hidden())
+            .relative()
+            .child(crate::ui::slot::scroll_probe())
             .when(full_height, |d| d.w_full().h_full())
             .when_some(glow, |d, color| {
                 d.shadow(vec![BoxShadow { color, offset: point(px(0.), px(0.)), blur_radius: px(90.), spread_radius: px(12.), inset: false }])
