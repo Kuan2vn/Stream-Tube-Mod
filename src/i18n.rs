@@ -136,6 +136,16 @@ impl AppLanguage {
 /// stays 1:1 with upstream's catalog keys for clean rebases).
 fn vi_custom_extra(source: &str) -> Option<&'static str> {
     Some(match source {
+        "Back" => "Quay lại",
+        "Forward" => "Tiến tới",
+        "Refresh" => "Tải lại",
+        "Menu" => "Trình đơn",
+        "New tab" => "Tab mới",
+        "Duplicate tab" => "Nhân đôi tab",
+        "Reopen closed tab" => "Mở lại tab vừa đóng",
+        "Close other tabs" => "Đóng các tab khác",
+        "Turn on Incognito" => "Bật chế độ ẩn danh",
+        "You're incognito" => "Bạn đang ẩn danh",
         "Play Mix" => "Phát danh sách tổng hợp (Mix)",
         "Play related Mix playlist" => "Phát danh sách kết hợp (Mix) liên quan",
         "Switch back to video (A)" => "Chuyển lại chế độ video (A)",

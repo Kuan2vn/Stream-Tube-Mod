@@ -2076,8 +2076,7 @@ impl WatchPage {
         };
         let width = ui.content_width.max(px(320.));
         // the page area: the window minus the top bar, tab bar (when shown) and music bar
-        let top_chrome = 56. + if ui.tab_bar_open { crate::ui::app::TAB_BAR_HEIGHT } else { 0. };
-        let height = (ui.viewport.height - px(top_chrome + music::BAR_HEIGHT)).max(px(240.));
+        let height = (ui.viewport.height - crate::ui::app::chrome_height(ui.tab_bar_open) - px(music::BAR_HEIGHT)).max(px(240.));
         let two_col = width > px(900.);
         let side_w = if two_col { px(440.) } else { width };
         let art_w = if two_col { width - side_w - px(48.) } else { width };
@@ -2461,11 +2460,12 @@ impl Render for WatchPage {
         self.narrow = !two_col;
         // the main column grows with the window, as long as the player still fits
         // below the top bar with the start of the title showing (#230)
-        let max_primary = ((vp.height - px(56. + 120.)) * (16. / 9.)).max(px(1280.));
+        let chrome = crate::ui::app::chrome_height(ui.tab_bar_open);
+        let max_primary = ((vp.height - chrome - px(120.)) * (16. / 9.)).max(px(1280.));
         let primary_w = if two_col { (avail - side_w - px(24.)).min(max_primary) } else { avail };
         let full_height = theater && settings.theater_full_height;
         let player_h = if theater {
-            (vp.width * (9. / 16.)).min(vp.height - px(56. + 120.))
+            (vp.width * (9. / 16.)).min(vp.height - chrome - px(120.))
         } else {
             primary_w * (9. / 16.)
         };

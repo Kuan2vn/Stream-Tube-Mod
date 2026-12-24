@@ -71,7 +71,17 @@ const COLLAPSED_SIDEBAR_WIDTH: f32 = 88.0;
 /// full menu over the page, as it does on watch pages.
 const RAIL_BELOW: f32 = 1000.0;
 const NO_SIDEBAR_BELOW: f32 = 800.0;
-pub const TAB_BAR_HEIGHT: f32 = 38.0;
+/// The window's own rows, in rem so they follow the Interface size: the tabs on top,
+/// where a flick of the mouse to the screen's edge reaches them, and the toolbar.
+const TAB_ROW: f32 = 2.5;
+const TOOLBAR: f32 = 3.0;
+/// The toolbar when it is the only row and holds the window's buttons too.
+const TOOLBAR_ALONE: f32 = 3.5;
+
+/// How much of the window the rows above the page take.
+pub fn chrome_height(tab_bar_open: bool) -> Pixels {
+    ui_rem_size() * if tab_bar_open { TAB_ROW + TOOLBAR } else { TOOLBAR_ALONE }
+}
 
 pub struct AppHandle(pub WeakEntity<AppView>);
 impl Global for AppHandle {}
@@ -912,6 +922,8 @@ struct Tab {
     playback: Option<(String, Vec<crate::api::types::VideoItem>, Option<usize>, f64)>,
     pinned: bool,
     player: Option<Entity<Player>>,
+    /// redraws the tab when its video starts or stops playing
+    watch: Option<std::rc::Rc<Subscription>>,
     last_active: std::time::Instant,
 }
 
@@ -924,6 +936,7 @@ impl Tab {
             forward: Vec::new(),
             playback: None,
             player: None,
+            watch: None,
             last_active: std::time::Instant::now(),
         }
     }
@@ -1113,6 +1126,117 @@ mod tab_return_live {
     }
 }
 
+/// Pictures of the app in its main states, for looking at a layout change.
+/// `SHOTS_DIR` says where they go.
+#[cfg(all(test, windows))]
+mod shots {
+    use super::*;
+    use super::watch_page_live::run_app;
+    use std::time::Duration;
+
+    /// Windows puts a window opened off screen back on a display: move it out again.
+    fn resize(window: &Window, w: i32, h: i32) {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        #[link(name = "user32")]
+        unsafe extern "system" { fn SetWindowPos(hwnd: isize, after: isize, x: i32, y: i32, w: i32, h: i32, flags: u32) -> i32; }
+        if let Ok(handle) = HasWindowHandle::window_handle(window) {
+            if let RawWindowHandle::Win32(win) = handle.as_raw() {
+                unsafe { SetWindowPos(win.hwnd.get(), 0, -9000, 100, w, h, 0x10 | 0x4) };
+            }
+        }
+    }
+
+    /// Saves what the window shows (it may be off screen or covered).
+    fn save(window: &Window, name: &str) {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn PrintWindow(hwnd: isize, dc: isize, flags: u32) -> i32;
+            fn GetClientRect(hwnd: isize, rect: *mut [i32; 4]) -> i32;
+            fn GetDC(hwnd: isize) -> isize;
+            fn ReleaseDC(hwnd: isize, dc: isize) -> i32;
+        }
+        #[link(name = "gdi32")]
+        unsafe extern "system" {
+            fn CreateCompatibleDC(dc: isize) -> isize;
+            fn CreateCompatibleBitmap(dc: isize, w: i32, h: i32) -> isize;
+            fn SelectObject(dc: isize, o: isize) -> isize;
+            fn GetDIBits(dc: isize, bmp: isize, start: u32, lines: u32, bits: *mut u8, info: *mut [u32; 11], usage: u32) -> i32;
+            fn DeleteObject(o: isize) -> i32;
+            fn DeleteDC(dc: isize) -> i32;
+        }
+        let Ok(h) = HasWindowHandle::window_handle(window) else { return };
+        let RawWindowHandle::Win32(h) = h.as_raw() else { return };
+        let hwnd = h.hwnd.get();
+        unsafe {
+            let mut r = [0; 4];
+            GetClientRect(hwnd, &mut r);
+            let (w, h) = (r[2], r[3]);
+            let screen = GetDC(0);
+            let dc = CreateCompatibleDC(screen);
+            let bmp = CreateCompatibleBitmap(screen, w, h);
+            let old = SelectObject(dc, bmp);
+            // client area only, with what DirectComposition shows
+            PrintWindow(hwnd, dc, 1 | 2);
+            SelectObject(dc, old);
+            let mut info = [40, w as u32, (-h) as u32, 1 | 32 << 16, 0, 0, 0, 0, 0, 0, 0];
+            let mut px = vec![0u8; (w * h * 4) as usize];
+            GetDIBits(screen, bmp, 0, h as u32, px.as_mut_ptr(), &mut info, 0);
+            DeleteObject(bmp);
+            DeleteDC(dc);
+            ReleaseDC(0, screen);
+            for p in px.chunks_exact_mut(4) { p.swap(0, 2); p[3] = 255; }
+            let dir = std::path::PathBuf::from(std::env::var("SHOTS_DIR").unwrap());
+            let _ = std::fs::create_dir_all(&dir);
+            image::RgbaImage::from_raw(w as u32, h as u32, px).unwrap().save(dir.join(format!("{name}.png"))).unwrap();
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    #[ignore = "starts a native window, needs the network"]
+    fn main_states() {
+        let light = std::env::var_os("SHOTS_LIGHT").is_some();
+        let w: f32 = std::env::var("SHOTS_W").ok().and_then(|v| v.parse().ok()).unwrap_or(1600.);
+        let one_tab = std::env::var_os("SHOTS_ONE_TAB").is_some();
+        run_app(size(px(w), px(900.)), |s| {
+            s.independent_tab_playback = true;
+            s.always_show_tab_bar = !one_tab;
+            s.default_quality = 720;
+            s.theme = if light { "light" } else { "dark" }.into();
+            s.ui_scale = 1.25;
+            s.app_language = serde_json::from_str("\"vi\"").unwrap();
+        }, async move |window, app, cx| {
+            let wait = async |ms: u64, cx: &mut AsyncApp| cx.background_executor().timer(Duration::from_millis(ms)).await;
+            let shot = |name: &str, cx: &mut AsyncApp| { let _ = window.update(cx, |_, w, _| save(w, name)); };
+            window.update(cx, |_, win, cx| { crate::ui::apply_theme(Some(win), cx); resize(win, w as i32, 900); })?;
+            wait(5000, cx).await;
+            shot("1-home", cx);
+            if one_tab { return Ok(()); }
+            window.update(cx, |_, w, cx| app.update(cx, |app, cx| app.new_tab(Route::Watch { id: "aqz-KE-bpKQ".into(), playlist: None, start: Some(60.) }, true, w, cx)))?;
+            wait(9000, cx).await;
+            shot("2-watch", cx);
+            for r in [Route::Search("lofi".into()), Route::Downloads, Route::History, Route::Settings] {
+                window.update(cx, |_, w, cx| app.update(cx, |app, cx| app.new_tab(r, true, w, cx)))?;
+                wait(1200, cx).await;
+            }
+            window.update(cx, |_, w, cx| {
+                app.update(cx, |app, cx| {
+                    let fh = app.search.read(cx).focus_handle(cx);
+                    w.focus(&fh, cx);
+                });
+                open_menu(point(px(300.), px(30.)), vec![MenuItem::new("pin", t("Pin tab"), |_, _| {}), MenuItem::new("copy", t("Duplicate tab"), |_, _| {}), MenuItem::new("x", t("Close tab"), |_, _| {}).divider(true)], w, cx);
+            })?;
+            wait(400, cx).await;
+            shot("3-settings-tabs", cx);
+            cx.update(|cx| cx.set_global(OpenMenu(None)));
+            window.update(cx, |_, w, cx| app.update(cx, |app, cx| app.switch_tab(2, w, cx)))?;
+            wait(2500, cx).await;
+            shot("4-search", cx);
+            Ok(())
+        });
+    }
+}
+
 #[cfg(all(test, windows))]
 mod watch_page_live {
     use super::*;
@@ -1138,10 +1262,12 @@ mod watch_page_live {
             crate::ui::apply_theme(None, cx);
             crate::player::preview::init(cx);
             crate::player::controller::init(cx);
-            let (window, app) = gpui_kit::open_window(WindowOptions {
+            // the players are drawn by `Shell`, as in the real window
+            let (window, shell) = gpui_kit::open_window(WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(-10000.), px(-10000.)), size))),
                 show: true, focus: false, ..Default::default()
-            }, cx, |window, cx| cx.new(|cx| AppView::new(window, cx))).unwrap();
+            }, cx, |window, cx| { let app = cx.new(|cx| AppView::new(window, cx)); cx.new(|_| Shell::new(app)) }).unwrap();
+            let app = shell.read(cx).app.clone();
             cx.spawn(async move |cx| {
                 let r = body(window, app, cx).await;
                 let _ = cx.update(|cx| { *finished.borrow_mut() = r; cx.quit(); });
@@ -1649,6 +1775,9 @@ pub struct AppView {
     dl_panel: bool,
     _subs: Vec<Subscription>,
     had_mini_video: bool,
+    /// Tabs closed this session, last one at the end, for Ctrl+Shift+T.
+    closed_tabs: Vec<Route>,
+    tab_scroll: ScrollHandle,
     /// The page on screen, and whether it is shown for the first time.
     page_shown: (EntityId, bool),
     /// Pages that had their opening animation: coming back to one shows it at once.
@@ -2027,6 +2156,8 @@ impl AppView {
             independent_tab_playback,
             latest_profile: initial_profile,
             had_mini_video: false,
+            closed_tabs: Vec::new(),
+            tab_scroll: ScrollHandle::new(),
             // no page yet: the first render notes the start page
             page_shown: (cx.entity_id(), false),
             pages_seen: Default::default(),
@@ -2875,6 +3006,7 @@ impl AppView {
         // it can still stop that video
         // and show the other one
         self.active_tab = index;
+        self.tab_scroll.scroll_to_item(index);
         if self.independent_tab_playback {
             self.activate_tab_player(index, cx);
         }
@@ -2947,9 +3079,28 @@ impl AppView {
         }
     }
 
+    /// A tab says whether its video plays; its player tells no one else when that changes.
+    fn watch_tab_player(&mut self, index: usize, cx: &mut Context<Self>) {
+        let tab = &mut self.tabs[index];
+        let Some(player) = tab.player.clone().filter(|_| tab.watch.is_none()) else { return };
+        let was = std::cell::Cell::new(None);
+        tab.watch = Some(std::rc::Rc::new(cx.observe(&player, move |_, player, cx| {
+            let now = Self::video_state(player.read(cx));
+            if was.replace(now) != now {
+                cx.notify();
+            }
+        })));
+    }
+
+    /// Whether a player's video is playing, or None without one.
+    fn video_state(player: &Player) -> Option<bool> {
+        player.video.as_ref().map(|_| !player.paused && !player.eof && player.error.is_none())
+    }
+
     fn activate_tab_player(&mut self, index: usize, cx: &mut Context<Self>) {
         self.tabs[index].last_active = std::time::Instant::now();
         let selected = self.tabs[index].player.get_or_insert_with(|| new_tab_player(cx)).clone();
+        self.watch_tab_player(index, cx);
         set_active_player(selected.clone(), cx);
         selected.update(cx, |p, cx| p.set_foreground(true, cx));
         self.had_mini_video = Self::mini_video(selected.read(cx)).is_some();
@@ -2993,6 +3144,20 @@ impl AppView {
             crate::api::streams::clear_incognito_cache();
         }
         let closed_video = tab.playback.as_ref().map(|(id, ..)| id.clone());
+        if !tab.profile.is_incognito() {
+            let mut route = tab.route.clone();
+            if let Route::Watch { id, start, .. } = &mut route {
+                let playing = tab.player.as_ref().and_then(|p| p.read(cx).video.as_ref().map(|v| (v.id.clone(), p.read(cx).time)));
+                if let Some((video, time)) = playing.or_else(|| tab.playback.as_ref().map(|(id, _, _, time)| (id.clone(), *time))) {
+                    *id = video;
+                    *start = Some(time).filter(|t| *t > 1.0);
+                }
+            }
+            self.closed_tabs.push(route);
+            if self.closed_tabs.len() > 20 {
+                self.closed_tabs.remove(0);
+            }
+        }
         let had_own_player = tab.player.is_some();
         if let Some(player) = tab.player {
             if crate::ui::pip::owner(cx).as_ref() == Some(&player) {
@@ -3018,6 +3183,43 @@ impl AppView {
         if index < self.active_tab {
             self.active_tab -= 1;
         }
+        cx.notify();
+    }
+
+    fn reopen_closed_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tabs.len() < MAX_TABS {
+            if let Some(route) = self.closed_tabs.pop() {
+                self.new_tab(route, true, window, cx);
+            }
+        }
+    }
+
+    fn close_other_tabs(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(i) = self.tabs.iter().position(|t| t.id == id) {
+            self.switch_tab(i, window, cx);
+            for i in (0..self.tabs.len()).rev() {
+                if self.tabs[i].id != id {
+                    self.close_tab(i, window, cx);
+                }
+            }
+        }
+    }
+
+    /// Moves a dragged tab to where another one is.
+    fn move_tab(&mut self, id: u64, to: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let at = |id| self.tabs.iter().position(|t: &Tab| t.id == id);
+        let (Some(from), Some(target)) = (at(id), at(to)) else { return };
+        if from == target {
+            // a click that slipped a little
+            self.switch_tab(from, window, cx);
+            return;
+        }
+        let active = self.tabs[self.active_tab].id;
+        let tab = self.tabs.remove(from);
+        self.tabs.insert(target, tab);
+        self.active_tab = self.tabs.iter().position(|t| t.id == active).unwrap_or(0);
+        self.bg_opened = (0, 0);
+        self.save_pinned_tabs();
         cx.notify();
     }
 
@@ -3092,7 +3294,8 @@ impl AppView {
         self.tabs.len() >= 2 || store::settings_snapshot().always_show_tab_bar
     }
 
-    fn render_tabs(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// The top row: the tabs, and the window's own buttons at its end.
+    fn render_tab_row(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.tab_bar_visible() {
             return None;
         }
@@ -3100,166 +3303,204 @@ impl AppView {
         let mut strip = div()
             .id("tabs")
             .flex()
-            .flex_none()
+            .h_full()
+            .min_w_0()
             .items_center()
             .gap_1()
-            .h(px(TAB_BAR_HEIGHT))
-            .px_3()
-            .bg(p.bg)
-            .border_b_1()
-            .border_color(p.border)
+            .track_scroll(&self.tab_scroll)
             .overflow_x_scroll();
         let saved_count = crate::api::auth::saved_account_count();
         let show_account_badges = saved_count > 1
             || self.tabs.first().is_some_and(|first| self.tabs.iter().any(|t| !t.profile.same_identity(first.profile)));
         for i in 0..self.tabs.len() {
-            let active = i == self.active_tab;
-            let pinned = self.tabs[i].pinned;
-            let tab_profile = self.tabs[i].profile;
-            let route = if active { self.route.clone() } else { self.tabs[i].route.clone() };
-            let id = self.tabs[i].id;
-            let label = Self::tab_label(&route, self.tabs[i].player.as_ref(), cx);
-            let profile_badge: Option<AnyElement> = if tab_profile.is_incognito() {
-                Some(icon("incognito").size_3p5().text_color(if active { p.text } else { p.text3 }).into_any_element())
-            } else if show_account_badges {
-                match tab_profile {
-                    TabProfile::Account(idx) => crate::api::auth::account_at(idx)
-                        .map(|acc| crate::ui::avatar(acc.avatar.as_deref(), px(15.), &acc.name, cx).into_any_element())
-                        .or_else(|| Some(icon("circle-user").size_3p5().text_color(p.text3).into_any_element())),
-                    TabProfile::SignedOut => Some(icon("circle-user").size_3p5().text_color(p.text3).into_any_element()),
-                    TabProfile::Incognito { .. } => None,
-                }
-            } else {
-                None
-            };
-            strip = strip.child(
-                div()
-                    .id(("tab", id))
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap_2()
-                    .h(px(30.))
-                    .pl_3()
-                    .pr_1()
-                    .w(if pinned { px(160.) } else { px(200.) })
-                    .rounded_lg()
-                    .cursor_pointer()
-                    .when(active, |d| d.bg(p.surface2))
-                    .when(!active, |d| d.hover(|d| d.bg(p.hover)))
-                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                        let player = this.tabs.iter().find(|t| t.id == id).and_then(|t| t.player.clone());
-                        if let Some(player) = player.filter(|_| *hovered) {
-                            player.update(cx, |p, cx| p.prepare_to_show(cx));
-                        }
-                    }))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if let Some(i) = this.tabs.iter().position(|t| t.id == id) {
-                            this.switch_tab(i, window, cx);
-                        }
-                    }))
-                    // middle click closes (unless pinned), like a browser tab
-                    .on_mouse_down(
-                        MouseButton::Middle,
-                        cx.listener(move |this, _, window, cx| {
-                            if let Some(i) = this.tabs.iter().position(|t| t.id == id) {
-                                this.close_tab(i, window, cx);
-                            }
-                        }),
-                    )
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                            cx.stop_propagation();
-                            let can_close = !pinned && this.tabs.len() > 1;
-                            let mut items = vec![MenuItem::new(
-                                "pin",
-                                t(if pinned { "Unpin tab" } else { "Pin tab" }),
-                                move |_, cx| {
-                                    if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
-                                        app.update(cx, |a, cx| {
-                                            if let Some(idx) = a.tabs.iter().position(|t| t.id == id) {
-                                                a.toggle_pin_tab(idx, cx);
-                                            }
-                                        });
-                                    }
-                                },
-                            )];
-                            if can_close {
-                                items.push(MenuItem::new("x", t("Close tab"), move |window, cx| {
-                                    if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
-                                        app.update(cx, |a, cx| {
-                                            if let Some(idx) = a.tabs.iter().position(|t| t.id == id) {
-                                                a.close_tab(idx, window, cx);
-                                            }
-                                        });
-                                    }
-                                }));
-                            }
-                            open_menu(ev.position, items, window, cx);
-                        }),
-                    )
-                    .child(icon(Self::tab_icon(&route)).size_4().text_color(if active { p.accent } else { p.text2 }))
-                    .children(profile_badge)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .text_sm()
-                            .text_color(if active { p.text } else { p.text2 })
-                            .child(label),
-                    )
-                    .when(pinned, |d| {
-                        d.child(
-                            div()
-                                .flex()
-                                .flex_none()
-                                .items_center()
-                                .justify_center()
-                                .size(px(22.))
-                                .child(icon("pin").size_3p5().text_color(p.accent)),
-                        )
-                    })
-                    .when(!pinned, |d| {
-                        d.child(
-                            div()
-                                .id(("tab-close", id))
-                                .flex()
-                                .flex_none()
-                                .items_center()
-                                .justify_center()
-                                .size(px(22.))
-                                .rounded_md()
-                                .hover(|d| d.bg(p.hover))
-                                .child(icon("x").size_3p5().text_color(p.text2))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    if let Some(i) = this.tabs.iter().position(|t| t.id == id) {
-                                        this.close_tab(i, window, cx);
-                                    }
-                                })),
-                        )
-                    }),
-            );
+            strip = strip.child(self.render_tab(i, show_account_badges, cx));
         }
-        strip = strip.child(
+        Some(
             div()
-                .id("tab-new")
+                .id("tab-row")
+                .flex()
+                .flex_none()
+                .items_center()
+                .h(rems(TAB_ROW))
+                .pl_2()
+                .bg(p.bg)
+                .child(strip)
+                .child(
+                    icon_button("tab-new", "plus", cx)
+                        .size_8()
+                        .ml_1()
+                        .rounded_lg()
+                        .tooltip(tip("New tab", "Ctrl+T"))
+                        .on_click(cx.listener(|this, _, window, cx| this.new_tab(Route::Home, true, window, cx))),
+                )
+                // always some room left to move the window by
+                .child(drag_gap("drag-t").flex_1().min_w(rems(2.5)))
+                .child(window_controls(window.is_maximized(), cx))
+                .into_any_element(),
+        )
+    }
+
+    fn render_tab(&self, i: usize, show_account_badge: bool, cx: &mut Context<Self>) -> AnyElement {
+        const WIDTH: f32 = 12.;
+        let p = pal(cx);
+        let tab = &self.tabs[i];
+        let active = i == self.active_tab;
+        let (id, pinned, tab_profile) = (tab.id, tab.pinned, tab.profile);
+        let route = if active { self.route.clone() } else { tab.route.clone() };
+        let label: SharedString = Self::tab_label(&route, tab.player.as_ref(), cx).into();
+        let colour = if active { p.text } else { p.text2 };
+        let profile_badge: Option<AnyElement> = if tab_profile.is_incognito() {
+            Some(icon("incognito").size_3p5().text_color(colour).into_any_element())
+        } else if show_account_badge {
+            match tab_profile {
+                TabProfile::Account(idx) => crate::api::auth::account_at(idx)
+                    .map(|acc| crate::ui::avatar(acc.avatar.as_deref(), px(15.), &acc.name, cx).into_any_element())
+                    .or_else(|| Some(icon("circle-user").size_3p5().text_color(p.text3).into_any_element())),
+                TabProfile::SignedOut => Some(icon("circle-user").size_3p5().text_color(p.text3).into_any_element()),
+                TabProfile::Incognito { .. } => None,
+            }
+        } else {
+            None
+        };
+        // A video in another tab can be paused and resumed from here, without going there.
+        let playing = tab.player.as_ref().and_then(|p| Self::video_state(p.read(cx)));
+        let lead = match (active, playing, tab.player.clone()) {
+            (false, Some(playing), Some(player)) if matches!(route, Route::Watch { .. }) => div()
+                .id(("tab-play", id))
                 .flex()
                 .flex_none()
                 .items_center()
                 .justify_center()
-                .size(px(30.))
-                .rounded_lg()
-                .cursor_pointer()
-                .hover(|d| d.bg(p.hover))
-                .child(icon("plus").size_4().text_color(p.text2))
-                .on_click(cx.listener(|this, _, window, cx| this.new_tab(Route::Home, true, window, cx))),
-        );
-        Some(strip.into_any_element())
+                .size(rems(1.375))
+                .ml(rems(-0.1875))
+                .mr(rems(-0.1875))
+                .rounded_md()
+                .hover(move |d| d.bg(p.hover))
+                .tooltip(tip(if playing { "Pause" } else { "Play" }, ""))
+                .child(icon(if playing { "volume-2" } else { "play" }).size_4().text_color(if playing { p.accent } else { p.text2 }))
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    player.update(cx, |p, cx| p.toggle_pause(cx));
+                })
+                .into_any_element(),
+            _ => icon(Self::tab_icon(&route)).size_4().text_color(if active { p.accent } else { p.text2 }).into_any_element(),
+        };
+        let close = div()
+            .id(("tab-close", id))
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .size(rems(1.375))
+            .rounded_md()
+            .hover(move |d| d.bg(p.hover))
+            // out of the way until the pointer is on the tab
+            .when(!active, |d| d.invisible().group_hover("tab", |s| s.visible()))
+            .child(icon("x").size_3p5().text_color(p.text2))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                if let Some(i) = this.tabs.iter().position(|t| t.id == id) {
+                    this.close_tab(i, window, cx);
+                }
+            }));
+        let full_label = label.clone();
+        div()
+            .id(("tab", id))
+            .group("tab")
+            .flex()
+            .flex_shrink(1.)
+            .min_w(rems(if pinned { 2.25 } else { 5.5 }))
+            .items_center()
+            .gap_2()
+            .h(rems(1.875))
+            .pl_3()
+            .pr_1()
+            .rounded_lg()
+            .overflow_hidden()
+            .cursor_pointer()
+            .when(active, |d| d.bg(p.chip))
+            .when(!active, |d| d.hover(move |d| d.bg(p.chip.opacity(0.6))))
+            .tooltip(move |window, cx| component::tooltip::Tooltip::new(full_label.clone()).max_w(px(420.)).build(window, cx))
+            .on_drag(TabDrag { id, label: label.clone() }, |drag, _, _, cx| cx.new(|_| drag.clone()))
+            .drag_over::<TabDrag>(move |s, _, _, _| s.bg(p.hover))
+            .on_drop(cx.listener(move |this, drag: &TabDrag, window, cx| this.move_tab(drag.id, id, window, cx)))
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                let player = this.tabs.iter().find(|t| t.id == id).and_then(|t| t.player.clone());
+                if let Some(player) = player.filter(|_| *hovered) {
+                    player.update(cx, |p, cx| p.prepare_to_show(cx));
+                }
+            }))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if let Some(i) = this.tabs.iter().position(|t| t.id == id) {
+                    this.switch_tab(i, window, cx);
+                }
+            }))
+            // middle click closes (unless pinned), like a browser tab
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(move |this, _, window, cx| {
+                    if let Some(i) = this.tabs.iter().position(|t| t.id == id) {
+                        this.close_tab(i, window, cx);
+                    }
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    // the tab may have moved or gone by the time an item is chosen
+                    let item = |icon: &'static str, label: &'static str, act: fn(&mut Self, usize, &mut Window, &mut Context<Self>)| {
+                        MenuItem::new(icon, t(label), move |window, cx| {
+                            if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
+                                app.update(cx, |a, cx| {
+                                    if let Some(i) = a.tabs.iter().position(|t| t.id == id) {
+                                        act(a, i, window, cx);
+                                    }
+                                });
+                            }
+                        })
+                    };
+                    let mut items = vec![
+                        item("pin", if pinned { "Unpin tab" } else { "Pin tab" }, |a, i, _, cx| a.toggle_pin_tab(i, cx)),
+                        item("copy", "Duplicate tab", |a, i, window, cx| {
+                            let route = if i == a.active_tab { a.route.clone() } else { a.tabs[i].route.clone() };
+                            a.new_tab(route, true, window, cx)
+                        }),
+                    ];
+                    if !this.closed_tabs.is_empty() {
+                        items.push(item("rotate-ccw", "Reopen closed tab", |a, _, window, cx| a.reopen_closed_tab(window, cx)));
+                    }
+                    if this.tabs.len() > 1 {
+                        items.push(item("copy-x", "Close other tabs", |a, i, window, cx| a.close_other_tabs(a.tabs[i].id, window, cx)).divider(true));
+                        if !pinned {
+                            items.push(item("x", "Close tab", |a, i, window, cx| a.close_tab(i, window, cx)));
+                        }
+                    }
+                    open_menu(ev.position, items, window, cx);
+                }),
+            )
+            .child(lead)
+            .children(profile_badge)
+            .child(div().flex_1().min_w_0().truncate().text_sm().text_color(colour).child(label))
+            .child(if pinned {
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .size(rems(1.375))
+                    .child(icon("pin").size_3p5().text_color(p.accent))
+                    .into_any_element()
+            } else {
+                close.into_any_element()
+            })
+            // a new tab grows into the row
+            .with_animation(
+                ("tab-in", id),
+                Animation::new(std::time::Duration::from_millis(180)).with_easing(ease_out_quint()),
+                |d, t| d.w(rems(WIDTH * (0.4 + 0.6 * t))).opacity(t),
+            )
+            .into_any_element()
     }
 
     pub fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3775,6 +4016,10 @@ impl AppView {
                     self.new_tab(Route::Home, true, window, cx);
                     return;
                 }
+                "t" if m.shift => {
+                    self.reopen_closed_tab(window, cx);
+                    return;
+                }
                 "w" if !m.shift && self.tabs.len() > 1 => {
                     self.close_tab(self.active_tab, window, cx);
                     return;
@@ -4071,113 +4316,140 @@ impl AppView {
         let rem = window.rem_size();
         let roomy = width >= rem * 62.5;
         let wide = width >= rem * 56.;
+        // the tabs above hold the window's buttons and the new-tab one
+        let alone = !self.tab_bar_visible();
+        let searching = self.search.read(cx).focus_handle(cx).is_focused(window);
+        let empty = self.search.read(cx).value().is_empty();
+        let nav = |id: &'static str, icon_name: &str, name: &'static str, keys: &'static str, cx: &App| {
+            icon_button(id, icon_name, cx).when(!alone, |d| d.size_9()).tooltip(tip(name, keys))
+        };
+        // the same width on both sides keeps the search box in the middle of the window
+        let left = div()
+            .flex()
+            .flex_1()
+            .h_full()
+            .items_center()
+            .gap_1()
+            .child(nav("menu", "menu", "Menu", "", cx).on_click(cx.listener(|this, _, window, cx| {
+                if this.menu_is_drawer(window) {
+                    this.drawer_open ^= true;
+                } else {
+                    let ui = cx.global_mut::<UiState>();
+                    ui.sidebar_open ^= true;
+                    store::kv_set("sidebar_open", &ui.sidebar_open.to_string());
+                }
+                cx.refresh_windows();
+            })))
+            .child(
+                nav("back", "arrow-left", "Back", "Alt+Left", cx)
+                    .when(!can_back, |d| d.opacity(0.35))
+                    .on_click(cx.listener(|this, _, window, cx| this.back(window, cx))),
+            )
+            .child(
+                nav("forward", "arrow-right", "Forward", "Alt+Right", cx)
+                    .when(!can_forward, |d| d.opacity(0.35))
+                    .on_click(cx.listener(|this, _, window, cx| this.forward(window, cx))),
+            )
+            .when(roomy, |d| d.child(nav("refresh", "rotate-cw", "Refresh", "F5", cx).on_click(cx.listener(|this, _, window, cx| this.refresh(window, cx)))))
+            // like a browser's home button, after reload: back to the home page
+            .child(
+                nav("home", "house", "Home", "", cx)
+                    .on_click(Self::open_route_click(Route::Home, cx))
+                    .on_aux_click(Self::middle_click_new_tab(Route::Home, cx)),
+            )
+            .when(roomy && alone, |d| {
+                d.child(nav("new-tab", "plus", "New tab", "Ctrl+T", cx).on_click(cx.listener(|this, _, window, cx| this.new_tab(Route::Home, true, window, cx))))
+            })
+            // Native caption hit testing must leave the controls clickable.
+            .child(drag_gap("drag-l").flex_1().min_w(px(8.)));
+        let right = div()
+            .flex()
+            .flex_1()
+            .h_full()
+            .items_center()
+            .gap_1()
+            .child(drag_gap("drag-r").flex_1().min_w(px(8.)))
+            .child(self.render_dl_button(cx))
+            .child(nav("settings", "settings", "Settings", "", cx).on_click(cx.listener(|this, _, window, cx| this.go(Route::Settings, window, cx))))
+            .child(self.account_button(!wide, cx))
+            .when(alone, |d| d.child(drag_gap("drag-c").w_2()).child(window_controls(maximized, cx)));
         let bar = div()
             .id("topbar")
             .flex()
             .flex_none()
             .items_center()
-            .h(rems(3.5))
-            .pl_4()
+            .h(rems(if alone { TOOLBAR_ALONE } else { TOOLBAR }))
+            .pl_3()
+            .when(!alone, |d| d.pr_3())
             .bg(p.bg)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(icon_button("menu", "menu", cx).on_click(cx.listener(|this, _, window, cx| {
-                        if this.menu_is_drawer(window) {
-                            this.drawer_open ^= true;
-                        } else {
-                            let ui = cx.global_mut::<UiState>();
-                            ui.sidebar_open ^= true;
-                            store::kv_set("sidebar_open", &ui.sidebar_open.to_string());
-                        }
-                        cx.refresh_windows();
-                    })))
-                    .child(
-                        icon_button("back", "arrow-left", cx)
-                            .when(!can_back, |d| d.opacity(0.35))
-                            .on_click(cx.listener(|this, _, window, cx| this.back(window, cx))),
-                    )
-                    .child(
-                        icon_button("forward", "arrow-right", cx)
-                            .when(!can_forward, |d| d.opacity(0.35))
-                            .on_click(cx.listener(|this, _, window, cx| this.forward(window, cx))),
-                    )
-                    .when(roomy, |d| d.child(icon_button("refresh", "rotate-cw", cx).on_click(cx.listener(|this, _, window, cx| this.refresh(window, cx)))))
-                    // like a browser's home button, after reload: back to the home page
-                    .child(
-                        icon_button("home", "house", cx)
-                            .tooltip(|window, cx| component::tooltip::Tooltip::new(t("Home")).build(window, cx))
-                            .on_click(|_, window, cx| navigate(Route::Home, window, cx)),
-                    )
-                    .when(roomy, |d| {
-                        d.child(
-                                icon_button("new-tab", "plus", cx)
-                                    .on_click(cx.listener(|this, _, window, cx| this.new_tab(Route::Home, true, window, cx))),
-                            )
-                    })
-                    .child(
-                        div()
-                            .id("logo")
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .ml_2()
-                            .cursor_pointer()
-                            .on_click(Self::open_route_click(Route::Home, cx))
-                            .on_aux_click(Self::middle_click_new_tab(Route::Home, cx))
-                            .child(crate::ui::logo(px(28.)))
-                            .when(wide, |d| d.child(crate::ui::wordmark(cx))),
-                    ),
-            )
-            // Native caption hit testing must leave the controls clickable.
-            .child(drag_gap("drag-l").flex_1().min_w(px(8.)))
+            .child(left)
             .child(
                 div()
                     .relative()
                     .flex()
                     .items_center()
-                    // YouTube-width search box that gives way on narrow windows
+                    // gives way on narrow windows
                     .flex_shrink(1.)
                     .min_w(px(160.))
-                    .w(px(640.))
+                    .w(rems(34.))
                     .child(
                         div()
                             .flex()
                             .flex_1()
-                            .h_10()
+                            .h_9()
                             .items_center()
-                            .pl_4()
-                            .rounded_l_full()
+                            .pl_1()
+                            .pr_2()
+                            .rounded_full()
                             .border_1()
-                            .border_color(p.border)
-                            .bg(if p.dark { rgb(0x121212).into() } else { p.bg })
+                            .border_color(if searching { p.accent.opacity(0.7) } else { p.bg.opacity(0.) })
+                            .bg(if searching { p.bg } else if p.dark { rgb(0x1f1f1f).into() } else { p.surface })
+                            .when(!searching, move |d| d.hover(move |s| s.bg(p.chip)))
                             // a long query scrolls inside the box instead of widening it (#574)
                             .min_w_0()
                             .overflow_hidden()
-                            .child(Input::new(&self.search).appearance(false).cleanable(true)),
-                    )
-                    .child(
-                        div()
-                            .id("search-btn")
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .w(rems(4.))
-                            .h_10()
-                            .rounded_r_full()
-                            .border_1()
-                            .border_l_0()
-                            .border_color(p.border)
-                            .bg(p.chip)
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(p.hover))
-                            .child(icon("search").text_color(p.text))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                let q = this.search.read(cx).value().to_string();
-                                this.submit_search(q, window, cx);
-                            })),
+                            .child(
+                                div()
+                                    .id("search-btn")
+                                    .flex()
+                                    .flex_none()
+                                    .items_center()
+                                    .justify_center()
+                                    .size_7()
+                                    .ml_1()
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(p.hover))
+                                    .child(icon("search").size_4().text_color(if searching { p.text } else { p.text2 }))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let q = this.search.read(cx).value().to_string();
+                                        if q.trim().is_empty() {
+                                            let fh = this.search.read(cx).focus_handle(cx);
+                                            window.focus(&fh, cx);
+                                        } else {
+                                            this.submit_search(q, window, cx);
+                                        }
+                                    })),
+                            )
+                            .child(div().flex_1().min_w_0().child(Input::new(&self.search).appearance(false).cleanable(true)))
+                            // the key that jumps here
+                            .when(empty && !searching && wide, |d| {
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .flex_none()
+                                        .items_center()
+                                        .justify_center()
+                                        .size_5()
+                                        .mr_1()
+                                        .rounded_md()
+                                        .border_1()
+                                        .border_color(p.border)
+                                        .text_xs()
+                                        .text_color(p.text3)
+                                        .child("/"),
+                                )
+                            }),
                     )
                     .when(!suggestions.is_empty(), |d| {
                         d.child(
@@ -4188,7 +4460,7 @@ impl AppView {
                                     .absolute()
                                     .top(rems(2.75))
                                     .left_0()
-                                    .right(rems(4.))
+                                    .right_0()
                                     .py_2()
                                     .rounded_xl()
                                     .bg(p.surface2)
@@ -4231,25 +4503,18 @@ impl AppView {
                                             .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
                                                 this.submit_search(s2.clone(), window, cx);
                                             }))
-                                    })),
+                                    }))
+                                    .with_animation(
+                                        "suggestions-in",
+                                        Animation::new(std::time::Duration::from_millis(140)).with_easing(ease_out_quint()),
+                                        |d, t| d.opacity(t).mt(px(-6. * (1. - t))),
+                                    ),
                             )
                             .with_priority(2),
                         )
                     }),
             )
-            .child(drag_gap("drag-r").flex_1().min_w(px(8.)))
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap_1()
-                    .child(self.render_dl_button(cx))
-                    .child(icon_button("settings", "settings", cx).on_click(cx.listener(|this, _, window, cx| this.go(Route::Settings, window, cx))))
-                    .child(self.account_button(!wide, cx))
-                    .child(drag_gap("drag-c").w_3())
-                    .child(window_controls(maximized, cx)),
-            );
+            .child(right);
         // On narrow windows the drag gaps shrink to a few pixels, so the controls
         // and search field move the window too.
         #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -4646,7 +4911,7 @@ impl AppView {
                 .left_0()
                 .right_0()
                 .bottom_0()
-                .top(px(56.))
+                .top(chrome_height(self.tab_bar_visible()))
                 // like youtube.com, the menu slides in over a fading scrim (the animations
                 // run once per opening: a closed drawer drops their state)
                 .child(
@@ -5567,7 +5832,7 @@ impl Render for AppView {
                             .on_click(|_, _, cx| set_incognito(false, cx)),
                     )
             });
-            root = root.child(self.render_topbar(window, cx)).children(self.render_tabs(cx)).children(incognito_banner).child(
+            root = root.children(self.render_tab_row(window, cx)).child(self.render_topbar(window, cx)).children(incognito_banner).child(
                 div()
                     .flex()
                     .flex_1()
@@ -5664,12 +5929,44 @@ pub fn restore_window(window: &mut Window) {
     }
 }
 
+/// A tab while it is dragged to another place in the row.
+#[derive(Clone)]
+struct TabDrag {
+    id: u64,
+    label: SharedString,
+}
+
+impl Render for TabDrag {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = pal(cx);
+        div()
+            .max_w(rems(12.))
+            .px_3()
+            .py_1()
+            .rounded_lg()
+            .bg(p.surface2)
+            .shadow_lg()
+            .text_sm()
+            .text_color(p.text)
+            .truncate()
+            .child(self.label.clone())
+    }
+}
+
+/// A button's tooltip: its name and the keys that do the same.
+fn tip(name: &'static str, keys: &'static str) -> impl Fn(&mut Window, &mut App) -> AnyView {
+    move |window, cx| {
+        let text = if keys.is_empty() { t(name).to_string() } else { format!("{} ({keys})", t(name)) };
+        component::tooltip::Tooltip::new(text).build(window, cx)
+    }
+}
+
 /// Empty top-bar space that moves the window (with snap and double-click maximize).
 fn drag_gap(id: &'static str) -> Stateful<Div> {
     let gap = div()
         .id(id)
         .relative()
-        .h(rems(3.5))
+        .h_full()
         .window_control_area(WindowControlArea::Drag)
         .child(control_rect(WindowControlArea::Drag));
     #[cfg(target_os = "linux")]
@@ -5694,7 +5991,7 @@ fn window_controls(maximized: bool, cx: &App) -> impl IntoElement {
             .items_center()
             .justify_center()
             .w(rems(2.875))
-            .h(rems(3.5))
+            .h_full()
             .relative()
             .text_color(p.text)
             .window_control_area(area)
@@ -6150,12 +6447,22 @@ pub(crate) fn menu_element(window: &Window, cx: &App) -> Option<AnyElement> {
                         cx.set_global(OpenMenu(None));
                         cx.refresh_windows();
                     })
-                    .child(body),
+                    .child(body)
+                    .with_animation(menu_id(pos), menu_in(), |d, t| d.opacity(t).mt(px(-6. * (1. - t)))),
             ),
         )
         .with_priority(3)
         .into_any_element(),
     )
+}
+
+/// A menu settles into place; one opened elsewhere starts over.
+fn menu_in() -> Animation {
+    Animation::new(std::time::Duration::from_millis(130)).with_easing(ease_out_quint())
+}
+
+fn menu_id(pos: Point<Pixels>) -> SharedString {
+    format!("menu-in-{:.0}-{:.0}", f32::from(pos.x), f32::from(pos.y)).into()
 }
 
 fn player_menu(pos: Point<Pixels>, items: Vec<MenuItem>, max_h: Pixels) -> AnyElement {
@@ -6202,7 +6509,8 @@ fn player_menu(pos: Point<Pixels>, items: Vec<MenuItem>, max_h: Pixels) -> AnyEl
                     cx.set_global(OpenMenu(None));
                     cx.refresh_windows();
                 })
-                .children(rows),
+                .children(rows)
+                .with_animation(menu_id(pos), menu_in(), |d, t| d.opacity(t).mt(px(-6. * (1. - t)))),
         ),
     )
     .with_priority(3)
