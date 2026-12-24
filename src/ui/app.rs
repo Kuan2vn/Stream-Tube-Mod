@@ -1448,7 +1448,7 @@ mod shots {
                 measure(&format!("{name}: video alone"), 0, cx).await;
                 measure(&format!("{name}: controls come and go"), 2, cx).await;
             }
-            for key in ["classic", "rainbow", "rainbow-cat", "pop-cat", "rocket", "duck", "dachshund", "classic"] {
+            for key in ["classic", "rainbow", "rocket", "meme:Nyan Cat", "meme:Pop Cat", "meme:Pedro", "meme:OIIA Cat", "dachshund", "classic"] {
                 cx.update(|_| store::update_settings(|s| s.progress_style = key.into()));
                 measure(&format!("controls on, {key}"), 1, cx).await;
             }
@@ -1485,6 +1485,8 @@ mod shots {
                 ] {
                     window.update(cx, |_, w, cx| page.update(cx, |p, cx| p.show_section(name, search, w, cx)))?;
                     wait(450, cx).await;
+                    for _ in 0..100 { if !crate::player::bar_style::reading() { break; } wait(100, cx).await; }
+                    wait(200, cx).await;
                     shot(&format!("set-{}{search}", name.split(' ').next().unwrap()), cx);
                 }
                 // the sidebar's edge
@@ -1513,8 +1515,9 @@ mod shots {
             if part != "settings" {
                 window.update(cx, |_, w, cx| app.update(cx, |app, cx| app.go(Route::Watch { id: "aqz-KE-bpKQ".into(), playlist: None, start: Some(240.) }, w, cx)))?;
                 wait(8000, cx).await;
-                for (i, (key, ..)) in crate::player::bar_style::STYLES.iter().enumerate() {
-                    if *key == "custom" {
+                let memes = crate::player::bar_style::memes().iter().map(|m| m.key());
+                for (i, key) in crate::player::bar_style::STYLES.iter().map(|s| s.0.to_string()).chain(memes).enumerate() {
+                    if key == "custom" {
                         let own = std::path::PathBuf::from(std::env::var("SHOTS_DIR").unwrap()).join("own.gif");
                         std::fs::write(&own, crate::player::bar_style::tests::gif(4, 120, 120))?;
                         anyhow::ensure!(crate::player::bar_style::set_custom(&own).is_some(), "the GIF was not taken");
@@ -1524,8 +1527,8 @@ mod shots {
                         let player = crate::player::controller::player(cx);
                         player.update(cx, |p, cx| { p.seek_by_with_feedback(if i % 2 == 0 { 5. } else { -5. }, cx); p.seek_by_with_feedback(if i % 2 == 0 { 5. } else { -5. }, cx); });
                     });
-                    wait(500, cx).await;
-                    shot(&format!("bar-{key}"), cx);
+                    wait(700, cx).await;
+                    shot(&format!("bar-{}", key.replace(':', "-")), cx);
                     wait(700, cx).await;
                 }
             }

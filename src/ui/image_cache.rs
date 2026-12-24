@@ -205,9 +205,19 @@ pub(crate) fn small_frames(bytes: &[u8], height: u32) -> Option<Vec<(Arc<RenderI
             vec![image::Frame::new(still)]
         }
     };
+    // without the empty edge that all frames share, which would only make it smaller
+    let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0, 0);
+    for f in &frames {
+        for (x, y, px) in f.buffer().enumerate_pixels().filter(|(.., px)| px[3] > 16) {
+            (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x + 1), y1.max(y + 1));
+        }
+    }
     let small = frames.into_iter().map(|f| {
         let (n, d) = f.delay().numer_denom_ms();
-        let buf = f.into_buffer();
+        let mut buf = f.into_buffer();
+        if x0 < x1 {
+            buf = image::imageops::crop_imm(&buf, x0, y0, x1 - x0, y1 - y0).to_image();
+        }
         let (w, h) = buf.dimensions();
         // very wide ones would cover the bar
         let k = (height as f32 / h.max(1) as f32).min(height as f32 * 3.0 / w.max(1) as f32).min(1.0);

@@ -175,12 +175,12 @@ impl SettingsPage {
         page.load_sb_stats(cx);
         page.check_tools(cx);
         page.section = Section::General;
-        // the user's own progress bar picture, for its tile
-        cx.spawn(async move |this, cx| {
-            blocking(bar_style::load_custom).await;
-            let _ = this.update(cx, |_, cx| cx.notify());
-        })
-        .detach();
+        // the pictures of the progress bar tiles are only kept while the settings are open
+        page._subs.push(cx.on_release(|_, cx| {
+            for picture in bar_style::forget_unused() {
+                cx.drop_image(picture, None);
+            }
+        }));
         page
     }
 
@@ -635,7 +635,12 @@ impl SettingsPage {
             }
         };
         let mut tiles = div().flex().flex_wrap().gap_2();
-        for &(key, style, name) in bar_style::STYLES {
+        let memes = bar_style::memes().iter().enumerate().map(|(i, m)| (m.key(), BarStyle::Meme(i as u16), m.name.clone()));
+        let own = |&(key, style, name): &(&str, BarStyle, &str)| (key.to_string(), style, t(name).to_string());
+        // the user's own picture comes last
+        let (custom, drawn) = bar_style::STYLES.split_last().unwrap();
+        let styles = drawn.iter().map(own).chain(memes).chain(std::iter::once(own(custom)));
+        for (i, (key, style, name)) in styles.enumerate() {
             let active = style == current;
             let empty = style == BarStyle::Custom && !bar_style::has_custom();
             let stage = div().relative().h(px(50.)).w_full().rounded_md().overflow_hidden().bg(rgb(0x14161B));
@@ -643,7 +648,7 @@ impl SettingsPage {
                 stage.flex().items_center().justify_center().child(icon("image-plus").size_5().text_color(hsla(0., 0., 1., 0.7))).into_any_element()
             } else if self.bar_hover == Some(style) {
                 stage
-                    .with_animation(("bar-style", style as usize), Animation::new(std::time::Duration::from_secs(8)).repeat().with_max_fps(30.0), move |d, t| {
+                    .with_animation(("bar-style", i), Animation::new(std::time::Duration::from_secs(8)).repeat().with_max_fps(30.0), move |d, t| {
                         d.child(bar_at(style, t as f64 * 8.0, 0.2 + 0.65 * t))
                     })
                     .into_any_element()
@@ -664,7 +669,7 @@ impl SettingsPage {
                     .cursor_pointer()
                     .hover(move |s| s.bg(p.hover))
                     .child(stage)
-                    .child(div().px_1().text_xs().text_center().truncate().text_color(p.text).when(active, |d| d.font_weight(FontWeight::SEMIBOLD)).child(t(name)))
+                    .child(div().px_1().text_xs().text_center().truncate().text_color(p.text).when(active, |d| d.font_weight(FontWeight::SEMIBOLD)).child(name))
                     .on_hover(cx.listener(move |this, over: &bool, _, cx| {
                         if *over {
                             this.bar_hover = Some(style);
@@ -678,14 +683,33 @@ impl SettingsPage {
                             choose_bar_picture(cx);
                             return;
                         }
-                        store::update_settings(|s| s.progress_style = key.into());
+                        store::update_settings(|s| s.progress_style = key.clone());
                         after_change("progress-style", window, cx);
                     }),
             );
         }
-        div().flex().flex_col().gap_3().child(tiles).when(current == BarStyle::Custom, |d| {
-            d.child(div().flex().child(pill("bar-picture", Some("image-plus"), "Choose another picture…", cx).on_click(|_, _, cx| choose_bar_picture(cx))))
-        })
+        // the memes come in one by one
+        if bar_style::reading() {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(std::time::Duration::from_millis(120)).await;
+                let _ = this.update(cx, |_, cx| cx.notify());
+            })
+            .detach();
+        }
+        div().flex().flex_col().gap_3().child(tiles).child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .child(pill("bar-memes", Some("folder"), "Open the memes folder", cx).on_click(|_, _, cx| {
+                    let dir = bar_style::memes_dir();
+                    let _ = std::fs::create_dir_all(&dir);
+                    cx.open_with_system(&dir);
+                }))
+                .when(current == BarStyle::Custom, |d| {
+                    d.child(pill("bar-picture", Some("image-plus"), "Choose another picture…", cx).on_click(|_, _, cx| choose_bar_picture(cx)))
+                }),
+        )
     }
 
     /// The right control for a choice: inline buttons for up to 3 options, a dropdown above that.
@@ -1303,7 +1327,7 @@ impl SettingsPage {
         let s = store::settings_snapshot();
         sections()
             .child(Self::group("Progress bar", cx, |c, cx| c
-                .child(stacked_row("Progress bar style", "Point at one to see it move. The figures were drawn for this app", self.bar_styles(cx), cx))
+                .child(stacked_row("Progress bar style", "Point at one to see it move. GIFs you put in the memes folder show up here after a restart", self.bar_styles(cx), cx))
                 .child(row("Seek bar preview thumbnails", "", switch("sbprev", s.show_storyboard, |s, v| s.show_storyboard = v, cx), cx))
                 .child(row("Most replayed graph", "Heat line above the seek bar", switch("heat", s.show_heatmap, |s, v| s.show_heatmap = v, cx), cx))
                 .child(row("Jump ahead", "Button to skip to the most replayed part", switch("jump", s.jump_ahead, |s, v| s.jump_ahead = v, cx), cx))

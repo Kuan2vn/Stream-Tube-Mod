@@ -1,5 +1,7 @@
 //! Looks of the seek bar's played part: the plain one, and a few with a figure in
-//! place of the round handle. The figures are drawn for this app (`assets/bar`).
+//! place of the round handle: drawings of this app's own (`assets/bar`), a picture the
+//! user picks, or the memes in the `memes` folder of the data directory. None of
+//! those come with the app: the pictures belong to their makers.
 //!
 //! What moves takes its step from the video's own clock. The player is drawn again
 //! for every video frame anyway, so an animated bar costs no extra redraw, and it
@@ -8,27 +10,26 @@ use crate::store;
 use gpui_kit::*;
 
 use parking_lot::Mutex;
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum BarStyle {
     Classic,
     Rainbow,
-    RainbowCat,
-    PopCat,
     Rocket,
     Duck,
     Dachshund,
     /// A picture or GIF of the user's own
     Custom,
+    /// A picture of the memes folder, by its place in `memes()`
+    Meme(u16),
 }
 
 /// Setting value, style and name, in the order the settings show them.
 pub(crate) const STYLES: &[(&str, BarStyle, &str)] = &[
     ("classic", BarStyle::Classic, "Classic"),
     ("rainbow", BarStyle::Rainbow, "Rainbow"),
-    ("rainbow-cat", BarStyle::RainbowCat, "Rainbow cat"),
-    ("pop-cat", BarStyle::PopCat, "Pop cat"),
     ("rocket", BarStyle::Rocket, "Rocket"),
     ("duck", BarStyle::Duck, "Rubber duck"),
     ("dachshund", BarStyle::Dachshund, "Long dachshund"),
@@ -37,12 +38,71 @@ pub(crate) const STYLES: &[(&str, BarStyle, &str)] = &[
 
 pub(crate) fn current() -> BarStyle {
     let s = store::settings_snapshot();
-    STYLES.iter().find(|(key, ..)| *key == s.progress_style).map_or(BarStyle::Classic, |(_, style, _)| *style)
+    let key = s.progress_style.as_str();
+    if let Some((_, style, _)) = STYLES.iter().find(|(k, ..)| *k == key) {
+        return *style;
+    }
+    let name = match key {
+        // two drawings of this app that the real ones replaced
+        "rainbow-cat" => "Nyan Cat",
+        "pop-cat" => "Pop Cat",
+        _ => key.strip_prefix(MEME).unwrap_or_default(),
+    };
+    memes().iter().position(|m| m.name == name).map_or(BarStyle::Classic, |i| BarStyle::Meme(i as u16))
+}
+
+/// What the setting of a meme starts with, before its name.
+const MEME: &str = "meme:";
+/// More files than this are hardly meant.
+const MEME_LIMIT: usize = 200;
+
+pub(crate) struct Meme {
+    pub name: String,
+    path: PathBuf,
+}
+
+impl Meme {
+    pub(crate) fn key(&self) -> String {
+        format!("{MEME}{}", self.name)
+    }
+}
+
+pub(crate) fn memes_dir() -> PathBuf {
+    store::data_dir().join("memes")
+}
+
+/// The pictures in the memes folder, in the order of their file names. Read once, so
+/// a file added later shows after a restart.
+pub(crate) fn memes() -> &'static [Meme] {
+    static MEMES: OnceLock<Vec<Meme>> = OnceLock::new();
+    MEMES.get_or_init(|| read_memes(&memes_dir()))
+}
+
+fn read_memes(dir: &std::path::Path) -> Vec<Meme> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|f| f.path()).filter(|p| {
+        let kind = p.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
+        ["gif", "webp", "png", "jpg", "jpeg"].contains(&kind.as_str()) && p.is_file()
+    }).collect();
+    files.sort();
+    let mut memes: Vec<Meme> = Vec::new();
+    for path in files {
+        // "01 Nyan Cat.gif": the number only sorts
+        let stem = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        let name = stem.trim_start_matches(|c: char| c.is_ascii_digit() || " .-_".contains(c)).trim();
+        let name = if name.is_empty() { stem } else { name.to_string() };
+        if memes.len() < MEME_LIMIT && memes.iter().all(|m| m.name != name) {
+            memes.push(Meme { name, path });
+        }
+    }
+    memes
 }
 
 const RAINBOW: [u32; 6] = [0xFF3B30, 0xFF9500, 0xFFD60A, 0x34C759, 0x0A84FF, 0xAF52DE];
 /// How tall the figures are, and how wide for that (the drawings are twice as large).
 const FIGURE_H: f32 = 30.0;
+/// Pictures are taller: a photo needs the room to be recognised.
+const PICTURE_H: f32 = 40.0;
+const PICTURE_LIFT: f32 = 6.0;
 
 macro_rules! drawings {
     ($($name:literal),*) => {
@@ -57,7 +117,7 @@ macro_rules! drawings {
         const DRAWINGS: &[&str] = &[$($name),*];
     };
 }
-drawings!("cat-0", "cat-1", "pop-0", "pop-1", "rocket-0", "rocket-1", "duck-0", "duck-1", "dog-0", "dog-1", "tail-0", "tail-1");
+drawings!("rocket-0", "rocket-1", "duck-0", "duck-1", "dog-0", "dog-1", "tail-0", "tail-1");
 
 /// What a bar shows right now.
 #[derive(Clone, Copy)]
@@ -96,6 +156,26 @@ impl Bar {
         div().absolute().left(px(left)).w(px((right - left).max(0.0))).h(px(h)).top(px((self.h - h) / 2.0))
     }
 
+    /// Nyan Cat's ribbon up to `x`: pieces that step up and down by turns.
+    fn ribbon(&self, x: f32) -> AnyElement {
+        const PIECE: f32 = 14.0;
+        const STRIPE: f32 = 3.0;
+        let flap = self.step(5.0);
+        self.strip(0.0, x, STRIPE * 6.0 + 1.5).child(canvas(|_, _, _| {}, move |b, _, window, _| {
+            let w = f32::from(b.size.width);
+            for i in 0..(w / PIECE).ceil() as usize {
+                // counted from the cat, so the ribbon follows it instead of flickering
+                let right = w - i as f32 * PIECE;
+                let left = (right - PIECE).max(0.0);
+                let up = if (i + flap) % 2 == 0 { 0.0 } else { 1.5 };
+                for (n, color) in RAINBOW.into_iter().enumerate() {
+                    let at = Bounds::new(point(b.origin.x + px(left), b.origin.y + px(up + n as f32 * STRIPE)), size(px(right - left), px(STRIPE)));
+                    window.paint_quad(fill(at, rgb(color)));
+                }
+            }
+        }).size_full()).into_any_element()
+    }
+
     /// A drawing with its centre at `x`, `lift` px above the bar's.
     fn figure(&self, name: &str, step: usize, x: f32, w: f32, lift: f32) -> AnyElement {
         img(SharedString::from(format!("bar/{name}-{step}.svg")))
@@ -113,6 +193,7 @@ pub(crate) fn reach(style: BarStyle) -> f32 {
     match style {
         BarStyle::Classic | BarStyle::Rainbow => 0.0,
         BarStyle::Duck => 25.0,
+        BarStyle::Custom | BarStyle::Meme(_) => PICTURE_H / 2.0 + PICTURE_LIFT,
         _ => 18.0,
     }
 }
@@ -144,32 +225,6 @@ pub(crate) fn played(style: BarStyle, bar: Bar) -> Option<Played> {
                     window.paint_quad(fill(at, linear_gradient(90., linear_color_stop(hue(i), 0.), linear_color_stop(hue(i + 1), 1.))));
                 }
             }).size_full()).into_any_element()], vec![])
-        }
-        BarStyle::RainbowCat => {
-            let flap = bar.step(5.0);
-            let lift = 1.0 + bar.bob(1.1, 1.5);
-            let trail = bar.strip(0.0, x - 8.0, 14.0).child(canvas(|_, _, _| {}, move |b, _, window, _| {
-                // pieces that step up and down by turns, like a ribbon in the wind
-                const PIECE: f32 = 14.0;
-                let (w, stripe) = (f32::from(b.size.width), 2.0);
-                let pieces = (w / PIECE).ceil() as usize;
-                for i in 0..pieces {
-                    // counted from the cat, so the ribbon follows it instead of flickering
-                    let right = w - i as f32 * PIECE;
-                    let left = (right - PIECE).max(0.0);
-                    let up = if (i + flap) % 2 == 0 { 0.0 } else { 1.5 };
-                    for (n, color) in RAINBOW.into_iter().enumerate() {
-                        let at = Bounds::new(point(b.origin.x + px(left), b.origin.y + px(up + n as f32 * stripe)), size(px(right - left), px(stripe)));
-                        window.paint_quad(fill(at, rgb(color)));
-                    }
-                }
-            }).size_full());
-            (vec![trail.into_any_element()], vec![bar.figure("cat", flap, x, 43.0, lift)])
-        }
-        BarStyle::PopCat => {
-            // a quick pop twice a second, and open wide while dragged
-            let open = bar.held || (bar.time * 2.0).rem_euclid(1.0) < 0.42;
-            (vec![bar.strip(0.0, x, bar.h).bg(bar.accent).into_any_element()], vec![bar.figure("pop", open as usize, x, FIGURE_H, if open { 2.5 } else { 1.0 })])
         }
         BarStyle::Rocket => {
             let mid = x * 0.6;
@@ -231,39 +286,59 @@ pub(crate) fn played(style: BarStyle, bar: Bar) -> Option<Played> {
                 vec![bar.figure("tail", step, back / 2.0, back, hop), bar.figure("dog", step, head, front, hop)],
             )
         }
-        BarStyle::Custom => {
-            let (picture, w) = custom_frame(bar.time)?;
-            let picture = img(ImageSource::Render(picture)).absolute().left(px(x - w / 2.0)).top(px((bar.h - FIGURE_H) / 2.0 - 3.0)).w(px(w)).h(px(FIGURE_H));
-            (vec![bar.strip(0.0, x, bar.h).bg(bar.accent).into_any_element()], vec![picture.into_any_element()])
+        BarStyle::Custom | BarStyle::Meme(_) => {
+            let (picture, w) = picture_at(style, bar.time)?;
+            let nyan = matches!(style, BarStyle::Meme(i) if memes()[i as usize].name.to_lowercase().contains("nyan"));
+            // Nyan Cat flies in the middle of its ribbon, the others stand on the bar
+            let (lift, trail) = if nyan { (0.0, bar.ribbon(x - w * 0.2)) } else { (PICTURE_LIFT, bar.strip(0.0, x, bar.h).bg(bar.accent).into_any_element()) };
+            let picture = img(ImageSource::Render(picture)).absolute().left(px(x - w / 2.0)).top(px((bar.h - PICTURE_H) / 2.0 - lift)).w(px(w)).h(px(PICTURE_H));
+            (vec![trail], vec![picture.into_any_element()])
         }
     };
     Some(Played { trail, figure })
 }
 
-// ---- the user's own picture ------------------------------------------------
+// ---- pictures: the user's own and the memes ---------------------------------
 
-/// The picture's frames with their durations in ms.
+/// A picture's frames with their durations in ms.
 type Frames = Vec<(Arc<RenderImage>, u32)>;
 
-enum Custom {
-    Unread,
-    Reading,
+enum Slot {
+    /// waits for the reading thread
+    Wanted,
     Missing,
     Ready(Frames),
 }
 
-static CUSTOM: Mutex<Custom> = Mutex::new(Custom::Unread);
+struct Pictures {
+    list: Vec<(BarStyle, Slot)>,
+    /// a thread is reading the wanted ones
+    reading: bool,
+}
+
+static PICTURES: Mutex<Pictures> = Mutex::new(Pictures { list: Vec::new(), reading: false });
 /// Larger files are hardly meant as a small figure.
 const CUSTOM_LIMIT: u64 = 20 << 20;
 
-fn custom_path() -> std::path::PathBuf {
+fn custom_path() -> PathBuf {
     store::data_dir().join("progress-picture")
 }
 
+fn read_picture(style: BarStyle) -> Option<Frames> {
+    let path = match style {
+        BarStyle::Meme(i) => memes().get(i as usize)?.path.clone(),
+        _ => custom_path(),
+    };
+    if std::fs::metadata(&path).ok()?.len() > CUSTOM_LIMIT {
+        return None;
+    }
+    read_frames(&std::fs::read(path).ok()?)
+}
+
 pub(crate) fn has_custom() -> bool {
-    match &*CUSTOM.lock() {
-        Custom::Ready(_) => true,
-        Custom::Missing => false,
+    match PICTURES.lock().list.iter().find(|(s, _)| *s == BarStyle::Custom) {
+        Some((_, Slot::Ready(_))) => true,
+        Some((_, Slot::Missing)) => false,
         _ => custom_path().is_file(),
     }
 }
@@ -277,49 +352,73 @@ pub(crate) fn set_custom(path: &std::path::Path) -> Option<Vec<Arc<RenderImage>>
     let bytes = std::fs::read(path).ok()?;
     let frames = read_frames(&bytes)?;
     std::fs::write(custom_path(), bytes).ok()?;
-    Some(match std::mem::replace(&mut *CUSTOM.lock(), Custom::Ready(frames)) {
-        Custom::Ready(old) => old.into_iter().map(|(picture, _)| picture).collect(),
-        _ => Vec::new(),
-    })
+    let mut p = PICTURES.lock();
+    let old = take(&mut p.list, |s| s == BarStyle::Custom);
+    p.list.push((BarStyle::Custom, Slot::Ready(frames)));
+    Some(old)
 }
 
-/// Reads the user's picture unless that has been done. Slow: not on the UI thread.
-pub(crate) fn load_custom() {
-    {
-        let mut custom = CUSTOM.lock();
-        if !matches!(*custom, Custom::Unread) {
-            return;
+/// Forgets every picture but the one in use, and returns their images for the caller to free.
+pub(crate) fn forget_unused() -> Vec<Arc<RenderImage>> {
+    let used = current();
+    take(&mut PICTURES.lock().list, |s| s != used)
+}
+
+fn take(list: &mut Vec<(BarStyle, Slot)>, which: impl Fn(BarStyle) -> bool) -> Vec<Arc<RenderImage>> {
+    let mut images = Vec::new();
+    list.retain_mut(|(style, slot)| {
+        let gone = which(*style);
+        if let (true, Slot::Ready(frames)) = (gone, slot) {
+            images.extend(frames.drain(..).map(|(picture, _)| picture));
         }
-        *custom = Custom::Reading;
-    }
-    let frames = std::fs::read(custom_path()).ok().and_then(|bytes| read_frames(&bytes));
-    let mut custom = CUSTOM.lock();
-    // a picture chosen meanwhile stays
-    if matches!(*custom, Custom::Reading) {
-        *custom = frames.map_or(Custom::Missing, Custom::Ready);
-    }
+        !gone
+    });
+    images
+}
+
+/// Whether pictures that were asked for are still being read.
+pub(crate) fn reading() -> bool {
+    PICTURES.lock().reading
 }
 
 fn read_frames(bytes: &[u8]) -> Option<Frames> {
     // twice the drawn height, for a sharp picture on a high-density screen
-    crate::ui::image_cache::small_frames(bytes, FIGURE_H as u32 * 2)
+    crate::ui::image_cache::small_frames(bytes, PICTURE_H as u32 * 2)
 }
 
-/// The frame to show at `time`, and its width. The file is read once, off the UI thread.
-fn custom_frame(time: f64) -> Option<(Arc<RenderImage>, f32)> {
-    match &*CUSTOM.lock() {
-        Custom::Ready(frames) => {
+/// The frame to show at `time`, and its width. A picture is read when it is first
+/// asked for, one after another and off the UI thread; until then this is None.
+fn picture_at(style: BarStyle, time: f64) -> Option<(Arc<RenderImage>, f32)> {
+    let mut p = PICTURES.lock();
+    match p.list.iter().find(|(s, _)| *s == style) {
+        Some((_, Slot::Ready(frames))) => {
             let picture = &frames[frame_at(frames.iter().map(|f| f.1), time)].0;
             let size = picture.size(0);
-            let w = FIGURE_H * size.width.0 as f32 / size.height.0.max(1) as f32;
-            Some((picture.clone(), w))
+            let w = PICTURE_H * size.width.0 as f32 / size.height.0.max(1) as f32;
+            return Some((picture.clone(), w));
         }
-        Custom::Unread => {
-            std::thread::spawn(load_custom);
-            None
-        }
-        _ => None,
+        Some(_) => return None,
+        None => p.list.push((style, Slot::Wanted)),
     }
+    if !std::mem::replace(&mut p.reading, true) {
+        std::thread::spawn(|| loop {
+            let next = {
+                let mut p = PICTURES.lock();
+                let next = p.list.iter().find(|(_, slot)| matches!(slot, Slot::Wanted)).map(|(s, _)| *s);
+                p.reading = next.is_some();
+                next
+            };
+            let Some(style) = next else { return };
+            // a damaged file must not leave the others waiting
+            let slot = std::panic::catch_unwind(|| read_picture(style)).ok().flatten().map_or(Slot::Missing, Slot::Ready);
+            let mut p = PICTURES.lock();
+            // one that was chosen or forgotten meanwhile stays as it is
+            if let Some((_, waiting)) = p.list.iter_mut().find(|(s, w)| *s == style && matches!(w, Slot::Wanted)) {
+                *waiting = slot;
+            }
+        });
+    }
+    None
 }
 
 /// Which of the frames (durations in ms) shows at `time` seconds.
@@ -337,7 +436,7 @@ fn frame_at(durations: impl Iterator<Item = u32> + Clone, time: f64) -> usize {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::{BarStyle, DRAWINGS, STYLES, drawing, frame_at, has_figure, read_frames};
+    use super::{BarStyle, DRAWINGS, STYLES, drawing, frame_at, has_figure, read_frames, read_memes};
 
     /// A GIF of `n` frames of its own colour, 70 ms each.
     pub(crate) fn gif(n: u8, w: u32, h: u32) -> Vec<u8> {
@@ -359,7 +458,8 @@ pub(crate) mod tests {
     fn a_gif_of_the_users_own_is_kept_small_with_its_timing() {
         let frames = read_frames(&gif(3, 200, 100)).unwrap();
         assert_eq!(frames.len(), 3);
-        assert!(frames.iter().all(|(picture, ms)| *ms == 70 && picture.size(0).width.0 == 120 && picture.size(0).height.0 == 60));
+        // twice as wide as tall, without the empty edge round it
+        assert!(frames.iter().all(|(picture, ms)| *ms == 70 && picture.size(0).height.0 == 80 && (155..=165).contains(&picture.size(0).width.0)));
         assert!(read_frames(b"not a picture").is_none());
     }
 
@@ -371,7 +471,20 @@ pub(crate) mod tests {
         for (i, (key, style, _)) in STYLES.iter().enumerate() {
             assert!(STYLES[..i].iter().all(|(k, s, _)| k != key && s != style), "{key}");
         }
-        assert!(!has_figure(BarStyle::Classic) && has_figure(BarStyle::PopCat));
+        assert!(!has_figure(BarStyle::Classic) && has_figure(BarStyle::Rocket) && has_figure(BarStyle::Meme(0)));
+    }
+
+    #[test]
+    fn memes_are_named_and_sorted_by_their_files() {
+        let dir = std::env::temp_dir().join(format!("streamtube-memes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["02 Pop Cat.gif", "01 Nyan Cat.GIF", "notes.txt", "67.png", "03 Pop Cat.webp"] {
+            std::fs::write(dir.join(name), b"").unwrap();
+        }
+        let names: Vec<String> = read_memes(&dir).into_iter().map(|m| m.name).collect();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(names, ["Nyan Cat", "Pop Cat", "67"]);
+        assert!(read_memes(&dir).is_empty());
     }
 
     #[test]
