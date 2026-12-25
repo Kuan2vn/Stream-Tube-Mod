@@ -71,6 +71,11 @@ pub const STYLES: &[(&str, Style, &str)] = &[
     ("icons", Style::Icons, "Icons"),
 ];
 
+/// What a pill leaves free of the tab row, in rem.
+pub const PILL_GAP: f32 = 0.4375;
+/// How much of its row stays free above the open tab in Chrome's style.
+pub const CHROME_GAP: f32 = 0.14;
+
 impl Style {
     pub fn named(name: &str) -> Self {
         STYLES.iter().find(|s| s.0 == name).map_or(Self::Chrome, |s| s.1)
@@ -88,9 +93,9 @@ impl Style {
     /// The height of a tab in a row this high, in rem.
     pub fn height_in(self, row: f32) -> f32 {
         match self {
-            Self::Chrome => row - 0.25,
+            Self::Chrome => row * (1. - CHROME_GAP),
             Self::Line | Self::Block => row,
-            Self::Pill | Self::Fill | Self::Icons => row - 0.4375,
+            Self::Pill | Self::Fill | Self::Icons => row - PILL_GAP,
         }
     }
 

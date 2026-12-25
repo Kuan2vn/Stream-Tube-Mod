@@ -1,14 +1,14 @@
 //! Application shell: routing, top bar, sidebar, overlays, keyboard shortcuts.
 use super::pages::*;
 use crate::i18n::{t, tf};
-use super::tab_look::{Hide, Place, Style, chrome_shape};
+use super::tab_look::{CHROME_GAP, Hide, PILL_GAP, Place, Style, chrome_shape};
 use super::*;
 use crate::api::innertube;
 use crate::api::{auth, types::{PlaylistItem, VideoItem}};
 use crate::player::controller::{KeyboardFeedback, Player, new_tab_player, player, set_active_player, tab_players};
 use crate::player::view::PlayerView;
 use crate::store;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::{Sizable as _, input::{Input, InputEvent, InputState}};
 
 // ───────────────────────── routes ─────────────────────────
 
@@ -98,7 +98,12 @@ fn bar(rem: f32) -> f32 {
     rem * store::settings_snapshot().top_bar_size.clamp(80, 140) as f32 / 100.
 }
 
-/// The toolbar's buttons and search box: they grow less than the rows, which only get airier.
+/// The search box and the sign-in button: as high as a tab's pill, with air around them.
+fn pill_height() -> f32 {
+    bar(TAB_ROW) - PILL_GAP
+}
+
+/// The toolbar's buttons: they grow less than the rows, which only get airier.
 fn tool() -> f32 {
     bar(2.).clamp(1.625, 2.25)
 }
@@ -3383,8 +3388,8 @@ impl AppView {
                 .items_center()
                 .justify_center()
                 .gap_2()
-                .h(rems(tool()))
-                .when(compact, |d| d.w(rems(tool())))
+                .h(rems(pill_height()))
+                .when(compact, |d| d.w(rems(pill_height())))
                 .when(!compact, |d| d.px_3())
                 .ml_1()
                 .rounded_full()
@@ -3395,7 +3400,7 @@ impl AppView {
                 .text_color(p.link)
                 .cursor_pointer()
                 .hover(move |s| s.bg(p.hover))
-                .child(icon("circle-user").size_5().text_color(p.link))
+                .child(icon("circle-user").size(rems(1.0625)).text_color(p.link))
                 .when(!compact, |d| d.child(t("Sign in")))
                 .when(compact, |d| d.tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new(t("Sign in")).build(window, cx)))
                 .on_click(|ev, window, cx| {
@@ -4149,7 +4154,12 @@ impl AppView {
         let row = slot == TabSlot::Row;
         // one that shows its icon only
         let small = slot == TabSlot::Rail || (row && look == Style::Icons && !active);
-        let height = if row { look.height_in(bar(TAB_ROW)) } else { tool() };
+        // tabs that stand on the bottom use the whole row they are in, the others keep their size
+        let row_height = bar(if look.stands() && !cx.global::<UiState>().tab_bar_open { TOOLBAR_ALONE } else { TAB_ROW });
+        // Chrome's leave a gap above; the same one below their names keeps those level with
+        // the buttons beside the tabs
+        let gap = if row && look == Style::Chrome { row_height * CHROME_GAP } else { 0. };
+        let height = if !row { tool() } else { look.height_in(row_height) - if active { 0. } else { gap } };
         let hover = if row && look == Style::Chrome && !p.dark { white().opacity(0.6) } else { p.hover.opacity(0.7) };
         let next_active = i + 1 == self.active_tab;
         let last = i + 1 == self.tabs.len();
@@ -4218,6 +4228,7 @@ impl AppView {
             .items_center()
             .gap_2()
             .h(rems(height))
+            .map(|d| if active { d.pb(rems(gap)) } else { d.mb(rems(gap)) })
             .relative()
             .pl(rems(if small || !row { 0.5 } else { 0.625 }))
             .pr(if active || pinned { px(4.) } else { px(8.) })
@@ -5137,7 +5148,8 @@ impl AppView {
     // ───── chrome ─────
 
     fn render_topbar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        localize_placeholder(&self.search, "Search or paste a YouTube link", window, cx);
+        let short = self.tabs_at(window) == TabsAt::Toolbar && !self.search.read(cx).focus_handle(cx).is_focused(window);
+        localize_placeholder(&self.search, if short { "Search videos" } else { "Search or paste a YouTube link" }, window, cx);
         let p = pal(cx);
         let can_back = !self.history.is_empty();
         let can_forward = !self.forward.is_empty();
@@ -5249,15 +5261,14 @@ impl AppView {
                     .flex_shrink(1.)
                     .min_w(px(160.))
                     // beside the tabs it is small until it is used
-                    .w(rems(if !with_tabs { 34. } else if searching { 24. } else { 14. }))
+                    .w(rems(if !with_tabs { 28. } else if searching { 24. } else { 12. }))
                     .when(with_tabs, |d| d.flex_none())
                     .child(
                         div()
                             .flex()
                             .flex_1()
-                            .h(rems(tool()))
+                            .h(rems(pill_height()))
                             .items_center()
-                            .text_sm()
                             .pl_0p5()
                             .pr_1()
                             .rounded_full()
@@ -5275,12 +5286,12 @@ impl AppView {
                                     .flex_none()
                                     .items_center()
                                     .justify_center()
-                                    .size_6()
-                                    .ml_1()
+                                    .size(rems(1.375))
+                                    .ml_0p5()
                                     .rounded_full()
                                     .cursor_pointer()
                                     .hover(move |s| s.bg(p.hover))
-                                    .child(icon("search").size_4().text_color(if searching { p.text } else { p.text2 }))
+                                    .child(icon("search").size_3p5().text_color(if searching { p.text } else { p.text2 }))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         let q = this.search.read(cx).value().to_string();
                                         if q.trim().is_empty() {
@@ -5291,7 +5302,7 @@ impl AppView {
                                         }
                                     })),
                             )
-                            .child(div().flex_1().min_w_0().child(Input::new(&self.search).appearance(false).cleanable(true)))
+                            .child(div().flex_1().min_w_0().child(Input::new(&self.search).xsmall().appearance(false).cleanable(true)))
                             // the key that jumps here
                             .when(empty && !searching && wide, |d| {
                                 d.child(
@@ -5300,7 +5311,7 @@ impl AppView {
                                         .flex_none()
                                         .items_center()
                                         .justify_center()
-                                        .size_5()
+                                        .size(rems(1.125))
                                         .mr_1()
                                         .rounded_md()
                                         .border_1()
@@ -5318,7 +5329,7 @@ impl AppView {
                                     .id("suggestions")
                                     .when(cfg!(target_os = "linux"), |d| d.occlude())
                                     .absolute()
-                                    .top(rems(tool() + 0.375))
+                                    .top(rems(pill_height() + 0.5))
                                     .left_0()
                                     .right_0()
                                     .py_2()
