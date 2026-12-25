@@ -298,6 +298,8 @@ fn vi_custom_extra(source: &str) -> Option<&'static str> {
         "A at {0}. Mark B to repeat." => "A ở {0}. Đánh dấu B để lặp lại.",
         "A-B repeat is not available on live streams" => "Không thể lặp đoạn A-B khi xem trực tiếp",
         "A-B repeat off" => "Đã tắt lặp đoạn A-B",
+        "More options" => "Tùy chọn khác",
+        "Copy URL at {0}" => "Sao chép URL tại {0}",
         "Clear A-B repeat" => "Xóa đoạn lặp A-B",
         "B must come after A" => "B phải nằm sau A",
         "Mark A (start)" => "Đánh dấu A (điểm đầu)",

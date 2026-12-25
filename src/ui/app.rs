@@ -1890,6 +1890,85 @@ mod shots {
         });
     }
 
+    /// The video's right-click menu: its second page and back, and the A-B rows that
+    /// move to the first page once a mark is set.
+    #[::core::prelude::v1::test]
+    #[ignore = "starts a native window and plays a public YouTube video"]
+    fn player_menu_in_two_pages() {
+        run_app(size(px(1280.), px(860.)), |s| {
+            s.default_quality = 720;
+            s.theme = "dark".into();
+            s.app_language = serde_json::from_str("\"vi\"").unwrap();
+            s.restore_tabs = false;
+        }, async move |window, app, cx| {
+            let wait = async |ms: u64, cx: &mut AsyncApp| cx.background_executor().timer(Duration::from_millis(ms)).await;
+            let send = |event: PlatformInput, cx: &mut AsyncApp| { let _ = window.update(cx, |_, w, cx| { w.dispatch_event(event, cx); }); };
+            let shot = |name: &str, cx: &mut AsyncApp| { let _ = window.update(cx, |_, w, _| save(w, name)); };
+            let rows = |cx: &mut AsyncApp| cx.update(|cx| match &cx.global::<OpenMenu>().0 {
+                Some((_, MenuContent::Player(items))) => items.clone(),
+                _ => Vec::new(),
+            });
+            window.update(cx, |_, w, cx| { crate::ui::apply_theme(Some(w), cx); app.update(cx, |app, cx| app.go(Route::Watch { id: "aqz-KE-bpKQ".into(), playlist: None, start: Some(300.) }, w, cx)) })?;
+            wait(7000, cx).await;
+            let slot = cx.update(|cx| cx.global::<crate::ui::slot::PlayerSlot>().0.get()).ok_or_else(|| anyhow::anyhow!("no player on the page"))?;
+            let at = slot.origin + point(px(200.), px(40.));
+            let press = |button: MouseButton, position: Point<Pixels>, cx: &mut AsyncApp| {
+                send(PlatformInput::MouseMove(MouseMoveEvent { position, ..Default::default() }), cx);
+                send(PlatformInput::MouseDown(MouseDownEvent { button, position, click_count: 1, ..Default::default() }), cx);
+                send(PlatformInput::MouseUp(MouseUpEvent { button, position, click_count: 1, ..Default::default() }), cx);
+            };
+            // the middle of row `n`: 8 px of padding, 40 px rows, 9 px lines
+            let row = |items: &[MenuItem], n: usize| at + point(px(90.), px(28. + 40. * n as f32 + 9. * items[..=n].iter().filter(|i| i.divider).count() as f32));
+            let print = |name: &str, items: &[MenuItem]| for i in items {
+                println!("MENU {name} {}{}", if i.divider { "---- " } else { "     " }, i.label);
+            };
+            press(MouseButton::Right, at, cx);
+            wait(400, cx).await;
+            let first = rows(cx);
+            print("first", &first);
+            shot("menu-first", cx);
+            anyhow::ensure!(first.len() <= 9 && first.last().is_some_and(|i| i.submenu), "{} rows", first.len());
+            press(MouseButton::Left, row(&first, first.len() - 1), cx);
+            wait(400, cx).await;
+            let second = rows(cx);
+            print("more", &second);
+            shot("menu-more", cx);
+            anyhow::ensure!(second.len() > first.len() && second[0].icon == "arrow-left", "no second page");
+            // mark A there: its rows come to the first page
+            press(MouseButton::Left, row(&second, 1), cx);
+            wait(300, cx).await;
+            anyhow::ensure!(rows(cx).is_empty() && cx.update(|cx| player(cx).read(cx).ab_a.is_some()), "mark A was not set");
+            press(MouseButton::Right, at, cx);
+            wait(400, cx).await;
+            let marked = rows(cx);
+            print("marked", &marked);
+            shot("menu-marked", cx);
+            anyhow::ensure!(marked.len() == first.len() + 3, "{} rows with a mark", marked.len());
+            // to the second page and back
+            press(MouseButton::Left, row(&marked, marked.len() - 1), cx);
+            wait(300, cx).await;
+            press(MouseButton::Left, row(&rows(cx), 0), cx);
+            wait(300, cx).await;
+            anyhow::ensure!(rows(cx).len() == marked.len(), "Back did not go back");
+            // the small picture-in-picture window: the menu fits in it and scrolls
+            cx.update(|cx| { cx.set_global(OpenMenu(None)); crate::ui::pip::open(cx); });
+            wait(1200, cx).await;
+            let pip = cx.update(|cx| crate::ui::pip::handle(cx)).ok_or_else(|| anyhow::anyhow!("no picture-in-picture window"))?;
+            let position = point(px(120.), px(60.));
+            let _ = pip.update(cx, |_, w, cx| w.dispatch_event(PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Right, position, click_count: 1, ..Default::default() }), cx));
+            wait(400, cx).await;
+            let _ = pip.update(cx, |_, w, _| save(w, "menu-pip"));
+            let small = rows(cx);
+            print("pip", &small);
+            let turn = small.last().ok_or_else(|| anyhow::anyhow!("no menu in picture-in-picture"))?.action.clone();
+            let _ = pip.update(cx, |_, w, cx| turn(w, cx));
+            wait(400, cx).await;
+            let _ = pip.update(cx, |_, w, _| save(w, "menu-pip-more"));
+            anyhow::ensure!(rows(cx).first().is_some_and(|i| i.icon == "arrow-left"), "no second page in picture-in-picture");
+            Ok(())
+        });
+    }
+
     /// The smaller player, the lights on the seek bar, the Incognito note that can be
     /// hidden, and progress bars that go out to a .zip and come back.
     #[::core::prelude::v1::test]
@@ -7885,6 +7964,8 @@ fn menu_id(pos: Point<Pixels>) -> SharedString {
 
 fn player_menu(pos: Point<Pixels>, items: Vec<MenuItem>, max_h: Pixels) -> AnyElement {
     let text = hsla(0., 0., 0.933, 1.);
+    // each page of the menu settles into place and starts at its top
+    let page = SharedString::from(format!("{}-{}", menu_id(pos), items.first().map_or("", |it| it.icon)));
     let rows = items.into_iter().enumerate().map(move |(i, it)| {
         let act = it.action.clone();
         div()
@@ -7904,6 +7985,7 @@ fn player_menu(pos: Point<Pixels>, items: Vec<MenuItem>, max_h: Pixels) -> AnyEl
                     .child(div().w(px(44.)).flex_none().flex().justify_center().child(icon(it.icon).size(px(20.)).text_color(text)))
                     .child(div().flex_1().pr_4().child(it.label.clone()))
                     .when_some(it.checked, |d, on| d.child(menu_checkbox(on)))
+                    .when(it.submenu, |d| d.child(icon("chevron-right").size_4().text_color(text)))
                     .on_click(move |_, window, cx| {
                         cx.set_global(OpenMenu(None));
                         act(window, cx);
@@ -7914,7 +7996,7 @@ fn player_menu(pos: Point<Pixels>, items: Vec<MenuItem>, max_h: Pixels) -> AnyEl
     deferred(
         anchored().position(pos).snap_to_window_with_margin(px(8.)).child(
             div()
-                .id("ctx-menu")
+                .id(page.clone())
                 .occlude()
                 .w(px(270.))
                 .max_h(max_h)
@@ -7928,7 +8010,7 @@ fn player_menu(pos: Point<Pixels>, items: Vec<MenuItem>, max_h: Pixels) -> AnyEl
                     cx.refresh_windows();
                 })
                 .children(rows)
-                .with_animation(menu_id(pos), menu_in(), |d, t| d.opacity(t).mt(px(-6. * (1. - t)))),
+                .with_animation(page, menu_in(), |d, t| d.opacity(t).mt(px(-6. * (1. - t)))),
         ),
     )
     .with_priority(3)

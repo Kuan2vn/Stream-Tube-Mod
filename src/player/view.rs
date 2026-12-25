@@ -1186,8 +1186,7 @@ impl Render for PlayerView {
                         }
                         cx.stop_propagation();
                         this.menu = None;
-                        let items = context_items(&this.player, this.pip, cx);
-                        crate::ui::app::open_player_menu(ev.position, items, window, cx);
+                        open_context_menu(&this.player, this.pip, ev.position, false, window, cx);
                     }),
                 )
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -1772,9 +1771,31 @@ impl PlayerView {
 /// How far behind the end of a live stream's window still counts as live.
 const LIVE_EDGE_SLACK: f64 = 20.0;
 
-/// The video's right-click menu: youtube.com's items in youtube.com's order,
-/// then the app's own actions below a divider.
-fn context_items(player: &Entity<Player>, pip: bool, cx: &App) -> Vec<crate::ui::app::MenuItem> {
+/// Opens the video's right-click menu, or with `more` its second page. Moving
+/// between the two builds the rows anew, so they show the state of that moment.
+fn open_context_menu(player: &Entity<Player>, pip: bool, pos: Point<Pixels>, more: bool, window: &mut Window, cx: &mut App) {
+    use crate::ui::app::MenuItem;
+    let (mut items, second) = context_items(player, pip, cx);
+    let turn = {
+        let player = player.clone();
+        move |window: &mut Window, cx: &mut App| open_context_menu(&player, pip, pos, !more, window, cx)
+    };
+    if more {
+        items = second;
+        // a line below "Back"
+        if let Some(first) = items.first_mut() {
+            first.divider = true;
+        }
+        items.insert(0, MenuItem::new("arrow-left", translate("Back"), turn));
+    } else {
+        items.push(MenuItem::new("ellipsis", translate("More options"), turn).submenu().divider(true));
+    }
+    crate::ui::app::open_player_menu(pos, items, window, cx);
+}
+
+/// The rows of the video's right-click menu, in groups of what they do: the ones
+/// used often, and the rest, which wait behind "More options".
+pub(crate) fn context_items(player: &Entity<Player>, pip: bool, cx: &App) -> (Vec<crate::ui::app::MenuItem>, Vec<crate::ui::app::MenuItem>) {
     use crate::ui::app::MenuItem;
     let pl = player.read(cx);
     let ui = *cx.global::<UiState>();
@@ -1788,129 +1809,36 @@ fn context_items(player: &Entity<Player>, pip: bool, cx: &App) -> Vec<crate::ui:
     }).unwrap_or_default();
     let t = pl.time.max(0.0) as u64;
     let looping = pl.loop_video;
-    let ab_a = pl.ab_a;
-    let ab_b = pl.ab_b;
+    let (ab_a, ab_b) = (pl.ab_a, pl.ab_b);
     let stats = pl.show_stats;
     let live = pl.is_live();
     let can_step = pl.video.is_some() && !pl.loading && !pl.audio_only;
     let fill = ui.windowed;
+    let music = crate::ui::music::on(cx);
     let debug = {
         let mut lines = vec![format!("Stream Tube {}", crate::updater::current_version())];
         lines.extend(pl.stats().into_iter().map(|(k, v)| format!("{k}: {v}")));
         lines.join("\n")
     };
-    let mut items = Vec::new();
+    // a row that does something to the player
+    let row = |icon: &'static str, label: SharedString, act: fn(&mut Player, &mut Context<Player>)| {
+        let player = player.clone();
+        MenuItem::new(icon, label, move |_, cx| player.update(cx, act))
+    };
+
+    // how it plays
+    let mut playback = Vec::new();
     // youtube.com has no Loop for live streams
     if !live {
-        let p_loop = player.clone();
-        items.push(
-            MenuItem::new("repeat", translate("Loop"), move |_, cx| {
-                p_loop.update(cx, |p, cx| {
-                    p.set_loop(!looping);
-                    cx.notify()
-                })
+        playback.push(
+            row("repeat", translate("Loop").into(), |p, cx| {
+                p.set_loop(!p.loop_video);
+                cx.notify()
             })
             .checked(looping),
         );
-        // A-B repeat: mark the start and end of the section to loop
-        let label_a = match ab_a {
-            Some(a) => tf!("Mark A ({0})", crate::api::json::format_duration(a as u64)),
-            None => translate("Mark A (start)").to_string(),
-        };
-        let p_a = player.clone();
-        items.push(MenuItem::new("flag", label_a, move |_, cx| p_a.update(cx, |p, cx| p.ab_mark_a(cx))));
-        let label_b = match ab_b {
-            Some(b) => tf!("Mark B ({0})", crate::api::json::format_duration(b as u64)),
-            None => translate("Mark B (end)").to_string(),
-        };
-        let p_b = player.clone();
-        items.push(MenuItem::new("flag", label_b, move |_, cx| p_b.update(cx, |p, cx| p.ab_mark_b(cx))));
-        if ab_a.is_some() || ab_b.is_some() {
-            let p_clear = player.clone();
-            items.push(MenuItem::new("x", translate("Clear A-B repeat"), move |_, cx| p_clear.update(cx, |p, cx| p.ab_clear(cx))));
-        }
     }
-    // the control bar's Miniplayer button
-    if !pip && !ui.shorts {
-        items.push(MenuItem::new("picture-in-picture-2", translate("Miniplayer"), |window, cx| {
-            if store::settings_snapshot().pip_always_on_top {
-                crate::ui::app::exit_fullscreen(window, cx);
-                crate::ui::pip::open(cx);
-            } else {
-                crate::ui::app::go_back_keep_playing(window, cx);
-            }
-        }));
-    }
-    if !id.is_empty() {
-        let id1 = id.clone();
-        items.push(MenuItem::new("link", translate("Copy video URL"), move |_, cx| {
-            crate::ui::copy_to_clipboard(format!("https://youtu.be/{id1}"), cx);
-        }));
-        // a live stream has no fixed position to link to
-        if !live {
-            let id2 = id.clone();
-            items.push(MenuItem::new("link", translate("Copy video URL at current time"), move |_, cx| {
-                crate::ui::copy_to_clipboard(format!("https://youtu.be/{id2}?t={t}"), cx);
-            }));
-        }
-        let id3 = id.clone();
-        items.push(MenuItem::new("code", translate("Copy embed code"), move |_, cx| {
-            crate::ui::copy_text_to_clipboard(
-                format!(
-                    "<iframe width=\"560\" height=\"315\" src=\"https://www.youtube.com/embed/{id3}\" title=\"YouTube video player\" frameborder=\"0\" allow=\"accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share\" referrerpolicy=\"strict-origin-when-cross-origin\" allowfullscreen></iframe>"
-                ),
-                cx,
-            );
-        }));
-    }
-    items.push(MenuItem::new("bug", translate("Copy debug info"), move |_, cx| {
-        crate::ui::copy_text_to_clipboard(debug.clone(), cx);
-    }));
-    {
-        // fetch the streams again and carry on from the same moment
-        let player = player.clone();
-        items.push(MenuItem::new("circle-question-mark", translate("Troubleshoot playback issue"), move |_, cx| {
-            player.update(cx, |p, cx| {
-                if let Some(v) = p.video.clone() {
-                    crate::api::streams::invalidate(&v.id);
-                    let time = (!live && p.time > 1.0).then_some(p.time);
-                    p.play(v, time, cx);
-                    crate::ui::toast(cx, translate("Reloading the video"));
-                }
-            })
-        }));
-    }
-    {
-        let player = player.clone();
-        items.push(MenuItem::new("info", translate("Stats for nerds"), move |_, cx| {
-            player.update(cx, |p, cx| {
-                p.show_stats = !stats;
-                cx.notify()
-            })
-        }).checked(stats));
-    }
-    // the app's own actions
-    let first_extra = items.len();
-    // the picture-in-picture window has no tabs to open one in
-    if !pip && !id.is_empty() {
-        let (id, shorts, playback) = (id.clone(), ui.shorts, player.clone());
-        items.extend(crate::ui::app::open_as_items(move |cx| {
-            // the same video twice at once helps no one
-            playback.update(cx, |p, cx| if !p.paused { p.toggle_pause(cx) });
-            if shorts { Route::Shorts(Some(id.clone())) } else { Route::Watch { id: id.clone(), playlist: None, start: (!live && t > 1).then_some(t as f64) } }
-        }));
-    }
-    {
-        let player = player.clone();
-        items.push(MenuItem::new("camera", translate("Screenshot"), move |_, cx| player.update(cx, |p, cx| p.screenshot(cx))));
-    }
-    if !title.is_empty() {
-        items.push(MenuItem::new("copy", translate("Copy title"), move |_, cx| {
-            crate::ui::copy_text_to_clipboard(title.clone(), cx);
-        }));
-    }
-    let music = crate::ui::music::on(cx);
-    items.push(
+    playback.push(
         MenuItem::new("music", translate("Music mode"), move |window, cx| {
             if !music {
                 crate::ui::app::exit_fullscreen(window, cx);
@@ -1919,45 +1847,145 @@ fn context_items(player: &Entity<Player>, pip: bool, cx: &App) -> Vec<crate::ui:
         })
         .checked(music),
     );
+    // A-B repeat: mark the start and end of the section to loop
+    let mut section = Vec::new();
+    if !live {
+        let label_a = match ab_a {
+            Some(a) => tf!("Mark A ({0})", crate::api::json::format_duration(a as u64)),
+            None => translate("Mark A (start)").to_string(),
+        };
+        let label_b = match ab_b {
+            Some(b) => tf!("Mark B ({0})", crate::api::json::format_duration(b as u64)),
+            None => translate("Mark B (end)").to_string(),
+        };
+        section.push(row("flag", label_a.into(), |p, cx| p.ab_mark_a(cx)));
+        section.push(row("flag", label_b.into(), |p, cx| p.ab_mark_b(cx)));
+        if ab_a.is_some() || ab_b.is_some() {
+            section.push(row("x", translate("Clear A-B repeat").into(), |p, cx| p.ab_clear(cx)));
+        }
+    }
+    let mut frames = Vec::new();
+    if can_step && !live {
+        frames.push(row("chevron-left", format!("{} (,)", translate("Previous frame")).into(), |p, cx| step_frame(p, false, cx)));
+        frames.push(row("chevron-right", format!("{} (.)", translate("Next frame")).into(), |p, cx| step_frame(p, true, cx)));
+    }
+
+    // what to take from it
+    let (mut take, mut copies) = (Vec::new(), Vec::new());
+    if !id.is_empty() {
+        let url = format!("https://youtu.be/{id}");
+        let at_time = format!("{url}?t={t}");
+        let plain = MenuItem::new("link", translate("Copy video URL"), move |_, cx| {
+            crate::ui::copy_to_clipboard(url.clone(), cx);
+        });
+        // a live stream has no fixed position to link to
+        if live {
+            take.push(plain);
+        } else {
+            take.push(MenuItem::new("link", tf!("Copy URL at {0}", crate::api::json::format_duration(t)), move |_, cx| {
+                crate::ui::copy_to_clipboard(at_time.clone(), cx);
+            }));
+            copies.push(plain);
+        }
+    }
+    take.push(row("camera", translate("Screenshot").into(), |p, cx| p.screenshot(cx)));
+    if !title.is_empty() {
+        copies.push(MenuItem::new("copy", translate("Copy title"), move |_, cx| {
+            crate::ui::copy_text_to_clipboard(title.clone(), cx);
+        }));
+    }
+    if !id.is_empty() {
+        let id = id.clone();
+        copies.push(MenuItem::new("code", translate("Copy embed code"), move |_, cx| {
+            crate::ui::copy_text_to_clipboard(
+                format!(
+                    "<iframe width=\"560\" height=\"315\" src=\"https://www.youtube.com/embed/{id}\" title=\"YouTube video player\" frameborder=\"0\" allow=\"accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share\" referrerpolicy=\"strict-origin-when-cross-origin\" allowfullscreen></iframe>"
+                ),
+                cx,
+            );
+        }));
+    }
+
+    // where it plays
+    let (mut place, mut elsewhere) = (Vec::new(), Vec::new());
     if !pip {
-        items.push(MenuItem::new(if fill { "shrink" } else { "expand" }, translate(if fill { "Exit full window" } else { "Fill the window" }), |window, cx| {
+        place.push(MenuItem::new(if fill { "shrink" } else { "expand" }, translate(if fill { "Exit full window" } else { "Fill the window" }), |window, cx| {
             crate::ui::app::toggle_windowed_fullscreen(window, cx);
         }));
     }
-    {
-        let player = player.clone();
-        items.push(MenuItem::new("external-link", translate("Open in external player"), move |_, cx| {
-            let (id, time) = {
-                let p = player.read(cx);
-                (p.video.as_ref().map(|v| v.id.clone()), p.time)
-            };
-            if let Some(id) = id {
-                player.update(cx, |p, cx| p.set_paused(true, cx));
-                crate::downloads::open_external_at(&id, time, cx);
+    // the picture-in-picture window has no tabs to open one in
+    if !pip && !id.is_empty() {
+        let (shorts, playing) = (ui.shorts, player.clone());
+        place.extend(crate::ui::app::open_as_items(move |cx| {
+            // the same video twice at once helps no one
+            playing.update(cx, |p, cx| if !p.paused { p.toggle_pause(cx) });
+            if shorts { Route::Shorts(Some(id.clone())) } else { Route::Watch { id: id.clone(), playlist: None, start: (!live && t > 1).then_some(t as f64) } }
+        }));
+    }
+    // the control bar's Miniplayer button
+    if !pip && !ui.shorts {
+        elsewhere.push(MenuItem::new("picture-in-picture-2", translate("Miniplayer"), |window, cx| {
+            if store::settings_snapshot().pip_always_on_top {
+                crate::ui::app::exit_fullscreen(window, cx);
+                crate::ui::pip::open(cx);
+            } else {
+                crate::ui::app::go_back_keep_playing(window, cx);
             }
         }));
     }
-    if can_step && !live {
-        for (forward, icon, label, key) in [
-            (false, "chevron-left", translate("Previous frame"), ','),
-            (true, "chevron-right", translate("Next frame"), '.'),
-        ] {
-            let player = player.clone();
-            items.push(MenuItem::new(icon, format!("{label} ({key})"), move |_, cx| {
-                player.update(cx, |p, cx| {
-                    if !p.paused {
-                        p.set_paused(true, cx);
-                    }
-                    p.frame_step(forward);
-                    cx.notify();
-                });
-            }));
+    elsewhere.push(row("external-link", translate("Open in external player").into(), |p, cx| {
+        if let Some(id) = p.video.as_ref().map(|v| v.id.clone()) {
+            p.set_paused(true, cx);
+            crate::downloads::open_external_at(&id, p.time, cx);
         }
+    }));
+
+    // when something is wrong
+    let help = vec![
+        row("info", translate("Stats for nerds").into(), |p, cx| {
+            p.show_stats = !p.show_stats;
+            cx.notify()
+        })
+        .checked(stats),
+        // fetch the streams again and carry on from the same moment
+        row("circle-question-mark", translate("Troubleshoot playback issue").into(), |p, cx| {
+            if let Some(v) = p.video.clone() {
+                crate::api::streams::invalidate(&v.id);
+                let time = (!p.is_live() && p.time > 1.0).then_some(p.time);
+                p.play(v, time, cx);
+                crate::ui::toast(cx, translate("Reloading the video"));
+            }
+        }),
+        MenuItem::new("bug", translate("Copy debug info"), move |_, cx| {
+            crate::ui::copy_text_to_clipboard(debug.clone(), cx);
+        }),
+    ];
+
+    // with a mark set, its rows are at hand: the other mark, and the way out
+    let (marked, unmarked) = if ab_a.is_some() || ab_b.is_some() { (section, Vec::new()) } else { (Vec::new(), section) };
+    let precise = unmarked.into_iter().chain(frames).collect();
+    (menu_groups([playback, marked, take, place]), menu_groups([precise, elsewhere, copies, help]))
+}
+
+/// The groups of a menu one after another, with a line between them.
+fn menu_groups<const N: usize>(groups: [Vec<crate::ui::app::MenuItem>; N]) -> Vec<crate::ui::app::MenuItem> {
+    let mut rows = Vec::new();
+    for mut group in groups {
+        if let Some(first) = group.first_mut() {
+            first.divider = !rows.is_empty();
+        }
+        rows.append(&mut group);
     }
-    if let Some(first) = items.get_mut(first_extra) {
-        first.divider = true;
+    rows
+}
+
+/// One frame on or back, on a paused video.
+fn step_frame(p: &mut Player, forward: bool, cx: &mut Context<Player>) {
+    if !p.paused {
+        p.set_paused(true, cx);
     }
-    items
+    p.frame_step(forward);
+    cx.notify();
 }
 
 /// The full player for the video `player` plays: its watch page (or the Shorts
