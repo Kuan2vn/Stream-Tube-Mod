@@ -1890,6 +1890,62 @@ mod shots {
         });
     }
 
+    /// Pictures of one glowing bar at rest, under the pointer, dragged and clicked, to lay
+    /// beside another player's.
+    #[::core::prelude::v1::test]
+    #[ignore = "starts a native window and plays a public YouTube video"]
+    fn the_light_up_close() {
+        run_app(size(px(1600.), px(900.)), |s| {
+            s.default_quality = 1080;
+            s.theme = "dark".into();
+            s.ui_scale = 1.25;
+            s.restore_tabs = false;
+            s.controls_hide_ms = 8000;
+            s.progress_style = std::env::var("LIGHT_STYLE").unwrap_or_else(|_| "light".into());
+            s.progress_light = std::env::var("LIGHT_MIX").unwrap_or_else(|_| "sea".into());
+        }, async move |window, app, cx| {
+            let wait = async |ms: u64, cx: &mut AsyncApp| cx.background_executor().timer(Duration::from_millis(ms)).await;
+            let send = |event: PlatformInput, cx: &mut AsyncApp| { let _ = window.update(cx, |_, w, cx| { w.dispatch_event(event, cx); }); };
+            let shot = |name: &str, cx: &mut AsyncApp| { let _ = window.update(cx, |_, w, _| save(w, name)); };
+            let start = std::env::var("LIGHT_AT").ok().and_then(|v| v.parse().ok()).unwrap_or(300.);
+            window.update(cx, |_, w, cx| { crate::ui::apply_theme(Some(w), cx); app.update(cx, |app, cx| app.go(Route::Watch { id: "aqz-KE-bpKQ".into(), playlist: None, start: Some(start) }, w, cx)) })?;
+            wait(8000, cx).await;
+            let slot = cx.update(|cx| cx.global::<crate::ui::slot::PlayerSlot>().0.get()).ok_or_else(|| anyhow::anyhow!("no player on the page"))?;
+            let p = cx.update(|cx| player(cx));
+            let bar = |x: f32| point(slot.left() + px(12.) + (slot.size.width - px(24.)) * x, slot.bottom() - px(70.));
+            let move_to = |at: Point<Pixels>, held: bool| PlatformInput::MouseMove(MouseMoveEvent { position: at, pressed_button: held.then_some(MouseButton::Left), ..Default::default() });
+            println!("SLOT {slot:?} scale {}", window.update(cx, |_, w, _| w.scale_factor())?);
+            for i in 0..3 {
+                send(move_to(slot.center() + point(px(i as f32), px(0.)), false), cx);
+                wait(300, cx).await;
+            }
+            shot("rest", cx);
+            println!("FRAC {}", cx.update(|cx| p.read(cx).time / p.read(cx).duration.max(1.)));
+            for i in 0..5 {
+                send(move_to(bar(0.35 + i as f32 * 0.001), false), cx);
+                wait(120, cx).await;
+            }
+            shot("hover", cx);
+            send(PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position: bar(0.65), click_count: 1, ..Default::default() }), cx);
+            wait(30, cx).await;
+            send(PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position: bar(0.65), click_count: 1, ..Default::default() }), cx);
+            for i in 0..5 {
+                wait(90, cx).await;
+                shot(&format!("click-{i}"), cx);
+            }
+            wait(1500, cx).await;
+            send(PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position: bar(0.65), click_count: 1, ..Default::default() }), cx);
+            for i in 0..14 {
+                send(move_to(bar(0.65 - i as f32 * 0.01), true), cx);
+                wait(40, cx).await;
+            }
+            shot("drag", cx);
+            send(PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position: bar(0.52), click_count: 1, ..Default::default() }), cx);
+            wait(1500, cx).await;
+            Ok(())
+        });
+    }
+
     /// The video's right-click menu: its second page and back, and the A-B rows that
     /// move to the first page once a mark is set.
     #[::core::prelude::v1::test]

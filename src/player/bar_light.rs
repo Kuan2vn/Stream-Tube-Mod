@@ -185,6 +185,45 @@ fn fire(d: f32, up: f32, turn: f32, [deep, mid, hot]: [[f32; 3]; 3]) -> ([f32; 3
 /// see vendor/gpui-pre-windows/PATCHES.md). Others lay it over.
 pub(crate) const ADDS: bool = cfg!(windows);
 
+/// What a bar's light does under the pointer and after a seek (see `bar_touch`), in px
+/// at normal size.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) struct Touches {
+    /// seeks: where, and how far each has run (0 to 1, then it is over)
+    pub rings: [(f32, f32); 3],
+    /// the sweep of a new video, and the spot under the pointer: where, and how strong
+    pub sweep: (f32, f32),
+    pub grip: (f32, f32),
+}
+
+impl Default for Touches {
+    fn default() -> Self {
+        Touches { rings: [(0.0, 1.0); 3], sweep: (0.0, 0.0), grip: (0.0, 0.0) }
+    }
+}
+
+impl Touches {
+    /// The spots along the bar: where, how far to the left and right, how strong.
+    pub(crate) fn spots(&self, w: f32) -> impl Iterator<Item = (f32, f32, f32, f32)> {
+        let rings = self.rings.into_iter().filter(|r| r.1 < 1.0).flat_map(move |(x, age)| {
+            let run = (1.0 - (1.0 - age).powi(3)) * 210.0;
+            let strength = (1.0 - age) * (1.0 - age) * 1.5;
+            [((x + run).min(w), 64.0, 26.0, strength), ((x - run).max(0.0), 26.0, 64.0, strength)]
+        });
+        rings.chain([(self.sweep.0, 150.0, 40.0, self.sweep.1)]).filter(|s| s.3 > 0.005)
+    }
+
+    fn any(&self) -> bool {
+        self.rings.iter().any(|r| r.1 < 1.0) || self.sweep.1 > 0.005 || self.grip.1 > 0.005
+    }
+}
+
+/// A soft spot `x` px from its middle, reaching `left` and `right` px.
+fn spot(x: f32, left: f32, right: f32) -> f32 {
+    let x = x / if x < 0.0 { left } else { right };
+    (-x * x * 3.4).exp()
+}
+
 /// A glowing bar at one moment, in px at normal size.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) struct Lamp {
@@ -204,6 +243,9 @@ pub(crate) struct Lamp {
     pub wave: f32,
     /// from the end of the played part to the start of the bar
     pub colors: [u32; 3],
+    /// how far the trail's light is out, 0 while it is dragged
+    pub bloom: f32,
+    pub touch: Touches,
 }
 
 /// A piece of the light from `from` to `to`, in columns of `step` px, with one more
@@ -226,6 +268,11 @@ struct Column {
     spread: f32,
     start: f32,
     wave: f32,
+    /// the spots of a touch: along the bar, under the pointer, and the flashes where a
+    /// seek began (how far away, how strong, how wide)
+    along: f32,
+    grip: f32,
+    flashes: [(f32, f32, f32); 3],
 }
 
 type Rgb = [f32; 3];
@@ -287,6 +334,12 @@ impl Lamp {
             spread: 1.0,
             start: smooth(-5.0, 7.0, start),
             wave: 0.0,
+            along: self.touch.spots(self.w).map(|(x, left, right, strength)| strength * spot(at - x, left, right)).sum(),
+            grip: self.touch.grip.1 * spot(at - self.touch.grip.0, 42.0, 42.0),
+            flashes: self.touch.rings.map(|(x, age)| {
+                let left = (1.0 - age).max(0.0).powi(2);
+                (at - x, left * left * 1.1, 7.0 + 26.0 * age)
+            }),
         };
         match self.shine {
             Shine::Trail => {
@@ -324,14 +377,14 @@ impl Lamp {
             Shine::Trail => {
                 if c.strength > 0.002 {
                     let across = 0.62 * (-(far / c.spread).powi(2)).exp() + 0.38 * (-far / (c.spread * 1.05)).exp();
-                    let cone = across * c.strength * (1.0 + (self.flowing(c.d, y) - 0.5) * 1.1);
+                    let cone = across * c.strength * (1.0 + (self.flowing(c.d, y) - 0.5) * 1.1) * (0.35 + 0.65 * self.bloom);
                     add(&mut lit, c.color, cone * 1.18);
                     add(&mut lit, mix3(head, white, 0.35), cone * (-far / (self.half + 4.0)).exp() * 0.55);
                 }
                 add(&mut lit, c.color, (-played / (self.half + 3.0)).exp() * c.start * 0.10);
                 let r = (if c.d > 0.0 { c.d * 0.45 } else { c.d * 1.15 }).hypot(y * 1.05);
                 if r < 90.0 {
-                    add(&mut lit, mix3(head, white, 0.62), ((-r / 5.5).exp() * 1.15 + (-r / 17.0).exp() * 0.34) * 0.82);
+                    add(&mut lit, mix3(head, white, 0.62), ((-r / 5.5).exp() * 1.15 + (-r / 17.0).exp() * 0.34) * 0.82 * (0.72 + 0.28 * self.bloom));
                 }
             }
             Shine::Flow => {
@@ -353,13 +406,42 @@ impl Lamp {
         lit
     }
 
+    /// How much light a touch adds at `y`.
+    fn touched(&self, c: &Column, y: f32) -> f32 {
+        let tall = self.half + 11.0;
+        let mut lit = c.along * (-(y / tall).powi(2) * 3.4).exp() + c.grip * (-(y / (tall + 2.0)).powi(2) * 3.4).exp();
+        for (away, strength, wide) in c.flashes {
+            if strength > 0.002 {
+                lit += strength * (-away.hypot(y * 1.2) / wide).exp();
+            }
+        }
+        lit
+    }
+
+    /// How much of the pixel at `y` the played part covers, 0 to 1.
+    fn covers(&self, c: &Column, y: f32) -> f32 {
+        let (y, half) = if self.shine == Shine::Wave { (y - c.wave, self.half.min(2.6)) } else { (y, self.half) };
+        let at = self.x - c.d;
+        // a box with round ends, but for one that runs off the edge
+        let from = if self.open { -100.0 } else { 0.0 };
+        if self.x <= from + 0.3 {
+            return 0.0;
+        }
+        let across = ((at - (from + self.x) / 2.0).abs() - (self.x - from) / 2.0 + half).max(0.0);
+        smooth(0.75, -0.75, across.hypot(y) - half)
+    }
+
     /// The light at `y` as a pixel: its colour, already as strong as it is, and how much
     /// it hides of what is below.
     fn pixel(&self, c: &Column, y: f32, (up, down): (u32, u32)) -> [f32; 4] {
         // nothing ends in a line where the picture does
-        let edge = smooth(up as f32, up as f32 - 30.0, -y) * smooth(down as f32, down as f32 - 20.0, y)
-            * smooth(-46.0, -26.0, c.d) * smooth(-38.0, -18.0, self.x - c.d) * self.power;
-        let lit = self.light(c, y).map(|v| v * edge);
+        let edge = smooth(up as f32, up as f32 - 30.0, -y) * smooth(down as f32, down as f32 - 20.0, y) * smooth(-38.0, -18.0, self.x - c.d) * self.power;
+        let ahead = smooth(-46.0, -26.0, c.d);
+        let mut lit = if ahead > 0.0 { self.light(c, y).map(|v| v * edge * ahead) } else { [0.0; 3] };
+        let touched = self.touched(c, y);
+        if touched > 0.002 {
+            add(&mut lit, mix3(channels(self.colors[0]), [1.0; 3], 0.4), touched * edge);
+        }
         let most = lit.into_iter().fold(0.0, f32::max);
         if most < 0.002 {
             return [0.0; 4];
@@ -367,20 +449,35 @@ impl Lamp {
         // hot parts go white, but keep some colour
         let full = 1.0 - (-most * 1.35).exp();
         let l = lit.map(|v| (1.0 - (-v * 1.35).exp()) * 0.35 + v / most * full * 0.65);
-        // over the bar itself it is weaker, but not at its round end, or a rim shows there
-        let bar = if !matches!(self.shine, Shine::Wave | Shine::Under) && c.past <= 0.0 { (self.half - y.abs()).clamp(0.0, 1.0) * smooth(0.0, self.half * 2.0, c.d) } else { 0.0 };
+        // over the bar itself it is weaker, and a touch turns the bar white
+        let bar = if self.shine == Shine::Under { 0.0 } else { self.covers(c, y) };
+        let white = (touched * 0.7).clamp(0.0, 0.8) * bar;
         let hides = l.into_iter().fold(0.0, f32::max) * 0.30 * (1.0 - bar * 0.5);
-        let [r, g, b] = l.map(|v| v * (1.0 - bar * 0.4));
-        [r, g, b, hides]
+        let [r, g, b] = l.map(|v| v * (1.0 - bar * 0.4) + white * (1.0 - hides));
+        [r, g, b, 1.0 - (1.0 - white) * (1.0 - hides)]
     }
 
     /// From where to where in columns of what width.
     fn cuts(&self) -> Vec<(f32, f32, f32)> {
         const END: f32 = 40.0;
         // the wave's light has to follow the wave
-        let (middle, rest) = if self.shine == Shine::Wave { (4.0, 4.0) } else { (4.0, 8.0) };
+        let (middle, rest) = if self.shine == Shine::Wave || self.touch.any() { (4.0, 4.0) } else { (4.0, 8.0) };
         let mut all = Vec::new();
-        let mut at = self.x + 46.0;
+        // a touch may shine further on than the bar's own light
+        let mut to = self.x + 46.0;
+        for (x, _, right, _) in self.touch.spots(self.w) {
+            to = to.max(x + right * 1.5);
+        }
+        for (x, age) in self.touch.rings {
+            if age < 1.0 {
+                to = to.max(x + (7.0 + 26.0 * age) * 5.0);
+            }
+        }
+        if self.touch.grip.1 > 0.005 {
+            to = to.max(self.touch.grip.0 + 63.0);
+        }
+        let front = ((to.min(self.w + 40.0) - self.x - 46.0) / 4.0).ceil().max(0.0);
+        let mut at = self.x + 46.0 + front * 4.0;
         let mut cut = |n: f32, step: f32| {
             if n >= 1.0 {
                 all.push((at - n * step, at, step));
@@ -388,7 +485,11 @@ impl Lamp {
             }
             at
         };
-        let left = cut(35.0, 2.0);
+        cut(front, 4.0);
+        cut(17.0, 2.0);
+        // the round end of the bar is seen pixel by pixel
+        cut(20.0, 1.0);
+        let left = cut(8.0, 2.0);
         let left = if left > END { cut(((left - END) / middle).floor().min(108.0), middle) } else { left };
         let left = if left > END { cut(((left - END) / rest).floor(), rest) } else { left };
         cut(((left + END) / 2.0).ceil(), 2.0);
@@ -449,7 +550,7 @@ mod tests {
     use super::*;
 
     fn lamp(shine: Shine) -> Lamp {
-        Lamp { shine, x: 700.0, w: 1200.0, half: 2.5, time: 12.6, power: 1.0, length: 1.0, moving: true, open: false, wave: 3.6, colors: [0xFF8A1F, 0xFF8A1F, 0xFF8A1F] }
+        Lamp { shine, x: 700.0, w: 1200.0, half: 2.5, time: 12.6, power: 1.0, length: 1.0, moving: true, open: false, wave: 3.6, colors: [0xFF8A1F, 0xFF8A1F, 0xFF8A1F], bloom: 1.0, touch: Touches::default() }
     }
 
     #[test]
@@ -488,6 +589,41 @@ mod tests {
                 assert!(cuts.windows(2).all(|c| c[0].0 == c[1].1), "{x} {cuts:?}");
                 assert!(cuts.iter().map(|c| (c.1 - c.0) / c.2).sum::<f32>() < 800.0, "{x}");
             }
+        }
+    }
+
+    #[test]
+    fn a_touch_lights_the_place_it_is_at() {
+        let still = lamp(Shine::Trail);
+        // a seek to 1000 px, far beyond the end of the played part
+        let hit = Lamp { touch: Touches { rings: [(1000.0, 0.1), (0.0, 1.0), (0.0, 1.0)], ..Touches::default() }, ..still };
+        let at = |l: &Lamp, x: f32, y: f32| l.pixel(&l.column(x), y, l.reach())[0];
+        assert!(at(&still, 1000.0, 3.0) < 0.01 && at(&hit, 1000.0, 3.0) > 0.3);
+        assert!(hit.cuts()[0].1 > 1050.0 && still.cuts()[0].1 < 760.0);
+        assert!(hit.cuts().windows(2).all(|c| c[0].0 == c[1].1));
+        // while dragged the light draws in, and the end of the bar stays lit
+        let held = Lamp { bloom: 0.0, ..still };
+        assert!(at(&held, 640.0, 12.0) < at(&still, 640.0, 12.0) * 0.6);
+        assert!(at(&held, 702.0, 0.0) > at(&still, 702.0, 0.0) * 0.6);
+    }
+
+    /// Writes a still light laid over grey as raw RGB, to measure against another one.
+    #[test]
+    #[ignore = "writes to the folder in LIGHT_OUT"]
+    fn a_light_as_numbers() {
+        let out = std::path::PathBuf::from(std::env::var("LIGHT_OUT").unwrap());
+        let touch = Touches { rings: [(671.0, 0.2), (0.0, 1.0), (0.0, 1.0)], ..Touches::default() };
+        for (name, x, half, touch) in [("rest", 498.0, 2.5, Touches::default()), ("click", 671.0, 3.75, touch)] {
+            let l = Lamp { x, w: 1032.0, half, power: 0.8, moving: false, colors: [0x2DD4BF, 0x38A3FF, 0x6D7BFF], touch, ..lamp(Shine::Trail) };
+            let (up, down) = l.reach();
+            let mut all = Vec::new();
+            for y in 0..up + down {
+                for x in 0..1032 {
+                    let [r, g, b, a] = l.pixel(&l.column(x as f32 + 0.5), y as f32 + 0.5 - up as f32, (up, down));
+                    all.extend([r, g, b].map(|v| ((v + 0.25 * (1.0 - a)) * 255.0).round().clamp(0.0, 255.0) as u8));
+                }
+            }
+            std::fs::write(out.join(format!("{name}.rgb")), all).unwrap();
         }
     }
 

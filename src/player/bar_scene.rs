@@ -367,6 +367,8 @@ pub(crate) fn shining(bar: &Bar, shine: Shine, colors: [u32; 3]) -> Vec<AnyEleme
         open: bar.on_edge,
         wave: 2.6 + h * 0.2,
         colors,
+        bloom: bar.bloom,
+        touch: bar.touch,
     };
     let start = !bar.on_edge;
     let paint: Box<dyn FnOnce(&mut Pen, &mut App)> = match shine {
@@ -419,8 +421,8 @@ pub(crate) fn shining(bar: &Bar, shine: Shine, colors: [u32; 3]) -> Vec<AnyEleme
             let k = 0.8 + h / 25.0;
             let power = lamp.power;
             Box::new(move |p, cx| {
-                light_up(p, lamp, cx);
                 p.pieces(0.0, x, h, 1, (start, true), |at| if at > 0.0 { mix(mid, head, 0.5) } else { mix(tail, mid, 0.5) });
+                light_up(p, lamp, cx);
                 let lit = |kind| bar_light::light(Key { kind, colors: [tail, mid, head] });
                 if let (Some(flames), Some(embers)) = (lit(Kind::Flames), lit(Kind::Embers)) {
                     let mut put = |kind: Kind, picture, right: f32| {
@@ -497,6 +499,8 @@ pub(crate) fn scene(bar: &Bar, scene: Scene, [from, to]: [u32; 2]) -> Vec<AnyEle
         open: bar.on_edge,
         wave: tall * k,
         colors: [to, to_rgb(mix(from, to, 0.5)), from],
+        bloom: 1.0,
+        touch: Default::default(),
     };
     let mut all = vec![stage(move |p, cx| {
         light_up(p, lamp, cx);

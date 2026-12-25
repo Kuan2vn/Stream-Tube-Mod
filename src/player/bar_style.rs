@@ -190,6 +190,9 @@ pub(crate) struct Bar {
     pub zoom: f32,
     /// it lies on the lower edge of the picture, where a figure has to stand higher
     pub on_edge: bool,
+    /// how far a trail of light is out, 0 while it is dragged, and what else a touch lights
+    pub bloom: f32,
+    pub touch: bar_light::Touches,
 }
 
 /// How the glowing bars shine.
@@ -430,14 +433,7 @@ impl Bar {
             power: s.progress_light_power.clamp(30, 200) as f32 / 100.0,
             length: s.progress_light_length.clamp(40, 200) as f32 / 100.0,
         };
-        Bar { w, h, frac, time, accent, k, tinted: s.progress_tinted, effects: s.progress_effects && s.animations, light, zoom: 1.0, on_edge: false }
-    }
-
-    /// With `part` of its light showing, as while it is dragged.
-    pub(crate) fn dimmed(mut self, part: f32) -> Self {
-        self.light.power *= part;
-        self.light.length *= part;
-        self
+        Bar { w, h, frac, time, accent, k, tinted: s.progress_tinted, effects: s.progress_effects && s.animations, light, zoom: 1.0, on_edge: false, bloom: 1.0, touch: Default::default() }
     }
 
     /// Where the played part ends, in px.

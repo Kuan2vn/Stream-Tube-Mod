@@ -1,6 +1,6 @@
 //! Video surface + YouTube-style controls.
 use super::aspect;
-use super::{bar_style, bar_touch};
+use super::{bar_light, bar_style, bar_touch};
 use super::controller::{KeyboardFeedback, Player, CAPTION_MARGIN, caption_align_at, caption_align_frac, caption_size_at, caption_size_frac, caption_size_percent};
 use crate::i18n::{t as translate, tf};
 use crate::api::json::format_duration;
@@ -517,15 +517,16 @@ impl PlayerView {
     }
 
     /// The lights that answer the pointer and seeks on a bar `w` px wide, for this frame,
-    /// and how much of the bar's own light shows.
-    fn touch_bar(&mut self, w: f32, zoom: f32, window: &mut Window, cx: &App) -> (Vec<bar_touch::Spot>, f32) {
+    /// and how far the bar's own light is out. A glowing bar takes them into its light
+    /// (`Touches`), others get spots of their own.
+    fn touch_bar(&mut self, w: f32, zoom: f32, window: &mut Window, cx: &App) -> (Vec<bar_touch::Spot>, bar_light::Touches, f32) {
         let st = store::settings_snapshot();
         let pl = self.player.read(cx);
         let (now, serial) = (Instant::now(), pl.feedback_serial());
         let keyed = std::mem::replace(&mut self.touch.serial, serial) != serial && matches!(pl.keyboard_feedback(), Some(KeyboardFeedback::Seek(by)) if by.abs() >= 0.5);
         if !st.progress_touch || !st.animations || cx.reduce_motion() || w < 1.0 {
             self.touch.rest();
-            return (Vec::new(), 1.0);
+            return (Vec::new(), Default::default(), 1.0);
         }
         if let Some(video) = pl.video.as_ref().filter(|_| pl.duration > 0.0) {
             self.touch.shows(&video.id, pl.time < 3.0, now);
@@ -536,7 +537,11 @@ impl PlayerView {
         if self.touch.step(self.hover_frac.or(self.drag_seek).map(|f| f * w), self.drag_seek.is_some(), now) {
             window.request_animation_frame();
         }
-        (self.touch.spots(w, zoom, now), self.touch.bloom())
+        if matches!(bar_style::current(), bar_style::BarStyle::Light(_)) {
+            (Vec::new(), self.touch.touches(w, zoom, now), self.touch.bloom())
+        } else {
+            (self.touch.spots(w, zoom, now), Default::default(), 1.0)
+        }
     }
 
     fn poke(&mut self, cx: &mut Context<Self>) {
@@ -2372,7 +2377,7 @@ impl PlayerView {
                 let w = f32::from(seek_b.get().size.width);
                 let zoom = bar_style::small(w);
                 let over = alpha > 0. || active;
-                let (spots, light_part) = self.touch_bar(w, zoom, window, cx);
+                let (spots, touch, bloom) = self.touch_bar(w, zoom, window, cx);
                 let tall = |active| (bar_style::thickness(style, st.progress_thickness.clamp(50, 400) as f32, active) * zoom.max(0.8)).max(3.);
                 let h = if over { tall(active) } else { tall(false).min(3.) };
                 let accent = pal(cx).accent;
@@ -2380,7 +2385,7 @@ impl PlayerView {
                 let stands = if over { bar_style::stands(style, st.progress_tinted, h, k) } else { 0. };
                 // a scene needs its figure; without it a line in its colours is enough
                 let played = if over || matches!(style, bar_style::BarStyle::Light(_)) {
-                    bar_style::played(style, bar_style::Bar { zoom, on_edge: true, ..bar_style::Bar::new(w, h, k, frac, time, accent, &st) }.dimmed(light_part))
+                    bar_style::played(style, bar_style::Bar { zoom, on_edge: true, touch, bloom, ..bar_style::Bar::new(w, h, k, frac, time, accent, &st) })
                 } else {
                     None
                 };
@@ -2457,9 +2462,10 @@ impl PlayerView {
         let (zoom, small) = if edge && bar_w > 0.0 { (bar_style::small(bar_w).max(0.8), bar_style::small(bar_w).max(0.6)) } else { (1.0, 1.0) };
         let figure_k = figure_k * small;
         let rest_h = bar_style::thickness(style, thick * 100., false).max(1.5);
-        let (spots, light_part) = self.touch_bar(bar_w, zoom, window, cx);
+        let (spots, touch, bloom) = self.touch_bar(bar_w, zoom, window, cx);
+        let glowing = matches!(style, bar_style::BarStyle::Light(_));
         let (base_h, frac) = {
-            let held = if self.drag_seek.is_some() && st.progress_touch { 1.25 } else { 1.0 };
+            let held = if self.drag_seek.is_some() && st.progress_touch { if glowing { 1.4 } else { 1.25 } } else { 1.0 };
             let to = bar_style::thickness(style, thick * 100., active).max(1.5) * held;
             let (h, x) = self.ease_bar(to, bar_w * frac, window, cx);
             (h, if bar_w > 0.0 { (x / bar_w).clamp(0.0, 1.0) } else { frac })
@@ -2468,7 +2474,7 @@ impl PlayerView {
         let stands = if edge { bar_style::stands(style, st.progress_tinted, rest_h, figure_k) } else { 0.0 };
         let sb_spans = visible_sb_spans(&segments, duration, sb_show, &sb_actions);
         // the chosen look of the played part; the plain one is drawn below as before
-        let mut styled = bar_style::played(style, bar_style::Bar { zoom, on_edge: edge, ..bar_style::Bar::new(bar_w, base_h, figure_k, frac, time, accent, &st) }.dimmed(light_part));
+        let mut styled = bar_style::played(style, bar_style::Bar { zoom, on_edge: edge, touch, bloom, ..bar_style::Bar::new(bar_w, base_h, figure_k, frac, time, accent, &st) });
         // some let the plain bar show through: it then starts where they end
         let bare = if styled.is_some() && bar_style::hollow(style, st.progress_tinted) { frac } else { 0.0 };
         let mut bar = div()
@@ -2501,12 +2507,13 @@ impl PlayerView {
                     (right > left).then(|| ends(if shown {
                         // what is loaded fades out: a hard end next to a light looks cut off
                         let fade = (1.0 - 36.0 / ((right - left) * w * bar_w).max(1.0)).max(0.0);
-                        part().bg(linear_gradient(90., linear_color_stop(hsla(0., 0., 1., 0.24), fade), linear_color_stop(hsla(0., 0., 1., 0.), 1.)))
+                        // and next to a light it is only a hint, or the light ends in milk
+                        part().bg(linear_gradient(90., linear_color_stop(hsla(0., 0., 1., if glowing { 0.08 } else { 0.24 }), fade), linear_color_stop(hsla(0., 0., 1., 0.), 1.)))
                     } else {
                         part().bg(hsla(0., 0., 1., 0.4))
                     }, first && left <= 0.0, last && right >= 1.0))
                 }))
-                .when_some(hover, |d, hv| d.child(ends(div().absolute().top_0().left_0().h_full().w(relative(local(hv))).bg(hsla(0., 0., 1., 0.5)), first, last && hv >= b)))
+                .when_some(hover, |d, hv| d.child(ends(div().absolute().top_0().left_0().h_full().w(relative(local(hv))).bg(hsla(0., 0., 1., if glowing { 0.2 } else { 0.5 })), first, last && hv >= b)))
                 .when(styled.is_none(), |d| d.child(ends(div().absolute().top_0().left_0().h_full().w(relative(local(frac))).bg(accent), first, last && frac >= b)))
                 // SponsorBlock segments sit above played progress with 0.7 opacity
                 // (matching the SponsorBlock extension) so passed segments stay visible
@@ -2526,6 +2533,12 @@ impl PlayerView {
                     .when(multi && i + 1 < spans.len(), |d| d.pr(px(2.)))
                     .child(seg),
             );
+        }
+        // "Most replayed" smooth curve above the bar while hovering it, like YouTube;
+        // the light of a glowing bar shines over it
+        let show_heatmap = active && duration > 0.0 && !heatmap.is_empty();
+        if show_heatmap {
+            bar = bar.child(render_heatmap(&heatmap, duration, base_h));
         }
         if let Some(styled) = &mut styled {
             // it runs over the chapters, so their gaps and the sponsor segments are
@@ -2565,11 +2578,6 @@ impl PlayerView {
                         .bg(hsla(0., 0., 1., 0.9)),
                 );
             }
-        }
-        // "Most replayed" smooth curve above the bar while hovering it, like YouTube
-        let show_heatmap = active && duration > 0.0 && !heatmap.is_empty();
-        if show_heatmap {
-            bar = bar.child(render_heatmap(&heatmap, duration, base_h));
         }
         match styled {
             Some(styled) if bar_style::has_figure(style) => bar = bar.children(styled.figure),
@@ -3058,7 +3066,7 @@ impl PlayerView {
             .flex_col()
             .when(!edge, |d| d.px_3())
             // glowing bars get more shade: light needs the dark
-            .pt(px(if edge { 26. } else if matches!(style, bar_style::BarStyle::Light(_)) { 64. } else { 36. }))
+            .pt(px(if edge { 26. } else if matches!(style, bar_style::BarStyle::Light(_)) { 84. } else { 36. }))
             // only where the video itself has rounded corners (#377)
             .when(!self.pip && !ui.fullscreen && !ui.windowed && !st.theater_mode, |d| d.rounded_b_xl())
             .bg(linear_gradient(

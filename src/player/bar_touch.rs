@@ -2,7 +2,7 @@
 //! sends a light both ways from that place, a soft spot follows the pointer, the bar's
 //! own light draws back while it is dragged and swells when it is let go, and a new video
 //! begins with one sweep. Frames are asked for only while one of these moves.
-use super::bar_light::{self, Key, Kind, smooth};
+use super::bar_light::{self, Key, Kind, Touches, smooth};
 use gpui_kit::*;
 use std::time::{Duration, Instant};
 
@@ -95,30 +95,35 @@ impl Touch {
         (self.grip, self.bloom) = (0.0, 1.0);
     }
 
-    /// How much of the bar's own light shows (0.4 to 1).
+    /// How far the bar's own light is out, 0 to 1.
     pub(crate) fn bloom(&self) -> f32 {
-        0.4 + 0.6 * self.bloom
+        self.bloom
     }
 
-    /// The lights on a bar `w` px wide, everything in them `zoom` times as large.
-    pub(crate) fn spots(&self, w: f32, zoom: f32, now: Instant) -> Vec<Spot> {
-        let mut all = Vec::new();
-        for (frac, since) in &self.rings {
-            let age = (now.duration_since(*since).as_secs_f32() / RING.as_secs_f32()).min(1.0);
-            let run = (1.0 - (1.0 - age).powi(3)) * 210.0 * zoom;
-            let strength = (1.0 - age) * (1.0 - age) * 1.25;
-            let (x, long, short) = (frac * w, 52.0 * zoom, 26.0 * zoom);
-            all.push(Spot { x: (x + run).min(w), left: long, right: short, strength });
-            all.push(Spot { x: (x - run).max(0.0), left: short, right: long, strength });
+    /// What runs now, on a bar `w` px wide of which everything is `zoom` times as large.
+    pub(crate) fn touches(&self, w: f32, zoom: f32, now: Instant) -> Touches {
+        let w = w / zoom;
+        let part = |since: Instant, of: Duration| (now.duration_since(since).as_secs_f32() / of.as_secs_f32()).min(1.0);
+        let mut all = Touches::default();
+        for (to, (frac, since)) in all.rings.iter_mut().zip(&self.rings) {
+            *to = (frac * w, part(*since, RING));
         }
         if let Some(since) = self.sweep {
-            let age = (now.duration_since(since).as_secs_f32() / SWEEP.as_secs_f32()).min(1.0);
-            let strength = (std::f32::consts::PI * smooth(0.0, 1.0, age)).sin() * 0.75;
-            all.push(Spot { x: smooth(0.0, 1.0, age) * w, left: 150.0 * zoom, right: 40.0 * zoom, strength });
+            let at = smooth(0.0, 1.0, part(since, SWEEP));
+            all.sweep = (at * w, (std::f32::consts::PI * at).sin() * 0.75);
         }
-        if self.grip > 0.0 {
-            all.push(Spot { x: self.grip_x.clamp(0.0, w), left: 42.0 * zoom, right: 42.0 * zoom, strength: 0.3 * self.grip });
-        }
+        all.grip = ((self.grip_x / zoom).clamp(0.0, w), 0.3 * self.grip);
+        all
+    }
+
+    /// The same as spots of their own, for a bar whose light doesn't take them in.
+    pub(crate) fn spots(&self, w: f32, zoom: f32, now: Instant) -> Vec<Spot> {
+        let touches = self.touches(w, zoom, now);
+        let mut all: Vec<Spot> = touches
+            .spots(w / zoom)
+            .chain([(touches.grip.0, 42.0, 42.0, touches.grip.1)])
+            .map(|(x, left, right, strength)| Spot { x: x * zoom, left: left * zoom, right: right * zoom, strength })
+            .collect();
         all.retain(|s| s.strength > 0.01);
         all
     }
@@ -201,6 +206,8 @@ mod tests {
         let frames = run(&mut t, Some(300.0), true, 0);
         assert!(frames > 5 && frames < 50, "{frames}");
         assert_eq!((t.grip, t.grip_x, t.bloom), (1.0, 300.0, 0.0));
+        // in the px of a small bar
+        assert_eq!(t.touches(500.0, 0.5, start).grip, (600.0, 0.3));
         run(&mut t, None, false, 2000);
         assert_eq!((t.grip, t.bloom()), (0.0, 1.0));
     }
