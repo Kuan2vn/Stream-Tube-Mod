@@ -2,7 +2,7 @@
 //! flowing colours, neon, wave, fire) and a little scene for each well-known meme.
 //! Everything is drawn from quads, shadows and a few paths at the video's own time.
 use super::bar_light::{self, Key, Kind, Lamp, Piece, channels, hash, smooth};
-use super::bar_style::Bar;
+use super::bar_style::{Bar, to_rgb};
 use gpui_kit::*;
 use std::f32::consts::{PI, TAU};
 
@@ -15,6 +15,8 @@ pub(crate) enum Shine {
     Neon,
     Wave,
     Fire,
+    /// the still light below a meme's scene
+    Under,
 }
 
 /// What the played part of a meme's bar looks like.
@@ -53,6 +55,8 @@ pub(crate) enum Scene {
     Hill,
     Tasks,
     Strings,
+    /// a line drawn by hand
+    Scribble,
 }
 
 /// What waits on the part that hasn't played yet.
@@ -69,11 +73,50 @@ pub(crate) enum Ahead {
 impl Scene {
     /// Whether the plain bar would show through, so it is left out under the played part.
     pub(crate) fn hollow(self) -> bool {
-        matches!(self, Scene::Helix | Scene::Hoops | Scene::Rails | Scene::Swell | Scene::Strings | Scene::Light(Shine::Wave))
+        matches!(self, Scene::Helix | Scene::Hoops | Scene::Rails | Scene::Swell | Scene::Strings | Scene::Scribble | Scene::Light(Shine::Wave))
+    }
+
+    /// How bright the light below it is, how much of its height that light starts from,
+    /// and how far it hangs below the middle of the bar (for a figure of size 1).
+    fn look(self) -> (f32, f32, f32) {
+        match self {
+            Scene::Light(Shine::Wave) => (0.0, 0.0, 5.0),
+            Scene::Light(_) | Scene::Ribbon => (0.0, 0.0, 0.0),
+            Scene::Beads => (0.8, 0.0, 6.0),
+            Scene::Helix => (0.5, 0.0, 10.0),
+            Scene::Dance => (0.8, 0.0, 0.0),
+            Scene::Beat => (0.6, 0.0, 10.0),
+            Scene::Flood => (0.5, 0.0, 0.0),
+            Scene::Cheese | Scene::Slime | Scene::Banana => (0.6, 0.0, 10.0),
+            Scene::Voice => (0.5, 0.0, 13.0),
+            Scene::Piano => (0.5, 5.0, 9.0),
+            Scene::Stripes => (0.5, 2.0, 5.0),
+            Scene::Paws => (0.4, 0.0, 10.0),
+            Scene::Tiles => (0.7, 4.0, 7.5),
+            Scene::Bolts => (1.2, 2.0, 9.0),
+            Scene::Jelly => (0.5, 0.0, 6.5),
+            Scene::Hoops => (0.4, 0.0, 9.0),
+            Scene::Rails => (0.5, 0.0, 9.0),
+            Scene::Swell => (0.4, 0.0, 8.0),
+            Scene::Log => (0.5, 2.0, 7.0),
+            Scene::Eyes => (0.5, 0.0, 5.0),
+            Scene::Road => (0.6, 4.0, 9.0),
+            Scene::Hill => (0.3, 0.0, 12.0),
+            Scene::Tasks => (0.3, 0.0, 8.5),
+            Scene::Strings => (0.3, 0.0, 9.0),
+            Scene::Scribble => (0.3, 0.0, 4.0),
+        }
+    }
+
+    pub(crate) fn hangs(self) -> f32 {
+        self.look().2
     }
 }
 
-fn mix(a: u32, b: u32, t: f32) -> Hsla {
+/// What fire looks like by itself, from its tips to its root.
+pub(crate) const FIRE: [u32; 3] = [0xFFE680, 0xFF751A, 0xBF1703];
+
+pub(crate) fn mix(a: u32, b: u32, t: f32) -> Hsla {
     let (a, b, t) = (channels(a), channels(b), t.clamp(0.0, 1.0));
     let v = |i: usize| a[i] + (b[i] - a[i]) * t;
     Rgba { r: v(0), g: v(1), b: v(2), a: 1.0 }.into()
@@ -152,21 +195,22 @@ impl Pen<'_> {
     }
 
     /// The bar from `from` to `to` in `n` pieces, each from one colour to the next.
-    fn pieces(&mut self, from: f32, to: f32, h: f32, n: usize, color: impl Fn(f32) -> Hsla) {
+    /// `round` tells which of its two ends are round.
+    fn pieces(&mut self, from: f32, to: f32, h: f32, n: usize, round: (bool, bool), color: impl Fn(f32) -> Hsla) {
         let at = |i: usize| from + (to - from) * i as f32 / n as f32;
         for i in 0..n {
             // a hair of overlap hides the seams
-            self.band(at(i), at(i + 1) + if i + 1 < n { 0.5 } else { 0.0 }, h, across(color(at(i)), color(at(i + 1))));
+            let (a, b) = (at(i), at(i + 1) + if i + 1 < n { 0.5 } else { 0.0 });
+            self.piece((a, -h / 2.0, b - a, h), h / 2.0, [i == 0 && round.0, i + 1 == n && round.1, i + 1 == n && round.1, i == 0 && round.0], across(color(at(i)), color(at(i + 1))));
         }
     }
 
-    /// The round end of the played part.
-    fn cap(&mut self, x: f32, h: f32, color: Hsla) {
-        if x > h {
-            let r = h / 2.0;
-            let area = self.area(x, -r, r, h);
-            let round = px(r * self.zoom);
-            self.window.paint_quad(fill(area, color).corner_radii(Corners { top_right: round, bottom_right: round, ..Default::default() }));
+    /// A rectangle with some of its corners round: top left, then clockwise.
+    fn piece(&mut self, (x, y, w, h): (f32, f32, f32, f32), r: f32, corners: [bool; 4], color: impl Into<Background>) {
+        if w > 0.0 && h > 0.0 {
+            let area = self.area(x, y, w, h);
+            let [top_left, top_right, bottom_right, bottom_left] = corners.map(|c| if c { px(r.min(w).min(h) * self.zoom) } else { px(0.0) });
+            self.window.paint_quad(fill(area, color).corner_radii(Corners { top_left, top_right, bottom_right, bottom_left }));
         }
     }
 
@@ -320,10 +364,13 @@ pub(crate) fn shining(bar: &Bar, shine: Shine, colors: [u32; 3]) -> Vec<AnyEleme
         power: bar.light.power * if bar.effects { 0.8 } else { 0.35 },
         length: len,
         moving: bar.effects,
+        open: bar.on_edge,
         wave: 2.6 + h * 0.2,
         colors,
     };
+    let start = !bar.on_edge;
     let paint: Box<dyn FnOnce(&mut Pen, &mut App)> = match shine {
+        Shine::Under => Box::new(move |p, cx| light_up(p, lamp, cx)),
         Shine::Trail => Box::new(move |p, cx| {
             // white-hot at the end
             let color = move |at: f32| {
@@ -332,15 +379,15 @@ pub(crate) fn shining(bar: &Bar, shine: Shine, colors: [u32; 3]) -> Vec<AnyEleme
                 whiter(whiter(run([tail, mid, head], at / x.max(1.0)), 0.07), core.max((-d / (52.0 * len)).exp() * 0.72))
             };
             let near = (260.0 * len).min(x);
-            p.pieces(0.0, x - near, h, steps(x - near, 160.0), color);
-            p.pieces(x - near, x, h, steps(near, 9.0), color);
-            p.cap(x, h, color(x));
+            if x > near {
+                p.pieces(0.0, x - near + 0.5, h, steps(x - near, 160.0), (start, false), color);
+            }
+            p.pieces(x - near, x, h, steps(near, 9.0), (start && x <= near, true), color);
             light_up(p, lamp, cx);
         }),
         Shine::Flow => Box::new(move |p, cx| {
             let color = move |at: f32| whiter(ramp(colors, at / w * 1.6 - t * 0.055), 0.3 * (-(x - at).max(0.0) / (52.0 * len)).exp());
-            p.pieces(0.0, x, h, steps(x, 20.0), color);
-            p.cap(x, h, color(x));
+            p.pieces(0.0, x, h, steps(x, 20.0), (start, true), color);
             light_up(p, lamp, cx);
         }),
         Shine::Neon => Box::new(move |p, cx| {
@@ -350,16 +397,20 @@ pub(crate) fn shining(bar: &Bar, shine: Shine, colors: [u32; 3]) -> Vec<AnyEleme
             let at = |i: usize| x * i as f32 / n as f32;
             for i in 0..n {
                 let (l, c) = (at(i + 1) - at(i) + if i + 1 < n { 0.5 } else { 0.0 }, color((at(i) + at(i + 1)) / 2.0));
-                p.rect(at(i), -h / 2.0, l, h / 2.0, 0.0, down(c, whiter(c, 0.95)));
-                p.rect(at(i), 0.0, l, h / 2.0, 0.0, down(whiter(c, 0.95), c));
+                let (first, last) = (i == 0 && start, i + 1 == n);
+                p.piece((at(i), -h / 2.0, l, h / 2.0), h / 2.0, [first, last, false, false], down(whiter(c, 0.1), whiter(c, 0.95)));
+                p.piece((at(i), 0.0, l, h / 2.0), h / 2.0, [false, false, last, first], down(whiter(c, 0.95), whiter(c, 0.1)));
             }
-            p.cap(x, h, whiter(color(x), 0.6));
             light_up(p, lamp, cx);
         }),
         Shine::Wave => Box::new(move |p, cx| {
             let n = ((x / 3.0) as usize).clamp(1, 480);
             let points = (0..=n).map(move |i| x * i as f32 / n as f32).map(move |at| (at, lamp.wave_at(at)));
-            p.line(points, (h * 0.8).clamp(2.4, 5.2), across(solid(tail), solid(head)));
+            let thick = (h * 0.8).clamp(2.4, 5.2);
+            p.line(points, thick, across(solid(tail), solid(head)));
+            if start {
+                p.dot(0.0, 0.0, thick / 2.0, solid(tail));
+            }
             light_up(p, lamp, cx);
             let tall = 16.0 + h * 0.8;
             p.rect(x - 2.0, -tall / 2.0, 4.0, tall, 2.0, whiter(solid(head), 0.75));
@@ -369,7 +420,7 @@ pub(crate) fn shining(bar: &Bar, shine: Shine, colors: [u32; 3]) -> Vec<AnyEleme
             let power = lamp.power;
             Box::new(move |p, cx| {
                 light_up(p, lamp, cx);
-                p.band(0.0, x, h, across(mix(tail, mid, 0.5), mix(mid, head, 0.5)));
+                p.pieces(0.0, x, h, 1, (start, true), |at| if at > 0.0 { mix(mid, head, 0.5) } else { mix(tail, mid, 0.5) });
                 let lit = |kind| bar_light::light(Key { kind, colors: [tail, mid, head] });
                 if let (Some(flames), Some(embers)) = (lit(Kind::Flames), lit(Kind::Embers)) {
                     let mut put = |kind: Kind, picture, right: f32| {
@@ -424,16 +475,49 @@ pub(crate) fn scene(bar: &Bar, scene: Scene, [from, to]: [u32; 2]) -> Vec<AnyEle
     let (x, w, h, k, t) = (bar.x(), bar.w, bar.h, bar.k, clock(bar));
     let effects = bar.effects;
     if let Scene::Light(shine) = scene {
-        return shining(bar, shine, [to, to, from]);
+        return shining(bar, shine, match shine {
+            Shine::Flow => [from, to, to_rgb(mix(from, to, 0.5))],
+            Shine::Fire => FIRE,
+            _ => [to, to, from],
+        });
     }
     let shade = move |at: f32| mix(from, to, at / x.max(1.0));
-    let mut all = vec![stage(move |p, _| {
-        let glow = |p: &mut Pen, tall: f32, a: f32| if effects { p.glow(0.0, x, tall, 14.0, solid(to).opacity(a)) };
+    let (lit, tall, _) = scene.look();
+    let start = !bar.on_edge;
+    // it stands still, so it is only worked out when the bar moves on
+    let lamp = Lamp {
+        shine: Shine::Under,
+        x,
+        w,
+        half: h / 2.0,
+        time: 0.0,
+        power: lit * bar.light.power * if effects { 0.8 } else { 0.35 },
+        length: 1.0,
+        moving: false,
+        open: bar.on_edge,
+        wave: tall * k,
+        colors: [to, to_rgb(mix(from, to, 0.5)), from],
+    };
+    let mut all = vec![stage(move |p, cx| {
+        light_up(p, lamp, cx);
+        // these are drawn on the bar itself
+        if matches!(scene, Scene::Voice | Scene::Paws | Scene::Eyes | Scene::Bolts | Scene::Beat | Scene::Beads) {
+            p.pieces(0.0, x, h, 1, (start, true), shade);
+        }
         match scene {
             Scene::Light(_) | Scene::Ribbon => {}
+            Scene::Scribble => {
+                // redrawn a few times a second by an unsteady hand
+                let pass = (t * 7.0).floor();
+                let at = move |i: usize, n: usize| x * i as f32 / n as f32;
+                let y = move |at: f32| (bar_light::waver(at / 9.0, pass * 3.7) - 0.5) * h * 1.5;
+                let n = steps(x, 5.0);
+                p.line((0..=n).map(|i| (at(i, n), y(at(i, n)))), h, across(solid(from), solid(to)));
+                if start {
+                    p.dot(0.0, y(0.0), h / 2.0, solid(from));
+                }
+            }
             Scene::Beads => {
-                glow(p, h, 0.45);
-                p.band(0.0, x, h, across(shade(0.0).opacity(0.75), shade(x)));
                 let gap = 13.0 * k;
                 for i in 0..steps(x, gap) {
                     let at = i as f32 * gap + gap / 2.0;
@@ -453,7 +537,6 @@ pub(crate) fn scene(bar: &Bar, scene: Scene, [from, to]: [u32; 2]) -> Vec<AnyEle
                 let gap = x / n as f32;
                 let turn = |i: usize, side: f32| (x - i as f32 * gap) * 0.1 / k + t * 9.0 + side * PI;
                 let colors = [solid(from), solid(to)];
-                glow(p, h * 0.6, 0.3);
                 for front in [false, true] {
                     if front {
                         for i in (0..n).step_by(4) {
@@ -473,7 +556,6 @@ pub(crate) fn scene(bar: &Bar, scene: Scene, [from, to]: [u32; 2]) -> Vec<AnyEle
                 }
             }
             Scene::Dance | Scene::Beat => {
-                glow(p, h, 0.5);
                 let n = steps(x, 5.5 * k);
                 let gap = x / n as f32;
                 let beat = 0.45 + 0.55 * (1.0 - (t * 2.1).fract()).powi(2);
@@ -492,7 +574,7 @@ pub(crate) fn scene(bar: &Bar, scene: Scene, [from, to]: [u32; 2]) -> Vec<AnyEle
                     }
                 }
                 if scene == Scene::Beat {
-                    p.band(0.0, x, h * 0.7, across(shade(0.0), whiter(shade(x), 0.4)));
+                    p.pieces(0.0, x, h * 0.7, 1, (start, true), |at| whiter(shade(at), 0.4 * at / x.max(1.0)));
                 }
             }
             Scene::Flood => {
@@ -515,7 +597,6 @@ pub(crate) fn scene(bar: &Bar, scene: Scene, [from, to]: [u32; 2]) -> Vec<AnyEle
                 p.body(0.0, x, h / 2.0, wave(0.0, 1.0), down(mix(to, 0xFFFFFF, 0.12), solid(to)));
             }
             Scene::Cheese | Scene::Slime | Scene::Banana => {
-                glow(p, h, 0.45);
                 let top = h / 2.0 + 1.5 * k;
                 let bumpy = scene != Scene::Banana;
                 let skin = move |at: f32| -top - if bumpy { ((at * 0.09 / k + t * 0.9).sin() + (at * 0.041 / k - t * 0.6).sin()) * 1.1 * k } else { 0.0 };
@@ -552,8 +633,6 @@ pub(crate) fn scene(bar: &Bar, scene: Scene, [from, to]: [u32; 2]) -> Vec<AnyEle
                 }
             }
             Scene::Voice => {
-                glow(p, h * 0.6, 0.4);
-                p.band(0.0, x, (h * 0.35).max(1.5), across(shade(0.0).opacity(0.7), shade(x)));
                 let n = steps(x, 4.0 * k);
                 let gap = x / n as f32;
                 for i in 0..n {
@@ -569,7 +648,6 @@ pub(crate) fn scene(bar: &Bar, scene: Scene, [from, to]: [u32; 2]) -> Vec<AnyEle
                 let n = steps(x, 9.0 * k);
                 let key = (9.0 * k).max(x / n as f32);
                 let tall = 14.0 * k + h * 0.3;
-                glow(p, tall * 0.7, 0.35);
                 p.rect(0.0, -tall / 2.0 - 1.0, x, tall + 2.0, 0.0, solid(0x17171C));
                 let last = (x / key) as i32;
                 // both paws play near the cat
@@ -594,7 +672,6 @@ pub(crate) fn scene(bar: &Bar, scene: Scene, [from, to]: [u32; 2]) -> Vec<AnyEle
             }
             Scene::Stripes => {
                 let tall = h.max(9.0 * k);
-                glow(p, tall, 0.4);
                 p.rect(0.0, -tall / 2.0, x, tall, tall / 2.0, down(mix(to, 0xFFFFFF, 0.15), solid(to)));
                 // slanted stripes that run forward, all in one path
                 let (wide, r) = (9.0 * k, tall / 2.0);
@@ -615,8 +692,6 @@ pub(crate) fn scene(bar: &Bar, scene: Scene, [from, to]: [u32; 2]) -> Vec<AnyEle
                 p.rect(r, -tall / 2.0 + 1.0, x - r * 2.0, tall * 0.25, 1.0, white(0.4));
             }
             Scene::Paws => {
-                glow(p, h * 0.6, 0.4);
-                p.band(0.0, x, h, across(shade(0.0), shade(x)));
                 let gap = 17.0 * k;
                 let n = steps(x, gap);
                 let gap = x / n as f32;
@@ -640,7 +715,6 @@ pub(crate) fn scene(bar: &Bar, scene: Scene, [from, to]: [u32; 2]) -> Vec<AnyEle
                 let n = steps(x, tile);
                 let wide = x / n as f32;
                 let beat = t * 2.6;
-                glow(p, tile * 2.0, 0.4);
                 for i in 0..n {
                     for row in 0..2 {
                         let seed = i as i32 * 17 + row * 5 + beat as i32 * 131;
@@ -651,8 +725,6 @@ pub(crate) fn scene(bar: &Bar, scene: Scene, [from, to]: [u32; 2]) -> Vec<AnyEle
                 }
             }
             Scene::Bolts => {
-                glow(p, h * 2.0, 0.8);
-                p.band(0.0, x, h, across(solid(from), solid(to)));
                 p.band(0.0, x, h * 0.4, across(solid(to).opacity(0.2), white(0.9)));
                 // new every moment, wilder towards the dragon
                 for (n, color) in [(0, solid(to)), (1, mix(from, 0xB9A6FF, 0.6))] {
@@ -666,7 +738,6 @@ pub(crate) fn scene(bar: &Bar, scene: Scene, [from, to]: [u32; 2]) -> Vec<AnyEle
                 }
             }
             Scene::Jelly => {
-                glow(p, h, 0.45);
                 // bread, peanut butter, jelly
                 let thick = h / 2.0 + 3.0 * k;
                 p.rect(0.0, 0.0, x, thick, 1.0, solid(0xE8B878));
@@ -723,6 +794,9 @@ pub(crate) fn scene(bar: &Bar, scene: Scene, [from, to]: [u32; 2]) -> Vec<AnyEle
                 for (shift, wide, c) in [(1.3, h + 5.0 * k, solid(from).opacity(0.35)), (0.6, h + 2.0 * k, solid(from).opacity(0.6)), (0.0, h, solid(to))] {
                     let y = y(shift);
                     p.line((0..=n).map(|i| x * i as f32 / n as f32).map(|at| (at, y(at))), wide, c);
+                    if start && shift == 0.0 {
+                        p.dot(0.0, y(0.0), wide / 2.0, c);
+                    }
                 }
             }
             Scene::Log => {
@@ -730,7 +804,6 @@ pub(crate) fn scene(bar: &Bar, scene: Scene, [from, to]: [u32; 2]) -> Vec<AnyEle
                 let turn = (t % 2.4) / 0.4;
                 let blow = if turn < 3.0 { 1.0 - turn.fract() } else { 0.0 };
                 let tall = h + 5.0 * k;
-                glow(p, tall, 0.35);
                 p.y += blow.powi(4) * 1.5 * k;
                 p.rect(0.0, -tall / 2.0, x, tall, 2.0, down(solid(from), solid(to)));
                 for i in 0..steps(x, 34.0 * k) {
@@ -749,8 +822,6 @@ pub(crate) fn scene(bar: &Bar, scene: Scene, [from, to]: [u32; 2]) -> Vec<AnyEle
                 }
             }
             Scene::Eyes => {
-                glow(p, h, 0.35);
-                p.band(0.0, x, h, across(shade(0.0), shade(x)));
                 let gap = 21.0 * k;
                 let n = steps(x, gap);
                 let gap = x / n as f32;
@@ -775,7 +846,6 @@ pub(crate) fn scene(bar: &Bar, scene: Scene, [from, to]: [u32; 2]) -> Vec<AnyEle
             }
             Scene::Road => {
                 let tall = h + 7.0 * k;
-                glow(p, tall, 0.4);
                 p.rect(0.0, -tall / 2.0 - 1.5 * k, x, tall + 3.0 * k, 0.0, across(solid(from), solid(to)));
                 p.rect(0.0, -tall / 2.0, x, tall, 0.0, down(solid(0x4A4F58), solid(0x30343B)));
                 let gap = 20.0 * k;
@@ -882,12 +952,11 @@ pub(crate) fn ahead(bar: &Bar, what: Ahead, wide: f32) -> Vec<AnyElement> {
     match what {
         Ahead::Nothing => Vec::new(),
         Ahead::Stars => drawing(Box::new(move |p| {
-            // the night Nyan Cat flies through, before and behind it
-            p.rect(x, -h / 2.0, w - x, h, 0.0, solid(0x0F4D8F).opacity(0.8));
+            // over the night Nyan Cat flies through, before and behind it
             for i in 0..steps(w, 34.0).min(60) as i32 {
                 let life = t * 0.9 + hash(i) * 5.0;
                 let at = (hash(i * 5 + 1) * w - t * 26.0 * (0.6 + 0.8 * hash(i + 60))).rem_euclid(w);
-                let y = (hash(i * 3 + 2) - 0.75) * 34.0 * k;
+                let y = (hash(i * 3 + 2) - 0.85) * 34.0 * k;
                 let (step, u) = ((life.fract() * 6.0) as i32, 1.6 * k);
                 // a point that opens to a cross and goes out, in square pixels
                 let mut block = |dx: i32, dy: i32| p.rect(at + dx as f32 * u, y + dy as f32 * u, u, u, 0.0, white(0.95));

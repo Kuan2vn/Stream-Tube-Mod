@@ -686,8 +686,8 @@ fn segmented<T: PartialEq + Clone + 'static>(id: &'static str, options: &[(T, &s
 }
 
 /// The bar under a preview, without the part up to `from`.
-fn bar_track(place: Div, w: f32, h: f32, from: f32) -> Div {
-    place.w(px(w)).h(px(h)).child(div().absolute().top_0().right_0().h_full().w(relative(1.0 - from)).bg(hsla(0., 0., 1., 0.25)))
+fn bar_track(place: Div, w: f32, h: f32, from: f32, color: Hsla) -> Div {
+    place.w(px(w)).h(px(h)).child(div().absolute().top_0().right_0().h_full().w(relative(1.0 - from)).rounded(px(h / 2.)).bg(color))
 }
 
 fn accent_swatches(cur: u32, cx: &App) -> Div {
@@ -757,8 +757,9 @@ impl SettingsPage {
         // a small bar with a light to match
         let make = bar_style::Bar { zoom: 0.7, ..bar_style::Bar::new(W, 4.0, 1.0, 0.0, 0.0, accent, &s) };
         let bar_at = move |style: BarStyle, time: f64, frac: f32| {
-            let bar = bar_style::Bar { frac, time, ..make };
-            let track = bar_track(div().absolute().left(px(14.)).top(px(30.)), W, 4.0, if bar_style::hollow(style, tinted) { frac } else { 0.0 });
+            let h = (bar_style::thickness(style, 100.0, false) * 0.8).max(4.0);
+            let bar = bar_style::Bar { h, frac, time, ..make };
+            let track = bar_track(div().absolute().left(px(14.)).top(px(32. - h / 2.)), W, h, if bar_style::hollow(style, tinted) { frac } else { 0.0 }, bar_style::track(style, tinted));
             match bar_style::played(style, bar) {
                 Some(played) => track.children(played.trail).children(played.figure),
                 None => track
@@ -938,11 +939,12 @@ impl SettingsPage {
         }
         let accent = pal(cx).accent;
         let style = bar_style::current();
-        let (h, k) = (bar_style::thickness(style, self.bar_size(BarSize::Thickness) as f32), self.bar_size(BarSize::Figure) as f32 / 100.0);
+        let (h, k) = (bar_style::thickness(style, self.bar_size(BarSize::Thickness) as f32, true), self.bar_size(BarSize::Figure) as f32 / 100.0);
         let hollow = bar_style::hollow(style, s.progress_tinted);
+        let s_tinted = s.progress_tinted;
         let make = bar_style::Bar::new(W, h, k, 0.0, 0.0, accent, &s);
         let draw = move |time: f64, frac: f32| {
-            let track = bar_track(div().absolute().left(px(20.)).bottom(px(26. - h / 2.)), W, h, if hollow { frac } else { 0.0 });
+            let track = bar_track(div().absolute().left(px(20.)).bottom(px(26. - h / 2.)), W, h, if hollow { frac } else { 0.0 }, bar_style::track(style, s_tinted));
             match bar_style::played(style, bar_style::Bar { frac, time, ..make }) {
                 Some(played) => track.children(played.trail).children(played.figure),
                 None => {

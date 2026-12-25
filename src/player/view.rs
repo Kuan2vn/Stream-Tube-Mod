@@ -423,6 +423,9 @@ pub struct PlayerView {
     /// while they come or go
     controls_alpha: f32,
     alpha_at: Option<Instant>,
+    /// the seek bar's height and end as drawn, on their way to where they should be, the
+    /// end it was last given, and when they last moved
+    bar_drawn: Option<(f32, f32, f32, Instant)>,
     _sub: Subscription,
 }
 
@@ -465,6 +468,7 @@ impl PlayerView {
             controls_shown: true,
             controls_alpha: 1.0,
             alpha_at: None,
+            bar_drawn: None,
             _sub: sub,
         }
     }
@@ -486,6 +490,27 @@ impl PlayerView {
         self.alpha_at = Some(Instant::now());
         window.request_animation_frame();
         self.controls_alpha
+    }
+
+    /// The seek bar's height and the px its played part ends at, for this frame: a bar
+    /// that grows or a seek gets there softly within a few frames, playing just goes on.
+    fn ease_bar(&mut self, h: f32, x: f32, window: &mut Window, cx: &App) -> (f32, f32) {
+        let now = Instant::now();
+        let still = cx.reduce_motion() || !store::settings_snapshot().animations || self.controls_alpha < 1.0;
+        let (h, x_now) = match self.bar_drawn {
+            Some((h0, x0, last, at)) if !still => {
+                let passed = now.duration_since(at).as_secs_f32().min(0.05);
+                let (h, x1, moving) = ease_bar_step((h0, x0, last), (h, x), self.drag_seek.is_some(), passed);
+                if moving {
+                    window.request_animation_frame();
+                }
+                (h, x1)
+            }
+            _ => (h, x),
+        };
+        // not laid out yet: the first real place isn't something to glide to
+        self.bar_drawn = (x > 0.0).then_some((h, x_now, x, now));
+        (h, x_now)
     }
 
     fn poke(&mut self, cx: &mut Context<Self>) {
@@ -696,7 +721,8 @@ impl Render for PlayerView {
         let caption_margin = {
             let (r, s) = (self.root_bounds.get(), self.seek_bounds.get());
             let rh = f32::from(r.size.height);
-            let lift = f32::from(r.origin.y + r.size.height - s.origin.y) + 10.0;
+            // in picture-in-picture the buttons are above the bar
+            let lift = f32::from(r.origin.y + r.size.height - s.origin.y) + if self.pip { PIP_ROW + 14.0 } else { 10.0 };
             if show && !mini && rh > 0.0 && f32::from(s.size.height) > 0.0 && lift > 0.0 && lift < rh / 2.0 {
                 ((lift * 720.0 / rh).ceil() as u32).max(CAPTION_MARGIN)
             } else {
@@ -1398,6 +1424,16 @@ impl Render for PlayerView {
         if !show {
             // the controls faded out under a still pointer: no hover-out comes for them
             self.vol_hover = false;
+        }
+        if self.pip && alpha < 1. && duration > 0. {
+            // a thin line on the edge while the controls are away
+            let st = store::settings_snapshot();
+            let [a, b, c] = bar_style::plain_colors(bar_style::current(), &st, pal(cx).accent);
+            let half = |from, to| div().h_full().flex_1().bg(linear_gradient(90., linear_color_stop(from, 0.), linear_color_stop(to, 1.)));
+            root = root.child(
+                div().absolute().left_0().bottom_0().w_full().h(px(3.)).opacity((1. - alpha) * 0.85).bg(hsla(0., 0., 1., 0.22))
+                    .child(div().h_full().flex().w(relative((time / duration).clamp(0., 1.) as f32)).child(half(a, b)).child(half(b, c))),
+            );
         }
         if show || alpha > 0. {
             // covers the picture but takes no clicks itself
@@ -2281,22 +2317,31 @@ impl PlayerView {
                 let style = bar_style::current();
                 let w = f32::from(seek_b.get().size.width);
                 let zoom = bar_style::small(w);
-                let h = (bar_style::thickness(style, st.progress_thickness.clamp(50, 400) as f32) * zoom).max(3.) + if active { 2. } else { 0. };
+                let over = alpha > 0. || active;
+                let tall = |active| (bar_style::thickness(style, st.progress_thickness.clamp(50, 400) as f32, active) * zoom.max(0.8)).max(3.);
+                let h = if over { tall(active) } else { tall(false).min(3.) };
                 let accent = pal(cx).accent;
                 let k = st.progress_figure.clamp(50, 250) as f32 / 100. * zoom;
-                let played = bar_style::played(style, bar_style::Bar { zoom, on_edge: true, ..bar_style::Bar::new(w, h, k, frac, time, accent, &st) });
+                let stands = if over { bar_style::stands(style, st.progress_tinted, h, k) } else { 0. };
+                // a scene needs its figure; without it a line in its colours is enough
+                let played = if over || matches!(style, bar_style::BarStyle::Light(_)) {
+                    bar_style::played(style, bar_style::Bar { zoom, on_edge: true, ..bar_style::Bar::new(w, h, k, frac, time, accent, &st) })
+                } else {
+                    None
+                };
+                let [_, _, plain] = bar_style::plain_colors(style, &st, accent);
                 let bare = if played.is_some() && bar_style::hollow(style, st.progress_tinted) { frac } else { 0.0 };
                 div()
                     .absolute()
-                    .bottom_0()
+                    .bottom(px(stands))
                     .left_0()
                     .w_full()
                     .h(px(h))
-                    .child(div().absolute().top_0().right_0().h_full().w(relative(1.0 - bare)).bg(hsla(0., 0., 1., 0.2)))
+                    .child(div().absolute().top_0().right_0().h_full().w(relative(1.0 - bare)).bg(bar_style::track(style, st.progress_tinted)))
                     .child(canvas(move |b, _, _| seek_b.set(b), |_, _, _, _| {}).absolute().size_full())
                     .map(|d| match played {
                         Some(played) => d.children(played.trail).when(alpha > 0., |d| d.child(div().absolute().inset_0().opacity(alpha).children(played.figure))),
-                        None => d.child(div().h_full().w(relative(frac)).bg(accent)),
+                        None => d.child(div().h_full().w(relative(frac)).bg(plain)),
                     })
             })
     }
@@ -2331,7 +2376,6 @@ impl PlayerView {
         let accent = p.accent;
         let seek_b = self.seek_bounds.clone();
         let vol_b = self.vol_bounds.clone();
-        let _ = window;
         // Narrow frames (the Shorts player) only get the essential buttons.
         let bar_w = f32::from(self.seek_bounds.get().size.width);
         let narrow = bar_w > 0.0 && bar_w < 560.0;
@@ -2351,14 +2395,22 @@ impl PlayerView {
         let thick = st.progress_thickness.clamp(50, 400) as f32 / 100.;
         let figure_k = st.progress_figure.clamp(50, 250) as f32 / 100.;
         let style = bar_style::current();
-        // in the picture-in-picture window everything is smaller and closer to the edge
-        let tight = self.pip && compact;
-        let zoom = if self.pip && bar_w > 0.0 { bar_style::small(bar_w) } else { 1.0 };
-        let figure_k = figure_k * zoom;
-        let base_h = ((bar_style::thickness(style, thick * 100.) - if active { 0. } else { 2. * thick.min(1.) }) * zoom).max(1.5);
+        // in the picture-in-picture window the bar lies on the lower edge from side to side,
+        // where it covers the least, with smaller buttons above it
+        let edge = self.pip;
+        let (zoom, small) = if edge && bar_w > 0.0 { (bar_style::small(bar_w).max(0.8), bar_style::small(bar_w).max(0.6)) } else { (1.0, 1.0) };
+        let figure_k = figure_k * small;
+        let rest_h = bar_style::thickness(style, thick * 100., false).max(1.5);
+        let (base_h, frac) = {
+            let to = bar_style::thickness(style, thick * 100., active).max(1.5);
+            let (h, x) = self.ease_bar(to, bar_w * frac, window, cx);
+            (h, if bar_w > 0.0 { (x / bar_w).clamp(0.0, 1.0) } else { frac })
+        };
+        let pl = self.player.read(cx);
+        let stands = if edge { bar_style::stands(style, st.progress_tinted, rest_h, figure_k) } else { 0.0 };
         let sb_spans = visible_sb_spans(&segments, duration, sb_show, &sb_actions);
         // the chosen look of the played part; the plain one is drawn below as before
-        let mut styled = bar_style::played(style, bar_style::Bar { zoom, ..bar_style::Bar::new(bar_w, base_h, figure_k, frac, time, accent, &st) });
+        let mut styled = bar_style::played(style, bar_style::Bar { zoom, on_edge: edge, ..bar_style::Bar::new(bar_w, base_h, figure_k, frac, time, accent, &st) });
         // some let the plain bar show through: it then starts where they end
         let bare = if styled.is_some() && bar_style::hollow(style, st.progress_tinted) { frac } else { 0.0 };
         let mut bar = div()
@@ -2373,19 +2425,31 @@ impl PlayerView {
             let local = |f: f32| ((f - a) / w).clamp(0.0, 1.0);
             let hovered_here = hover.map(|h| h >= a && h < b).unwrap_or(false);
             let h_px = if hovered_here && multi { base_h + 4. } else { base_h };
+            // round where the whole bar ends, and where the played part of a hollow one does
+            let round = px(if edge { 0. } else { h_px / 2. });
+            let (first, last) = (i == 0, i + 1 == spans.len());
+            let ends = move |d: Div, first: bool, last: bool| d.when(first, |d| d.rounded_l(round)).when(last, |d| d.rounded_r(round));
+            let shown = styled.is_some();
             let seg = div()
                 .relative()
                 .size_full()
                 .overflow_hidden()
-                .child(div().absolute().top_0().right_0().h_full().w(relative(1.0 - local(bare))).bg(hsla(0., 0., 1., 0.25)))
+                .child(ends(div().absolute().top_0().right_0().h_full().w(relative(1.0 - local(bare))).bg(bar_style::track(style, st.progress_tinted)), first, last))
                 .children(cache.iter().filter_map(|&(start, end)| {
                     if duration <= 0.0 { return None }
                     let left = local(((start / duration) as f32).max(bare));
                     let right = local((end / duration) as f32);
-                    (right > left).then(|| div().absolute().top_0().left(relative(left)).h_full().w(relative(right - left)).bg(hsla(0., 0., 1., 0.4)))
+                    let part = || div().absolute().top_0().left(relative(left)).h_full().w(relative(right - left));
+                    (right > left).then(|| ends(if shown {
+                        // what is loaded fades out: a hard end next to a light looks cut off
+                        let fade = (1.0 - 36.0 / ((right - left) * w * bar_w).max(1.0)).max(0.0);
+                        part().bg(linear_gradient(90., linear_color_stop(hsla(0., 0., 1., 0.24), fade), linear_color_stop(hsla(0., 0., 1., 0.), 1.)))
+                    } else {
+                        part().bg(hsla(0., 0., 1., 0.4))
+                    }, first && left <= 0.0, last && right >= 1.0))
                 }))
-                .when_some(hover, |d, hv| d.child(div().absolute().top_0().left_0().h_full().w(relative(local(hv))).bg(hsla(0., 0., 1., 0.5))))
-                .when(styled.is_none(), |d| d.child(div().absolute().top_0().left_0().h_full().w(relative(local(frac))).bg(accent)))
+                .when_some(hover, |d, hv| d.child(ends(div().absolute().top_0().left_0().h_full().w(relative(local(hv))).bg(hsla(0., 0., 1., 0.5)), first, last && hv >= b)))
+                .when(styled.is_none(), |d| d.child(ends(div().absolute().top_0().left_0().h_full().w(relative(local(frac))).bg(accent), first, last && frac >= b)))
                 // SponsorBlock segments sit above played progress with 0.7 opacity
                 // (matching the SponsorBlock extension) so passed segments stay visible
                 // while the played bar shows through underneath
@@ -2506,8 +2570,8 @@ impl PlayerView {
             let pill_bg = hsla(0., 0., 0., 0.78);
             div()
                 .absolute()
-                .bottom(px(if show_heatmap { 102. } else { 70. } - if tight { 20. } else { 0. }))
-                .left(x + px(12.) - half)
+                .bottom(px(if show_heatmap { 102. } else { 70. } - if edge { 16. } else { 0. }))
+                .left(x + px(if edge { 0. } else { 12. }) - half)
                 .flex()
                 .flex_col()
                 .items_center()
@@ -2576,7 +2640,7 @@ impl PlayerView {
                 .flex_none()
                 .items_center()
                 .justify_center()
-                .size(px(if tight { 28. } else if compact { 32. } else { 40. }))
+                .size(px(if edge && compact { 28. } else if compact { 32. } else { 40. }))
                 .rounded_full()
                 .cursor_pointer()
                 .hover(|s| s.bg(hsla(0., 0., 1., 0.15)))
@@ -2744,7 +2808,7 @@ impl PlayerView {
             .flex_none()
             .items_center()
             .gap_1()
-            .when_some(jump_to.filter(|_| bar_w >= 380.0), |d, t| {
+            .when_some(jump_to.filter(|_| bar_w >= 380.0 && !edge), |d, t| {
                 d.child(
                     div()
                         .id("c-jump")
@@ -2814,7 +2878,7 @@ impl PlayerView {
                         })),
                 )
             })
-            .when(!has_captions, |d| {
+            .when(!has_captions && !edge, |d| {
                 // like youtube.com, the button stays, dimmed, when a video has no captions
                 d.child(
                     div().id("c-cc-none").flex().flex_none().items_center().justify_center().size(if compact { px(32.) } else { px(40.) })
@@ -2822,7 +2886,7 @@ impl PlayerView {
                         .child(icon("cc-outline").size(if compact { px(20.) } else { px(24.) }).text_color(hsla(0., 0., 1., 0.4))),
                 )
             })
-            .when(has_captions, |d| {
+            .when(has_captions && !edge, |d| {
                 d.child(
                     // like youtube.com: the button only turns captions on and off (the
                     // track and the look are picked in Settings > Subtitles/CC)
@@ -2911,7 +2975,7 @@ impl PlayerView {
             });
 
         let _ = p;
-        div()
+        let body = div()
             .id("player-control-bar")
             .on_hover(cx.listener(|this, h: &bool, _, cx| {
                 if !*h {
@@ -2926,9 +2990,9 @@ impl PlayerView {
             .bottom_0()
             .flex()
             .flex_col()
-            .map(|d| if tight { d.px(px(10.)) } else { d.px_3() })
+            .when(!edge, |d| d.px_3())
             // glowing bars get more shade: light needs the dark
-            .pt(px(if tight { 22. } else if matches!(style, bar_style::BarStyle::Light(_)) { 64. } else { 36. }))
+            .pt(px(if edge { 26. } else if matches!(style, bar_style::BarStyle::Light(_)) { 64. } else { 36. }))
             // only where the video itself has rounded corners (#377)
             .when(!self.pip && !ui.fullscreen && !ui.windowed && !st.theater_mode, |d| d.rounded_b_xl())
             .bg(linear_gradient(
@@ -2948,48 +3012,46 @@ impl PlayerView {
                 ),
                 linear_color_stop(hsla(0., 0., 0., 0.), 1.),
             ))
-            .children(preview)
-            .child(
-                div()
-                    .id("seek-wrap")
-                    .pt(px(if tight { 8. } else { 12. }))
-                    .pb(px(if tight { 2. } else { 8. }))
-                    .cursor_pointer()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                            cx.stop_propagation();
-                            let f = Self::frac_in(this.seek_bounds.get(), ev.position.x);
-                            this.drag_seek = Some(f);
-                            this.hover_frac = Some(f);
-                            let p = this.player.read(cx);
-                            p.prefetch_seek_preview(f as f64 * p.duration, false);
-                            cx.notify();
-                        }),
-                    )
-                    // the click is the bar's release; it's kept from the pause layer,
-                    // so the seek it ends is finished here
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.finish_drag(cx);
-                    }))
-                    .child(bar),
+            .children(preview);
+        let seek = div()
+            .id("seek-wrap")
+            // it grows from its middle, so nothing round it moves
+            .pt(px(if edge { (16. - base_h - stands).max(6.) } else { 12. }))
+            .pb(px(if edge { stands } else { (8. - (base_h - rest_h) / 2.).max(0.) }))
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    let f = Self::frac_in(this.seek_bounds.get(), ev.position.x);
+                    this.drag_seek = Some(f);
+                    this.hover_frac = Some(f);
+                    let p = this.player.read(cx);
+                    p.prefetch_seek_preview(f as f64 * p.duration, false);
+                    cx.notify();
+                }),
             )
-            .child(
-                div()
-                    .id("ctl-row")
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .map(|d| if tight { d.h(px(32.)) } else { d.h_12() })
-                    // keep clicks on the control row from reaching the click-to-pause layer,
-                    // and presses from starting its press-and-hold 2x timer: the row eats
-                    // the release, so the layer would think the button is still held
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(|_, _, cx| cx.stop_propagation())
-                    .child(left)
-                    .child(right),
-            )
+            // the click is the bar's release; it's kept from the pause layer,
+            // so the seek it ends is finished here
+            .on_click(cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                this.finish_drag(cx);
+            }))
+            .child(bar);
+        let row = div()
+            .id("ctl-row")
+            .flex()
+            .items_center()
+            .justify_between()
+            .map(|d| if edge { d.h(px(PIP_ROW)).px(px(6.)) } else { d.h_12() })
+            // keep clicks on the control row from reaching the click-to-pause layer,
+            // and presses from starting its press-and-hold 2x timer: the row eats
+            // the release, so the layer would think the button is still held
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(left)
+            .child(right);
+        if edge { body.child(row).child(seek) } else { body.child(seek).child(row) }
     }
 
     /// Ends a seek-bar, volume or speed drag: seeks to where the bar was let go, or saves the value.
@@ -4019,6 +4081,48 @@ fn render_heatmap(heatmap: &[(f64, f64, f32)], duration: f64, base_h: f32) -> An
             .size_full(),
         )
         .into_any_element()
+}
+
+/// How tall the row of buttons in the picture-in-picture window is.
+const PIP_ROW: f32 = 32.0;
+
+/// The seek bar's height and end `passed` seconds later, on their way from (height, end,
+/// the end it was last given) to (height, end), and whether they still have to move on.
+fn ease_bar_step((h0, x0, last): (f32, f32, f32), (h, x): (f32, f32), held: bool, passed: f32) -> (f32, f32, bool) {
+    let toward = |from: f32, to: f32, seconds: f32| from + (to - from) * (1.0 - (-passed / seconds).exp());
+    let (mut h1, mut moving) = (toward(h0, h, 0.055), true);
+    if (h - h1).abs() < 0.05 {
+        (h1, moving) = (h, false);
+    }
+    // it goes along with the playing, and only what a seek leaves over is a glide
+    let step = x - last;
+    let from = if step.abs() < 8.0 { x0 + step } else { x0 };
+    if held || (x - from).abs() <= 1.0 {
+        return (h1, x, moving);
+    }
+    (h1, toward(from, x, 0.06), true)
+}
+
+#[cfg(test)]
+mod bar_motion_tests {
+    use super::ease_bar_step;
+
+    #[::core::prelude::v1::test]
+    fn a_bar_follows_the_playing_and_glides_after_a_seek() {
+        // playing: exactly where the video is
+        assert_eq!(ease_bar_step((5.0, 100.0, 100.0), (5.0, 100.4), false, 0.016), (5.0, 100.4, false));
+        // a seek: on its way at first, there within half a second, never past it
+        let (mut h, mut x, mut last, mut moving) = (5.0, 100.0, 100.0, true);
+        for i in 0..30 {
+            (h, x, moving) = ease_bar_step((h, x, last), (7.5, 400.0), false, 0.016);
+            last = 400.0;
+            assert!(x <= 400.0 && h <= 7.5);
+            assert!(i > 0 || x < 200.0);
+        }
+        assert_eq!((h, x, moving), (7.5, 400.0, false));
+        // dragging: at the pointer
+        assert_eq!(ease_bar_step((5.0, 100.0, 100.0), (5.0, 300.0), true, 0.016).1, 300.0);
+    }
 }
 
 #[cfg(test)]

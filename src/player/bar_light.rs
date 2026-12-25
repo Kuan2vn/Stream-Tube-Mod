@@ -121,6 +121,11 @@ fn noise(x: f32, y: f32, wx: i32, wy: i32) -> f32 {
     a + (b - a) * fy
 }
 
+/// Noise along a line, another one for every `pass`.
+pub(crate) fn waver(at: f32, pass: f32) -> f32 {
+    noise(at, pass, 997, 991)
+}
+
 fn clouds(x: f32, y: f32, wx: i32, wy: i32) -> f32 {
     noise(x, y, wx, wy) * 0.55 + noise(x * 2.0, y * 2.0, wx * 2, wy * 2) * 0.3 + noise(x * 4.0, y * 4.0, wx * 4, wy * 4) * 0.15
 }
@@ -177,7 +182,9 @@ pub(crate) struct Lamp {
     pub power: f32,
     pub length: f32,
     pub moving: bool,
-    /// how high the wave goes
+    /// the bar runs from edge to edge of its window, so it has no start to be seen
+    pub open: bool,
+    /// how high the wave goes; under a scene, how far the light stays full
     pub wave: f32,
     /// from the end of the played part to the start of the bar
     pub colors: [u32; 3],
@@ -238,6 +245,7 @@ impl Lamp {
             Shine::Neon => (70, 46),
             Shine::Wave => (30, 30),
             Shine::Fire => (62, 26),
+            Shine::Under => (40, 34),
         }
     }
 
@@ -253,22 +261,24 @@ impl Lamp {
         let colors = self.colors();
         let d = self.x - at;
         let behind = d.max(0.0);
+        // a bar that runs off the window's edge has no light round its start
+        let start = if self.open { at + 100.0 } else { at };
         let mut c = Column {
             d,
-            past: (-at).max(-d).max(0.0),
+            past: (-start).max(-d).max(0.0),
             color: along(colors, (at / self.x.max(1.0)).clamp(0.0, 1.0)),
             strength: 0.0,
             spread: 1.0,
-            start: smooth(-5.0, 7.0, at),
+            start: smooth(-5.0, 7.0, start),
             wave: 0.0,
         };
         match self.shine {
             Shine::Trail => {
                 c.spread = 2.2 + self.half * 0.7 + 25.0 * (1.0 - (-behind / (66.0 * self.length)).exp());
-                c.strength = smooth(-3.0, 24.0, d) * (-behind / (92.0 * self.length)).exp() * 1.25 * smooth(-6.0, 80.0, at);
+                c.strength = smooth(-3.0, 24.0, d) * (-behind / (92.0 * self.length)).exp() * 1.25 * smooth(-6.0, 80.0, start);
             }
             Shine::Flow => c.color = round(colors, at / self.w.max(1.0) * 1.6 - self.time * 0.055),
-            Shine::Neon => {}
+            Shine::Neon | Shine::Under => {}
             Shine::Wave => {
                 c.wave = self.wave_at(at);
                 c.strength = smooth(-5.0, 3.0, d) * c.start;
@@ -317,6 +327,7 @@ impl Lamp {
                 add(&mut lit, c.color, ((-played / (self.half * 0.8 + 3.2)).exp() * 0.95 + (-played / 17.0).exp() * 0.30) * live);
                 add(&mut lit, mix3(head, white, 0.5), (-c.d.hypot(y) / 7.0).exp() * 0.6);
             }
+            Shine::Under => add(&mut lit, c.color, (-(played - self.wave).max(0.0) / (self.half * 0.9 + 4.0)).exp() * 0.5),
             Shine::Wave => add(&mut lit, c.color, (-(y - c.wave).abs() / 5.0).exp() * 0.32 * c.strength),
             Shine::Fire => {
                 let up = self.half * 0.6 - y;
@@ -340,8 +351,8 @@ impl Lamp {
         // hot parts go white, but keep some colour
         let full = 1.0 - (-most * 1.35).exp();
         let l = lit.map(|v| (1.0 - (-v * 1.35).exp()) * 0.35 + v / most * full * 0.65);
-        // over the bar itself it is weaker
-        let bar = if self.shine != Shine::Wave && c.past <= 0.0 { (self.half - y.abs() + 0.5).clamp(0.0, 1.0) } else { 0.0 };
+        // over the bar itself it is weaker, but not at its round end, or a rim shows there
+        let bar = if !matches!(self.shine, Shine::Wave | Shine::Under) && c.past <= 0.0 { (self.half - y.abs()).clamp(0.0, 1.0) * smooth(0.0, self.half * 2.0, c.d) } else { 0.0 };
         let hides = l.into_iter().fold(0.0, f32::max) * 0.30 * (1.0 - bar * 0.5);
         let [r, g, b] = l.map(|v| v * (1.0 - bar * 0.4));
         [r, g, b, hides]
@@ -422,7 +433,7 @@ mod tests {
     use super::*;
 
     fn lamp(shine: Shine) -> Lamp {
-        Lamp { shine, x: 700.0, w: 1200.0, half: 2.5, time: 12.6, power: 1.0, length: 1.0, moving: true, wave: 3.6, colors: [0xFF8A1F, 0xFF8A1F, 0xFF8A1F] }
+        Lamp { shine, x: 700.0, w: 1200.0, half: 2.5, time: 12.6, power: 1.0, length: 1.0, moving: true, open: false, wave: 3.6, colors: [0xFF8A1F, 0xFF8A1F, 0xFF8A1F] }
     }
 
     #[test]

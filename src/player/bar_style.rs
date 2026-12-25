@@ -187,7 +187,7 @@ pub(crate) fn chosen_mix(s: &store::Settings) -> Option<[u32; 3]> {
     MIXES.iter().find(|m| m.0 == s.progress_light).map(|m| m.2)
 }
 
-fn to_rgb(c: Hsla) -> u32 {
+pub(crate) fn to_rgb(c: Hsla) -> u32 {
     let c = Rgba::from(c);
     [c.r, c.g, c.b].into_iter().fold(0u32, |all, v| all << 8 | (v.clamp(0.0, 1.0) * 255.0).round() as u32)
 }
@@ -203,7 +203,7 @@ fn light_colors(shine: Shine, chosen: Option<[u32; 3]>, accent: Hsla) -> [u32; 3
     };
     match (shine, chosen) {
         // real fire, unless it was given colours: then hot at the tips and dark at the root
-        (Shine::Fire, None) => [0xFFE680, 0xFF751A, 0xBF1703],
+        (Shine::Fire, None) => bar_scene::FIRE,
         (Shine::Fire, Some([a, b, c])) => {
             let a = Hsla::from(rgb(a));
             let c = Hsla::from(rgb(c));
@@ -245,16 +245,24 @@ struct Theme {
     scene: Scene,
     ahead: Ahead,
     fx: Fx,
+    /// what the part that hasn't played looks like, when not the usual grey
+    track: Option<u32>,
 }
 
 const fn theme_of(a: u32, b: u32, scene: Scene, ahead: Ahead, fx: Fx) -> Theme {
-    Theme { colors: [a, b], scene, ahead, fx }
+    Theme { colors: [a, b], scene, ahead, fx, track: None }
+}
+
+impl Theme {
+    const fn on(self, track: u32) -> Theme {
+        Theme { track: Some(track), ..self }
+    }
 }
 
 /// Bars that go with well-known memes, by a part of the name (the first that fits counts).
 const THEMES: &[(&str, Theme)] = &[
-    ("nyan", theme_of(0xFF9BFF, 0xFF3399, Scene::Ribbon, Ahead::Stars, Fx::Nothing)),
-    ("pop cat", theme_of(0xFFB3C9, 0xFF3D73, Scene::Beads, Ahead::Pellets(0xFFB3C9), Fx::Bubbles(0xFFB3C9))),
+    ("nyan", theme_of(0xFF9BFF, 0xFF3399, Scene::Ribbon, Ahead::Stars, Fx::Nothing).on(0x0F4D8F)),
+    ("pop cat", theme_of(0xFFB3C9, 0xFF3D73, Scene::Beads, Ahead::Pellets(0xFFB3C9), Fx::Bubbles(0xFFB3C9)).on(0x5A3A44)),
     ("oiia", theme_of(0x39FF88, 0xB14CFF, Scene::Helix, Ahead::Nothing, NOTES)),
     ("happy", theme_of(0xFFC247, 0xFF4F9A, Scene::Dance, Ahead::Nothing, Fx::Confetti)),
     ("banana cat", theme_of(0xFFF07A, 0xF5B400, Scene::Banana, Ahead::Treats("\u{1F34C}"), Fx::Drops(0x6EC8FF))),
@@ -264,7 +272,7 @@ const THEMES: &[(&str, Theme)] = &[
     ("loading", theme_of(0xE4E8EE, 0x6F7F98, Scene::Stripes, Ahead::Nothing, Fx::Nothing)),
     ("crying", theme_of(0xA8DEFF, 0x2A78E4, Scene::Flood, Ahead::Nothing, Fx::Drops(0x8FD3FF))),
     ("dancing doge", theme_of(0xFFDF85, 0xEC7F31, Scene::Tiles, Ahead::Nothing, NOTES)),
-    ("doge", theme_of(0xD79A2B, 0xFFD45C, Scene::Light(Shine::Trail), Ahead::Coins, Fx::Words(&["wow", "much video", "very progress", "such seek", "so smooth"]))),
+    ("doge", theme_of(0xD9A441, 0xF8E2A0, Scene::Light(Shine::Flow), Ahead::Coins, Fx::Words(&["wow", "much video", "very progress", "such seek", "so smooth"])).on(0x4A3A1C)),
     ("cheems", theme_of(0xFFE08A, 0xFFB01F, Scene::Cheese, Ahead::Treats("\u{1F354}"), Fx::Words(&["cheemsburbger", "mmmburger", "bomk"]))),
     ("toothless", theme_of(0x5566FF, 0x17E5C0, Scene::Bolts, Ahead::Nothing, NOTES)),
     ("banana", theme_of(0xC98A3A, 0x8E2DE2, Scene::Jelly, Ahead::Treats("\u{1F95C}"), Fx::Confetti)),
@@ -279,6 +287,11 @@ const THEMES: &[(&str, Theme)] = &[
     ("sonic", theme_of(0x4FC3FF, 0x1238E0, Scene::Hill, Ahead::Rings, Fx::Nothing)),
     ("among", theme_of(0x8CFF9A, 0x2FC94F, Scene::Tasks, Ahead::Nothing, Fx::Words(&["sus", "red is sus", "?!"]))),
     ("shrek", theme_of(0xCBE85A, 0x5A8D18, Scene::Slime, Ahead::Treats("\u{1F9C5}"), Fx::Bubbles(0xB6D94C))),
+    ("parrot", theme_of(0xFFD54A, 0xFF5FD2, Scene::Dance, Ahead::Nothing, Fx::Confetti)),
+    ("fine", theme_of(0xFF5A1F, 0xFFB52E, Scene::Light(Shine::Fire), Ahead::Nothing, Fx::Words(&["this is fine."])).on(0x4A1F12)),
+    ("troll", theme_of(0xD8D8D8, 0xFFFFFF, Scene::Scribble, Ahead::Nothing, Fx::Words(&["problem?"]))),
+    ("pepe", theme_of(0x4F9A3A, 0x8ED05A, Scene::Light(Shine::Flow), Ahead::Nothing, Fx::Words(&["feels good man"])).on(0x1F3A24)),
+    ("chipmunk", theme_of(0xE39A4A, 0xE39A4A, Scene::Light(Shine::Trail), Ahead::Nothing, Fx::Nothing).on(0x3A2616)),
 ];
 
 fn theme(name: &str) -> Option<Theme> {
@@ -296,6 +309,40 @@ pub(crate) fn hollow(style: BarStyle, tinted: bool) -> bool {
         BarStyle::Light(shine) => Scene::Light(shine).hollow(),
         BarStyle::Meme(_) => tinted && theme(meme_name(style)).is_some_and(|t| t.scene.hollow()),
         _ => false,
+    }
+}
+
+/// The bar under the played part: grey, or what goes with the meme.
+pub(crate) fn track(style: BarStyle, tinted: bool) -> Hsla {
+    match theme(meme_name(style)).filter(|_| tinted).and_then(|t| t.track) {
+        Some(c) => Hsla::from(rgb(c)).opacity(0.72),
+        None => hsla(0., 0., 1., 0.25),
+    }
+}
+
+/// How far a bar `h` px tall on the lower edge of a picture has to stand above it, so
+/// that what hangs below its middle still shows.
+pub(crate) fn stands(style: BarStyle, tinted: bool, h: f32, k: f32) -> f32 {
+    let hangs = match style {
+        BarStyle::Light(shine) => Scene::Light(shine).hangs(),
+        BarStyle::Meme(_) if tinted => theme(meme_name(style)).map_or(0.0, |t| t.scene.hangs()),
+        _ => 0.0,
+    };
+    (hangs * k - h / 2.0).max(0.0)
+}
+
+/// The played part as a thin line without light or figure, from its start to its end.
+pub(crate) fn plain_colors(style: BarStyle, s: &store::Settings, accent: Hsla) -> [Hsla; 3] {
+    match style {
+        BarStyle::Light(shine) => {
+            let [end, middle, start] = light_colors(shine, chosen_mix(s), accent);
+            [start, middle, end].map(|c| rgb(c).into())
+        }
+        BarStyle::Meme(_) if s.progress_tinted => theme(meme_name(style)).map_or([accent; 3], |t| {
+            let [a, b] = t.colors;
+            [rgb(a).into(), bar_scene::mix(a, b, 0.5), rgb(b).into()]
+        }),
+        _ => [accent; 3],
     }
 }
 
@@ -486,12 +533,15 @@ impl Bar {
     }
 
     /// Nyan Cat's ribbon up to `x`: pieces that step up and down by turns.
-    fn ribbon(&self, x: f32, lift: f32) -> AnyElement {
+    fn ribbon(&self, x: f32) -> AnyElement {
         const PIECE: f32 = 14.0;
-        let stripe = 3.0 * self.k;
-        let wave = 1.5 * self.k;
+        // as tall as the night round it
+        let wave = 1.2 * self.k;
+        let stripe = (self.h - wave) / 6.0;
+        // it starts as round as the bar does
+        let r = if self.on_edge { 0.0 } else { self.h / 2.0 };
         let flap = self.step(5.0);
-        self.strip(0.0, x, stripe * 6.0 + wave).mt(px(-lift)).child(canvas(|_, _, _| {}, move |b, _, window, _| {
+        self.strip(0.0, x, stripe * 6.0 + wave).child(canvas(|_, _, _| {}, move |b, _, window, _| {
             let w = f32::from(b.size.width);
             for i in 0..(w / PIECE).ceil() as usize {
                 // counted from the cat, so the ribbon follows it instead of flickering
@@ -499,6 +549,8 @@ impl Bar {
                 let left = (right - PIECE).max(0.0);
                 let up = if (i + flap) % 2 == 0 { 0.0 } else { wave };
                 for (n, color) in RAINBOW.into_iter().enumerate() {
+                    let y = up + (n as f32 + 0.5) * stripe - r;
+                    let left = left.max(r - (r * r - y * y).max(0.0).sqrt()).min(right);
                     let at = Bounds::new(point(b.origin.x + px(left), b.origin.y + px(up + n as f32 * stripe)), size(px(right - left), px(stripe)));
                     window.paint_quad(fill(at, rgb(color)));
                 }
@@ -550,10 +602,16 @@ pub(crate) fn small(w: f32) -> f32 {
     (w / 850.0).clamp(0.55, 1.0)
 }
 
-/// The bar's height with the pointer on it, `percent` of normal: a little more under
-/// a picture, so its colours show.
-pub(crate) fn thickness(style: BarStyle, percent: f32) -> f32 {
-    percent / 100.0 * if matches!(style, BarStyle::Custom | BarStyle::Meme(_)) { 7.0 } else { 5.0 }
+/// The bar's height, `percent` of normal, at rest and with the pointer on it. One that
+/// glows needs some body for its round end to show, a scene a little more.
+pub(crate) fn thickness(style: BarStyle, percent: f32, active: bool) -> f32 {
+    let (rest, over) = match style {
+        BarStyle::Light(_) | BarStyle::Custom => (5.0, 7.5),
+        BarStyle::Meme(_) if meme_name(style).to_lowercase().contains("nyan") => (13.0, 16.0),
+        BarStyle::Meme(_) => (6.5, 9.5),
+        _ => (3.0, 5.0),
+    };
+    percent / 100.0 * if active { over } else { rest }
 }
 
 /// Whether the style draws its own handle.
@@ -661,7 +719,7 @@ pub(crate) fn played(style: BarStyle, bar: Bar) -> Option<Played> {
                 Some(look) => {
                     let mut trail = bar_scene::ahead(&bar, look.ahead, w);
                     if nyan {
-                        trail.push(bar.ribbon(x - w * 0.2, lift));
+                        trail.push(bar.ribbon(x - w * 0.2));
                     } else {
                         trail.extend(bar_scene::scene(&bar, look.scene, look.colors));
                     }
@@ -883,7 +941,8 @@ pub(crate) mod tests {
     #[test]
     fn every_known_meme_has_a_scene_of_its_own() {
         for (i, (name, theme)) in THEMES.iter().enumerate() {
-            assert!(THEMES[..i].iter().all(|(_, other)| other.scene != theme.scene), "{name}");
+            // the shared ones differ in their colours
+            assert!(THEMES[..i].iter().all(|(_, other)| other.scene != theme.scene || matches!(theme.scene, super::Scene::Dance | super::Scene::Light(_)) && other.colors != theme.colors), "{name}");
         }
     }
 

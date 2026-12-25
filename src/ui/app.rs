@@ -1852,17 +1852,28 @@ mod shots {
                 }
                 let _ = pip.update(cx, |_, w, _| save(w, &format!("pip-{i}")));
             }
+            // the controls away, and only a line left on the edge
+            for i in [0, 6] {
+                cx.update(|cx| { store::update_settings(|s| s.progress_style = bars[i].into()); cx.refresh_windows(); });
+                wait(if i == 0 { 4500 } else { 400 }, cx).await;
+                let _ = pip.update(cx, |_, w, _| save(w, &format!("pip-idle-{i}")));
+            }
             let _ = pip.update(cx, |_, w, cx| crate::ui::pip::close(w, cx));
             window.update(cx, |_, w, cx| super::go_back_keep_playing(w, cx))?;
             wait(2500, cx).await;
             let slot = cx.update(|cx| cx.global::<crate::ui::slot::MiniSlot>().0.get()).ok_or_else(|| anyhow::anyhow!("no mini player"))?;
             for (i, bar) in bars.into_iter().enumerate() {
                 cx.update(|cx| { store::update_settings(|s| s.progress_style = bar.into()); cx.refresh_windows(); });
-                for (name, x, y) in [("over", f32::from(slot.center().x) + i as f32, f32::from(slot.center().y)), ("away", 300. + i as f32, 300.)] {
-                    hover(window, x, y, cx);
-                    wait(700, cx).await;
-                    let _ = window.update(cx, |_, w, _| save(w, &format!("mini-{name}-{i}")));
-                }
+                hover(window, f32::from(slot.center().x) + i as f32, f32::from(slot.center().y), cx);
+                wait(700, cx).await;
+                let _ = window.update(cx, |_, w, _| save(w, &format!("mini-over-{i}")));
+            }
+            hover(window, 300., 300., cx);
+            wait(4500, cx).await;
+            for i in [0, 3, 6, 7] {
+                cx.update(|cx| { store::update_settings(|s| s.progress_style = bars[i].into()); cx.refresh_windows(); });
+                wait(400, cx).await;
+                let _ = window.update(cx, |_, w, _| save(w, &format!("mini-away-{i}")));
             }
             println!("MINI {slot:?}");
             Ok(())
