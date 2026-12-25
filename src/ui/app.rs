@@ -87,20 +87,28 @@ const RAIL_BELOW: f32 = 1000.0;
 const NO_SIDEBAR_BELOW: f32 = 800.0;
 /// The window's own rows, in rem so they follow the Interface size: the tabs on top,
 /// where a flick of the mouse to the screen's edge reaches them, and the toolbar.
-/// Chrome's are 41 and about 46 px; these are 30 and 36 px at the normal size.
-const TAB_ROW: f32 = 1.875;
-const TOOLBAR: f32 = 2.25;
+/// 34 and 40 px at the normal size (Chrome's are 41 and about 46); a setting scales them.
+const TAB_ROW: f32 = 2.125;
+const TOOLBAR: f32 = 2.5;
 /// The toolbar when it is the only row and holds the window's buttons too.
-const TOOLBAR_ALONE: f32 = 2.375;
-/// The toolbar's buttons and search box.
-const TOOL: f32 = 1.875;
+const TOOLBAR_ALONE: f32 = 2.625;
+
+/// A height of the rows on top, as large as the user wants them.
+fn bar(rem: f32) -> f32 {
+    rem * store::settings_snapshot().top_bar_size.clamp(80, 140) as f32 / 100.
+}
+
+/// The toolbar's buttons and search box: they grow less than the rows, which only get airier.
+fn tool() -> f32 {
+    bar(2.).clamp(1.625, 2.25)
+}
 /// The column of tabs, and what is left of it when only the icons show, in rem.
 const TAB_COLUMN: f32 = 12.5;
 const TAB_RAIL: f32 = 2.75;
 
 /// How much of the window the rows above the page take.
 pub fn chrome_height(tab_bar_open: bool) -> Pixels {
-    ui_rem_size() * if tab_bar_open { TAB_ROW + TOOLBAR } else { TOOLBAR_ALONE }
+    ui_rem_size() * bar(if tab_bar_open { TAB_ROW + TOOLBAR } else { TOOLBAR_ALONE })
 }
 
 /// Where the tabs are in the window as it is now.
@@ -1425,7 +1433,7 @@ mod shots {
     }
 
     /// The tabs in every place and style, and the hidden column opened and closed the
-    /// ways it can be. `SHOTS_PART`: "row", "toolbar" or "side".
+    /// ways it can be. `SHOTS_PART`: "row", "toolbar", "side", or "sizes" of the bars and the gap.
     #[::core::prelude::v1::test]
     #[ignore = "starts a native window, needs the network"]
     fn tab_places() {
@@ -1450,6 +1458,19 @@ mod shots {
             }
             window.update(cx, |_, w, cx| app.update(cx, |app, cx| app.switch_tab(2, w, cx)))?;
             wait(6000, cx).await;
+            if part == "sizes" {
+                for place in ["top", "side"] {
+                    for (size, gap) in [(80, 0), (100, 100), (140, 200)] {
+                        cx.update(|cx| { store::update_settings(|s| { s.tab_place = place.into(); s.top_bar_size = size; s.video_gap = gap; }); refresh_all_pages(cx); });
+                        wait(600, cx).await;
+                        shot(&format!("{place}-{size}-{gap}"), cx);
+                    }
+                }
+                cx.update(|cx| toggle_theater_mode(cx));
+                wait(800, cx).await;
+                shot("theater", cx);
+                return Ok(());
+            }
             if part != "side" {
                 let place = if part == "toolbar" { "toolbar" } else { "top" };
                 cx.update(|cx| { store::update_settings(|s| s.tab_place = place.into()); cx.refresh_windows(); });
@@ -3327,7 +3348,7 @@ impl AppView {
                 .flex_none()
                 .items_center()
                 .justify_center()
-                .size(rems(TOOL))
+                .size(rems(tool()))
                 .ml_1()
                 .rounded_full()
                 .bg(p.chip)
@@ -3362,8 +3383,8 @@ impl AppView {
                 .items_center()
                 .justify_center()
                 .gap_2()
-                .h(rems(TOOL))
-                .when(compact, |d| d.w(rems(TOOL)))
+                .h(rems(tool()))
+                .when(compact, |d| d.w(rems(tool())))
                 .when(!compact, |d| d.px_3())
                 .ml_1()
                 .rounded_full()
@@ -3401,7 +3422,7 @@ impl AppView {
             .flex_none()
             .items_center()
             .justify_center()
-            .size(rems(TOOL))
+            .size(rems(tool()))
             .ml_1()
             .rounded_full()
             .cursor_pointer()
@@ -3916,8 +3937,8 @@ impl AppView {
             .h_full()
             .min_w_0()
             .when(look == Style::Fill, |d| d.flex_1())
-            .when(look.height().1, |d| d.items_end())
-            .when(!look.height().1, |d| d.items_center())
+            .when(look.stands(), |d| d.items_end())
+            .when(!look.stands(), |d| d.items_center())
             .when(matches!(look, Style::Pill | Style::Fill | Style::Icons), |d| d.gap_1())
             // room for the open tab's feet
             .when(look == Style::Chrome, |d| d.px(rems(0.5)))
@@ -3943,7 +3964,7 @@ impl AppView {
                 .flex()
                 .flex_none()
                 .items_center()
-                .h(rems(TAB_ROW))
+                .h(rems(bar(TAB_ROW)))
                 .when(!matches!(look, Style::Chrome | Style::Block), |d| d.pl_2())
                 .bg(look.strip(&pal(cx)))
                 .children(self.render_tab_strip(cx))
@@ -3988,7 +4009,7 @@ impl AppView {
                     .flex_none()
                     .items_center()
                     .gap_2()
-                    .h(rems(TOOL))
+                    .h(rems(tool()))
                     .mx(rems(0.375))
                     .mt_1()
                     .pl(rems(0.5))
@@ -4128,7 +4149,7 @@ impl AppView {
         let row = slot == TabSlot::Row;
         // one that shows its icon only
         let small = slot == TabSlot::Rail || (row && look == Style::Icons && !active);
-        let height = if row { look.height().0 } else { TOOL };
+        let height = if row { look.height_in(bar(TAB_ROW)) } else { tool() };
         let hover = if row && look == Style::Chrome && !p.dark { white().opacity(0.6) } else { p.hover.opacity(0.7) };
         let next_active = i + 1 == self.active_tab;
         let last = i + 1 == self.tabs.len();
@@ -4226,7 +4247,7 @@ impl AppView {
             })
             // between two tabs that are not open
             .when(row && !active && !next_active && !last && look == Style::Chrome, |d| {
-                d.child(div().absolute().right_0().top(rems(0.4375)).h(rems(0.75)).w(px(1.)).bg(p.text3.opacity(0.5)))
+                d.child(div().absolute().right_0().top(rems((height - 0.75) / 2.)).h(rems(0.75)).w(px(1.)).bg(p.text3.opacity(0.5)))
             })
             .when(row && look == Style::Block, |d| d.border_r_1().border_color(p.border))
             .tooltip(move |window, cx| component::tooltip::Tooltip::new(full_label.clone()).max_w(px(420.)).build(window, cx))
@@ -4488,7 +4509,7 @@ impl AppView {
             .flex_none()
             .items_center()
             .justify_center()
-            .size(rems(TOOL))
+            .size(rems(tool()))
             .rounded_full()
             .cursor_pointer()
             .when(open, |d| d.bg(p.hover))
@@ -5214,7 +5235,7 @@ impl AppView {
             .flex()
             .flex_none()
             .items_center()
-            .h(rems(if alone { TOOLBAR_ALONE } else { TOOLBAR }))
+            .h(rems(bar(if alone { TOOLBAR_ALONE } else { TOOLBAR })))
             .pl_1p5()
             .when(!alone, |d| d.pr_2())
             .bg(ground)
@@ -5234,7 +5255,7 @@ impl AppView {
                         div()
                             .flex()
                             .flex_1()
-                            .h(rems(TOOL))
+                            .h(rems(tool()))
                             .items_center()
                             .text_sm()
                             .pl_0p5()
@@ -5297,7 +5318,7 @@ impl AppView {
                                     .id("suggestions")
                                     .when(cfg!(target_os = "linux"), |d| d.occlude())
                                     .absolute()
-                                    .top(rems(TOOL + 0.375))
+                                    .top(rems(tool() + 0.375))
                                     .left_0()
                                     .right_0()
                                     .py_2()
@@ -6935,7 +6956,7 @@ fn tool_button(id: &'static str, name: &str, cx: &App) -> Stateful<Div> {
         .flex_none()
         .items_center()
         .justify_center()
-        .size(rems(TOOL))
+        .size(rems(tool()))
         .rounded_full()
         .cursor_pointer()
         .hover(move |s| s.bg(p.hover))

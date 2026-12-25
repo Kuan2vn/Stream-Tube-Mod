@@ -85,13 +85,18 @@ impl Style {
         }
     }
 
-    /// The height of a tab in its row, in rem, and whether it stands on the row's bottom.
-    pub fn height(self) -> (f32, bool) {
+    /// The height of a tab in a row this high, in rem.
+    pub fn height_in(self, row: f32) -> f32 {
         match self {
-            Self::Chrome => (1.625, true),
-            Self::Line | Self::Block => (1.875, true),
-            Self::Pill | Self::Fill | Self::Icons => (1.5, false),
+            Self::Chrome => row - 0.25,
+            Self::Line | Self::Block => row,
+            Self::Pill | Self::Fill | Self::Icons => row - 0.4375,
         }
+    }
+
+    /// Whether the tabs stand on the row's bottom.
+    pub fn stands(self) -> bool {
+        matches!(self, Self::Chrome | Self::Line | Self::Block)
     }
 }
 
@@ -129,7 +134,6 @@ pub fn preview(style: Style, p: &Pal) -> Div {
     let p = *p;
     let tab = |i: usize| {
         let active = i == 1;
-        let (h, _) = style.height();
         let named = active || style != Style::Icons;
         let shape = active && style == Style::Chrome;
         div()
@@ -138,7 +142,7 @@ pub fn preview(style: Style, p: &Pal) -> Div {
             .items_center()
             .gap_1()
             .px(px(6.))
-            .h(rems(h * 0.72))
+            .h(rems(style.height_in(1.875) * 0.72))
             .when(style == Style::Fill, |d| d.flex_1())
             .when(style != Style::Fill, |d| d.w(px(if named { 44. } else { 20. })))
             .when(matches!(style, Style::Pill), |d| d.rounded_full())
@@ -167,8 +171,8 @@ pub fn preview(style: Style, p: &Pal) -> Div {
                 .flex()
                 .h(px(26.))
                 .px(px(6.))
-                .when(style.height().1, |d| d.items_end())
-                .when(!style.height().1, |d| d.items_center())
+                .when(style.stands(), |d| d.items_end())
+                .when(!style.stands(), |d| d.items_center())
                 .when(!matches!(style, Style::Block | Style::Chrome), |d| d.gap_1())
                 .bg(style.strip(&p))
                 .children((0..3).map(tab)),

@@ -65,7 +65,7 @@ pub struct SettingsPage {
     cap_drag: Option<u32>,
     /// a size slider of the progress bar being dragged, and its value
     size_drag: Option<(BarSize, u32)>,
-    size_bounds: [std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>; 2],
+    size_bounds: [std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>; 4],
     /// the pointer is on the progress bar's preview, which moves meanwhile
     preview_hover: bool,
     /// the progress bar style under the pointer, which moves
@@ -386,11 +386,13 @@ fn caption_preview(s: &Settings, size: u32) -> AnyElement {
         .into_any_element()
 }
 
-/// The progress bar's sizes that have a slider, in percent.
+/// The sizes that have a slider, in percent.
 #[derive(Clone, Copy, PartialEq)]
 enum BarSize {
     Thickness,
     Figure,
+    TopBar,
+    VideoGap,
 }
 
 impl BarSize {
@@ -398,6 +400,8 @@ impl BarSize {
         match self {
             BarSize::Thickness => (60, 300),
             BarSize::Figure => (60, 200),
+            BarSize::TopBar => (80, 140),
+            BarSize::VideoGap => (0, 200),
         }
     }
 
@@ -406,6 +410,8 @@ impl BarSize {
         match self {
             BarSize::Thickness => s.progress_thickness,
             BarSize::Figure => s.progress_figure,
+            BarSize::TopBar => s.top_bar_size,
+            BarSize::VideoGap => s.video_gap,
         }
         .clamp(low, high)
     }
@@ -903,6 +909,8 @@ impl SettingsPage {
             store::update_settings(|s| match which {
                 BarSize::Thickness => s.progress_thickness = value,
                 BarSize::Figure => s.progress_figure = value,
+                BarSize::TopBar => s.top_bar_size = value,
+                BarSize::VideoGap => s.video_gap = value,
             });
             after_change("progress-size", window, cx);
             cx.notify();
@@ -1497,6 +1505,8 @@ impl SettingsPage {
                         switch("tab-hover", s.tab_hover, |s, v| s.tab_hover = v, cx),
                         cx,
                     )))
+                .child(row("Height of the tabs and the toolbar", "Double-click for the normal size", self.bar_size_slider("top-bar-size", BarSize::TopBar, cx), cx))
+                .child(row("Space above the video", "Between the toolbar and the video you watch", self.bar_size_slider("video-gap", BarSize::VideoGap, cx), cx))
                 .child(stacked_row("Tab style", "", tab_styles(&s.tab_style, cx), cx))
                 .child(row(
                     "Always show tab bar",

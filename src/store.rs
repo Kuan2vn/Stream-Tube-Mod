@@ -263,6 +263,9 @@ pub struct Settings {
     pub tab_hide: String,
     /// the hidden column opens when the pointer comes to it, not only with its button
     pub tab_hover: bool,
+    /// height of the tab row and the toolbar, and the space above a video, in percent
+    pub top_bar_size: u32,
+    pub video_gap: u32,
     /// open the tabs of the last session again
     pub restore_tabs: bool,
     /// hide local playlists in the "Save to playlist" menu when signed in (#335)
@@ -406,6 +409,8 @@ impl Default for Settings {
             tab_style: "chrome".into(),
             tab_hide: "never".into(),
             tab_hover: true,
+            top_bar_size: 100,
+            video_gap: 100,
             restore_tabs: true,
             only_youtube_playlists_in_save: false,
             delete_installer_after_update: true,

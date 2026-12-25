@@ -2506,7 +2506,7 @@ impl Render for WatchPage {
                 h
             });
         let player_box = div()
-            .w(if theater { vp.width } else { primary_w })
+            .w(if theater { page_w } else { primary_w })
             .h(player_h)
             .flex_none()
             .when(theater, |d| d.bg(black()))
@@ -2541,7 +2541,8 @@ impl Render for WatchPage {
                 .justify_center()
                 .gap_6()
                 .px_6()
-                .pt_6()
+                // enough to keep the video off the toolbar, not a band of its own
+                .pt(rems(0.0075 * settings.video_gap.min(200) as f32))
                 .pb_24()
                 .when(!two_col, |d| d.flex_col())
                 .child(div().flex().flex_col().w(primary_w).flex_none().child(player_box).child(primary_info))
