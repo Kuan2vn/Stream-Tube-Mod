@@ -1829,6 +1829,15 @@ fn context_items(player: &Entity<Player>, pip: bool, cx: &App) -> Vec<crate::ui:
     }
     // the app's own actions
     let first_extra = items.len();
+    // the picture-in-picture window has no tabs to open one in
+    if !pip && !id.is_empty() {
+        let (id, shorts, playback) = (id.clone(), ui.shorts, player.clone());
+        items.extend(crate::ui::app::open_as_items(move |cx| {
+            // the same video twice at once helps no one
+            playback.update(cx, |p, cx| if !p.paused { p.toggle_pause(cx) });
+            if shorts { Route::Shorts(Some(id.clone())) } else { Route::Watch { id: id.clone(), playlist: None, start: (!live && t > 1).then_some(t as f64) } }
+        }));
+    }
     {
         let player = player.clone();
         items.push(MenuItem::new("camera", translate("Screenshot"), move |_, cx| player.update(cx, |p, cx| p.screenshot(cx))));
@@ -2267,15 +2276,28 @@ impl PlayerView {
                 // pointer (#475).
                 let active = self.drag_seek.is_some() || self.hover_frac.is_some();
                 let seek_b = self.seek_bounds.clone();
+                // the bar chosen in the settings, smaller; its figure comes with the buttons
+                let st = store::settings_snapshot();
+                let style = bar_style::current();
+                let w = f32::from(seek_b.get().size.width);
+                let zoom = bar_style::small(w);
+                let h = (bar_style::thickness(style, st.progress_thickness.clamp(50, 400) as f32) * zoom).max(3.) + if active { 2. } else { 0. };
+                let accent = pal(cx).accent;
+                let k = st.progress_figure.clamp(50, 250) as f32 / 100. * zoom;
+                let played = bar_style::played(style, bar_style::Bar { zoom, on_edge: true, ..bar_style::Bar::new(w, h, k, frac, time, accent, &st) });
+                let bare = if played.is_some() && bar_style::hollow(style, st.progress_tinted) { frac } else { 0.0 };
                 div()
                     .absolute()
                     .bottom_0()
                     .left_0()
                     .w_full()
-                    .h(px(if active { 5. } else { 3. }))
-                    .bg(hsla(0., 0., 1., 0.2))
+                    .h(px(h))
+                    .child(div().absolute().top_0().right_0().h_full().w(relative(1.0 - bare)).bg(hsla(0., 0., 1., 0.2)))
                     .child(canvas(move |b, _, _| seek_b.set(b), |_, _, _, _| {}).absolute().size_full())
-                    .child(div().h_full().w(relative(frac)).bg(pal(cx).accent))
+                    .map(|d| match played {
+                        Some(played) => d.children(played.trail).when(alpha > 0., |d| d.child(div().absolute().inset_0().opacity(alpha).children(played.figure))),
+                        None => d.child(div().h_full().w(relative(frac)).bg(accent)),
+                    })
             })
     }
 
@@ -2329,10 +2351,14 @@ impl PlayerView {
         let thick = st.progress_thickness.clamp(50, 400) as f32 / 100.;
         let figure_k = st.progress_figure.clamp(50, 250) as f32 / 100.;
         let style = bar_style::current();
-        let base_h = (bar_style::thickness(style, thick * 100.) - if active { 0. } else { 2. * thick.min(1.) }).max(1.);
+        // in the picture-in-picture window everything is smaller and closer to the edge
+        let tight = self.pip && compact;
+        let zoom = if self.pip && bar_w > 0.0 { bar_style::small(bar_w) } else { 1.0 };
+        let figure_k = figure_k * zoom;
+        let base_h = ((bar_style::thickness(style, thick * 100.) - if active { 0. } else { 2. * thick.min(1.) }) * zoom).max(1.5);
         let sb_spans = visible_sb_spans(&segments, duration, sb_show, &sb_actions);
         // the chosen look of the played part; the plain one is drawn below as before
-        let mut styled = bar_style::played(style, bar_style::Bar::new(bar_w, base_h, figure_k, frac, time, accent, &st));
+        let mut styled = bar_style::played(style, bar_style::Bar { zoom, ..bar_style::Bar::new(bar_w, base_h, figure_k, frac, time, accent, &st) });
         // some let the plain bar show through: it then starts where they end
         let bare = if styled.is_some() && bar_style::hollow(style, st.progress_tinted) { frac } else { 0.0 };
         let mut bar = div()
@@ -2480,7 +2506,7 @@ impl PlayerView {
             let pill_bg = hsla(0., 0., 0., 0.78);
             div()
                 .absolute()
-                .bottom(px(if show_heatmap { 102. } else { 70. }))
+                .bottom(px(if show_heatmap { 102. } else { 70. } - if tight { 20. } else { 0. }))
                 .left(x + px(12.) - half)
                 .flex()
                 .flex_col()
@@ -2550,7 +2576,7 @@ impl PlayerView {
                 .flex_none()
                 .items_center()
                 .justify_center()
-                .size(if compact { px(32.) } else { px(40.) })
+                .size(px(if tight { 28. } else if compact { 32. } else { 40. }))
                 .rounded_full()
                 .cursor_pointer()
                 .hover(|s| s.bg(hsla(0., 0., 1., 0.15)))
@@ -2900,8 +2926,9 @@ impl PlayerView {
             .bottom_0()
             .flex()
             .flex_col()
-            .px_3()
-            .pt(px(36.))
+            .map(|d| if tight { d.px(px(10.)) } else { d.px_3() })
+            // glowing bars get more shade: light needs the dark
+            .pt(px(if tight { 22. } else if matches!(style, bar_style::BarStyle::Light(_)) { 64. } else { 36. }))
             // only where the video itself has rounded corners (#377)
             .when(!self.pip && !ui.fullscreen && !ui.windowed && !st.theater_mode, |d| d.rounded_b_xl())
             .bg(linear_gradient(
@@ -2925,8 +2952,8 @@ impl PlayerView {
             .child(
                 div()
                     .id("seek-wrap")
-                    .pt(px(12.))
-                    .pb(px(8.))
+                    .pt(px(if tight { 8. } else { 12. }))
+                    .pb(px(if tight { 2. } else { 8. }))
                     .cursor_pointer()
                     .on_mouse_down(
                         MouseButton::Left,
@@ -2954,7 +2981,7 @@ impl PlayerView {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .h_12()
+                    .map(|d| if tight { d.h(px(32.)) } else { d.h_12() })
                     // keep clicks on the control row from reaching the click-to-pause layer,
                     // and presses from starting its press-and-hold 2x timer: the row eats
                     // the release, so the layer would think the button is still held

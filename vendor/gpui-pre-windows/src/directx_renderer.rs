@@ -995,7 +995,9 @@ impl DirectXRenderPipelines {
             "polychrome_sprite_pipeline",
             ShaderModule::PolychromeSprite,
             16,
-            create_blend_state(device)?,
+            // Stream Tube patch: the shader multiplies by alpha itself, so that images of
+            // light can be added (`Window::paint_light`)
+            create_blend_state_for_path_sprite(device)?,
         )?;
 
         Ok(Self {

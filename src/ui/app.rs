@@ -441,6 +441,40 @@ pub fn open_in_new_tab(route: Route, switch: bool, window: &mut Window, cx: &mut
     }
 }
 
+/// Menu items that open a page in a new Incognito tab, or in one signed in with
+/// another of the saved accounts. Only that tab is; the others stay as they are.
+pub fn open_as_items(route: impl Fn(&mut App) -> Route + 'static) -> Vec<MenuItem> {
+    let route = Arc::new(route);
+    let open = |profile: Option<usize>| {
+        let route = route.clone();
+        move |window: &mut Window, cx: &mut App| {
+            let route = route(cx);
+            if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
+                app.update(cx, |a, cx| a.new_tab_as(route, profile, window, cx));
+            }
+        }
+    };
+    let mut items = Vec::new();
+    if !crate::incognito::active() {
+        items.push(MenuItem::new("incognito", t("Open in an Incognito tab"), open(None)));
+    }
+    let others: Vec<_> = crate::api::auth::saved_accounts().into_iter().filter(|(_, _, active)| !active).collect();
+    if let [(index, account, _)] = &others[..] {
+        items.push(MenuItem::new("circle-user", tf!("Open as {0}", account.name), open(Some(*index))));
+    } else if !others.is_empty() {
+        let list: Vec<MenuItem> = others.iter().map(|(index, account, _)| MenuItem::new("circle-user", account_label(account), open(Some(*index)))).collect();
+        items.push(MenuItem::new("users", t("Open with another account"), move |window, cx| open_menu(window.mouse_position(), list.clone(), window, cx)).submenu());
+    }
+    items
+}
+
+fn account_label(a: &crate::api::auth::Account) -> String {
+    match &a.handle {
+        Some(h) if !h.is_empty() => format!("{}  ·  {}", a.name, h),
+        _ => a.name.clone(),
+    }
+}
+
 pub fn go_back(window: &mut Window, cx: &mut App) {
     if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
         app.update(cx, |a, cx| a.back(window, cx));
@@ -790,10 +824,7 @@ fn open_account_menu(pos: Point<Pixels>, window: &mut Window, cx: &mut App) {
 /// youtube.com's "Switch account" page of the avatar menu: back to the menu,
 /// the accounts on this device (the active one ticked), Add account, Sign out.
 fn open_account_switcher(pos: Point<Pixels>, window: &mut Window, cx: &mut App) {
-    let label = |a: &crate::api::auth::Account| match &a.handle {
-        Some(h) if !h.is_empty() => format!("{}  ·  {}", a.name, h),
-        _ => a.name.clone(),
-    };
+    let label = account_label;
     let mut items = vec![MenuItem::new("arrow-left", t("Accounts"), move |window, cx| open_account_menu(pos, window, cx))];
     let mut first = true;
     if let Some(current) = crate::api::auth::account() {
@@ -959,6 +990,8 @@ struct Tab {
     id: u64,
     route: Route,
     profile: TabProfile,
+    /// opened with a profile of its own: what is opened from it gets the same one
+    own_profile: bool,
     /// built the first time the tab is shown, so a video opened in the
     /// background doesn't start playing on its own
     page: Option<AnyView>,
@@ -978,6 +1011,7 @@ impl Tab {
     fn new(id: u64, route: Route, pinned: bool, profile: TabProfile) -> Self {
         Self {
             id, route, profile, pinned,
+            own_profile: false,
             page: None,
             history: Vec::new(),
             forward: Vec::new(),
@@ -1783,6 +1817,116 @@ mod shots {
                     wait(700, cx).await;
                 }
             }
+            Ok(())
+        });
+    }
+
+    /// The small players with a few of the bars, their buttons shown and hidden.
+    #[::core::prelude::v1::test]
+    #[ignore = "starts native windows and plays a public YouTube video"]
+    fn small_players() {
+        run_app(size(px(1280.), px(800.)), |s| {
+            s.default_quality = 720;
+            s.theme = "dark".into();
+            s.ui_scale = 1.25;
+            s.restore_tabs = false;
+            s.background_play = true;
+            s.auto_pip = false;
+            s.progress_light = "aurora".into();
+        }, async move |window, app, cx| {
+            let wait = async |ms: u64, cx: &mut AsyncApp| cx.background_executor().timer(Duration::from_millis(ms)).await;
+            let hover = |at: AnyWindowHandle, x: f32, y: f32, cx: &mut AsyncApp| {
+                let _ = at.update(cx, |_, w, cx| { w.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position: point(px(x), px(y)), ..Default::default() }), cx); });
+            };
+            let bars = ["light", "neon", "flow", "wave", "fire", "classic", "meme:Pop Cat", "meme:Nyan Cat"];
+            window.update(cx, |_, w, cx| { crate::ui::apply_theme(Some(w), cx); app.update(cx, |app, cx| app.go(Route::Watch { id: "aqz-KE-bpKQ".into(), playlist: None, start: Some(300.) }, w, cx)) })?;
+            wait(7000, cx).await;
+            cx.update(|cx| crate::ui::pip::open(cx));
+            wait(1200, cx).await;
+            let pip = cx.update(|cx| crate::ui::pip::handle(cx)).ok_or_else(|| anyhow::anyhow!("no picture-in-picture window"))?;
+            for (i, bar) in bars.into_iter().enumerate() {
+                cx.update(|cx| { store::update_settings(|s| s.progress_style = bar.into()); cx.refresh_windows(); });
+                for step in 0..3 {
+                    hover(pip, 200. + (i * 3 + step) as f32, 90., cx);
+                    wait(300, cx).await;
+                }
+                let _ = pip.update(cx, |_, w, _| save(w, &format!("pip-{i}")));
+            }
+            let _ = pip.update(cx, |_, w, cx| crate::ui::pip::close(w, cx));
+            window.update(cx, |_, w, cx| super::go_back_keep_playing(w, cx))?;
+            wait(2500, cx).await;
+            let slot = cx.update(|cx| cx.global::<crate::ui::slot::MiniSlot>().0.get()).ok_or_else(|| anyhow::anyhow!("no mini player"))?;
+            for (i, bar) in bars.into_iter().enumerate() {
+                cx.update(|cx| { store::update_settings(|s| s.progress_style = bar.into()); cx.refresh_windows(); });
+                for (name, x, y) in [("over", f32::from(slot.center().x) + i as f32, f32::from(slot.center().y)), ("away", 300. + i as f32, 300.)] {
+                    hover(window, x, y, cx);
+                    wait(700, cx).await;
+                    let _ = window.update(cx, |_, w, _| save(w, &format!("mini-{name}-{i}")));
+                }
+            }
+            println!("MINI {slot:?}");
+            Ok(())
+        });
+    }
+
+    /// "Open in an Incognito tab" and "Open as …" change that one tab, and what is opened from it.
+    #[::core::prelude::v1::test]
+    #[ignore = "starts a native window and plays a public YouTube video"]
+    fn a_video_opened_in_incognito_or_as_another_account() {
+        run_app(size(px(1280.), px(800.)), |s| { s.restore_tabs = false; s.history_enabled = true; }, async move |window, app, cx| {
+            let wait = async |ms: u64, cx: &mut AsyncApp| cx.background_executor().timer(Duration::from_millis(ms)).await;
+            let video = crate::api::types::VideoItem { id: "dQw4w9WgXcQ".into(), title: "test".into(), ..Default::default() };
+            let history = || -> i64 { store::db().lock().query_row("SELECT COUNT(*) FROM history", [], |r| r.get(0)).unwrap_or(-1) };
+            let state = |cx: &mut AsyncApp| cx.update(|cx| { let a = app.read(cx); (a.tabs.len(), a.active_tab, a.active_profile(), a.latest_profile) });
+            let choose = |label: &str, cx: &mut AsyncApp| -> anyhow::Result<Vec<String>> {
+                let items = cx.update(|_| crate::ui::cards::video_menu_items(&video));
+                let all = items.iter().map(|i| i.label.to_string()).collect();
+                if let Some(item) = items.into_iter().find(|i| !label.is_empty() && i.label.as_ref() == label) {
+                    window.update(cx, |_, w, cx| (item.action)(w, cx))?;
+                }
+                Ok(all)
+            };
+            wait(800, cx).await;
+            store::history_clear();
+            let (_, _, normal, _) = state(cx);
+            anyhow::ensure!(!normal.is_incognito(), "starts in incognito");
+            let labels = choose("Open in an Incognito tab", cx)?;
+            anyhow::ensure!(labels.iter().any(|l| l == "Open in an Incognito tab"), "no such item: {labels:?}");
+            let p = cx.update(|cx| player(cx));
+            for _ in 0..80 {
+                wait(150, cx).await;
+                if cx.update(|cx| p.read(cx).time > 1.0) { break; }
+            }
+            let (tabs, _, profile, latest) = state(cx);
+            anyhow::ensure!(tabs == 2 && profile.is_incognito() && latest == normal, "{:?}", state(cx));
+            anyhow::ensure!(cx.update(|cx| p.read(cx).playback_incognito && p.read(cx).time > 1.0), "it does not play in incognito");
+            wait(5500, cx).await;
+            anyhow::ensure!(history() == 0, "the incognito tab left a trace");
+            anyhow::ensure!(!choose("", cx)?.iter().any(|l| l == "Open in an Incognito tab"), "offered inside incognito");
+            // what is opened from it stays incognito, what is opened elsewhere does not
+            window.update(cx, |_, w, cx| app.update(cx, |a, cx| a.new_tab(Route::Downloads, true, w, cx)))?;
+            anyhow::ensure!(state(cx).2.is_incognito(), "a tab opened from it is not incognito");
+            window.update(cx, |_, w, cx| app.update(cx, |a, cx| a.switch_tab(0, w, cx)))?;
+            anyhow::ensure!(state(cx).2 == normal && !crate::incognito::active(), "the first tab changed");
+            window.update(cx, |_, w, cx| app.update(cx, |a, cx| a.new_tab(Route::Downloads, true, w, cx)))?;
+            anyhow::ensure!(state(cx).2 == normal, "a new tab took over incognito");
+            // other accounts, on pages that ask the network for nothing
+            let open = |index: usize, cx: &mut AsyncApp| window.update(cx, |_, w, cx| app.update(cx, |a, cx| a.new_tab_as(Route::Downloads, Some(index), w, cx)));
+            crate::api::auth::set_test_accounts(&["First", "Second"]);
+            anyhow::ensure!(choose("", cx)?.iter().any(|l| l == "Open as Second"), "one other account");
+            crate::api::auth::set_test_accounts(&["First", "Second", "Third"]);
+            anyhow::ensure!(choose("", cx)?.iter().any(|l| l == "Open with another account"), "several other accounts");
+            open(2, cx)?;
+            anyhow::ensure!(state(cx).2 == TabProfile::Account(2), "{:?}", state(cx));
+            anyhow::ensure!(crate::api::auth::saved_accounts().iter().any(|a| a.0 == 2 && a.2), "the account is not in use");
+            anyhow::ensure!(state(cx).3 == normal, "other new tabs would use it too");
+            window.update(cx, |_, w, cx| super::open_menu(point(px(700.), px(200.)), crate::ui::cards::video_menu_items(&video), w, cx))?;
+            for _ in 0..10 {
+                wait(120, cx).await;
+                window.update(cx, |_, w, _| w.refresh())?;
+            }
+            let _ = window.update(cx, |_, w, _| save(w, "menu"));
+            crate::api::auth::set_test_accounts(&[]);
             Ok(())
         });
     }
@@ -3289,6 +3433,7 @@ impl AppView {
             self.reload_page = true;
         }
         self.tabs[self.active_tab].profile = target;
+        self.tabs[self.active_tab].own_profile = false;
         self.latest_profile = target;
         self.apply_runtime_profile(target);
         self.clear_profile_caches();
@@ -3325,6 +3470,7 @@ impl AppView {
             self.reload_page = true;
         }
         self.tabs[self.active_tab].profile = target;
+        self.tabs[self.active_tab].own_profile = false;
         self.latest_profile = target;
         self.apply_runtime_profile(target);
         self.clear_profile_caches();
@@ -3412,6 +3558,7 @@ impl AppView {
         let account_count = crate::api::auth::saved_account_count();
         let next = if on { prev.turn_on_incognito() } else { prev.turn_off_incognito(account_count) };
         self.tabs[self.active_tab].profile = next;
+        self.tabs[self.active_tab].own_profile = false;
         self.latest_profile = next;
         self.apply_runtime_profile(next);
         if !self.tabs.iter().any(|t| t.profile.is_incognito()) {
@@ -3586,6 +3733,19 @@ impl AppView {
     // ───── tabs ─────
 
     pub fn new_tab(&mut self, route: Route, switch: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // a new tab inherits the latest profile choice, or that of a tab with its own
+        let own = self.tabs.get(self.active_tab).filter(|t| t.own_profile).map(|t| t.profile);
+        self.insert_tab(route, own, switch, window, cx);
+    }
+
+    /// Opens `route` in a new tab signed in as `account`, or in Incognito, and goes there:
+    /// the page has to be built while its tab is the active one.
+    pub fn new_tab_as(&mut self, route: Route, account: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        let profile = account.map_or_else(|| self.active_profile().turn_on_incognito(), TabProfile::Account);
+        self.insert_tab(route, Some(profile), true, window, cx);
+    }
+
+    fn insert_tab(&mut self, route: Route, own: Option<TabProfile>, switch: bool, window: &mut Window, cx: &mut Context<Self>) {
         match &route {
             Route::Channel(id) | Route::Playlist(id) | Route::Watch { id, .. } if id.is_empty() => return,
             _ => {}
@@ -3602,9 +3762,8 @@ impl AppView {
         let current = self.tabs.get(self.active_tab).map(|t| t.id).unwrap_or(0);
         let after = if !switch && self.bg_opened.0 == current { self.bg_opened.1 } else { 0 };
         let at = (self.active_tab + 1 + after).min(self.tabs.len());
-        // a new tab inherits the latest profile choice
-        let profile = self.latest_profile.normalize(crate::api::auth::saved_account_count());
-        self.tabs.insert(at, Tab::new(id, route, false, profile));
+        let profile = own.unwrap_or(self.latest_profile).normalize(crate::api::auth::saved_account_count());
+        self.tabs.insert(at, Tab { own_profile: own.is_some(), ..Tab::new(id, route, false, profile) });
         self.bg_opened = if switch { (0, 0) } else { (current, after + 1) };
         if switch {
             self.switch_tab(at, window, cx);

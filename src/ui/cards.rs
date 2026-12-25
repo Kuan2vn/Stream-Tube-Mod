@@ -248,9 +248,11 @@ fn video_menu_items_with(v: &VideoItem, save_to_watch_later: bool) -> Vec<MenuIt
     let mut extras = Vec::new();
     {
         let route = if v.is_short { Route::Shorts(Some(v.id.clone())) } else { watch_route(v) };
+        let again = route.clone();
         extras.push(MenuItem::new("app-window", t("Open in new tab"), move |window, cx| {
             crate::ui::app::open_in_new_tab(route.clone(), false, window, cx)
         }));
+        extras.extend(crate::ui::app::open_as_items(move |_| again.clone()));
     }
     let v1 = v.clone();
     items.push(MenuItem::new("list-plus", t("Add to queue"), move |_, cx| {

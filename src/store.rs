@@ -463,7 +463,7 @@ impl Default for Settings {
             progress_figure: 100,
             progress_tinted: true,
             progress_effects: true,
-            progress_light: "accent".into(),
+            progress_light: "warm".into(),
             progress_light_own: [0x22D3EE, 0x7A5CFF, 0xFF5EDB],
             progress_light_power: 100,
             progress_light_length: 100,

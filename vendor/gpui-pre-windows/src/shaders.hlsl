@@ -1212,7 +1212,7 @@ SubpixelSpriteFragmentOutput subpixel_sprite_fragment(MonochromeSpriteFragmentIn
 
 struct PolychromeSprite {
     uint order;
-    uint pad;
+    uint light; // Stream Tube patch: the colour is light to add, not to multiply by alpha
     AtlasTile tile;
     uint grayscale;
     float opacity;
@@ -1263,6 +1263,11 @@ float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Targe
         float3 grayscale = dot(color.rgb, GRAYSCALE_FACTORS);
         color = float4(grayscale, sample.a);
     }
-    color.a *= sprite.opacity * saturate(0.5 - distance);
-    return color;
+    // Stream Tube patch: premultiplied output (see the pipeline's blend state)
+    float coverage = sprite.opacity * saturate(0.5 - distance);
+    if (sprite.light != 0u) {
+        return color * coverage;
+    }
+    color.a *= coverage;
+    return float4(color.rgb * color.a, color.a);
 }

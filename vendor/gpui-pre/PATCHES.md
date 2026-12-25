@@ -3,6 +3,9 @@
 Copy of [gpui-pre 0.3.12](https://crates.io/crates/gpui-pre) (Zed's `gpui`
 crate, Apache-2.0) with fixes in `src/gestures.rs` and `src/elements/img.rs`.
 
+`Window::paint_light` (`src/window.rs`) paints an image of light, for the glowing
+progress bars; the DirectX renderer adds it to what is below.
+
 Animated images asked for a new window frame on every vsync while visible, even
 when their next frame was 100 ms away. Each of those frames re-rendered the view
 around the image, so one animated emoji in a comment thread redrew the whole

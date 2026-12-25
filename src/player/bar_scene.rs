@@ -1,7 +1,7 @@
 //! What the played part of a styled seek bar is made of: the glowing bars (light trail,
 //! flowing colours, neon, wave, fire) and a little scene for each well-known meme.
 //! Everything is drawn from quads, shadows and a few paths at the video's own time.
-use super::bar_light::{self, Key, Kind, channels, hash, smooth};
+use super::bar_light::{self, Key, Kind, Lamp, Piece, channels, hash, smooth};
 use super::bar_style::Bar;
 use gpui_kit::*;
 use std::f32::consts::{PI, TAU};
@@ -9,7 +9,7 @@ use std::f32::consts::{PI, TAU};
 /// How a glowing bar shines.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum Shine {
-    /// a white-hot handle that pulls a cone of light behind it
+    /// a white-hot end that pulls a cone of light behind it
     Trail,
     Flow,
     Neon,
@@ -126,27 +126,48 @@ struct Pen<'a> {
     window: &'a mut Window,
     x: f32,
     y: f32,
+    /// everything is this much larger on the screen
+    zoom: f32,
 }
 
 impl Pen<'_> {
     fn at(&self, x: f32, y: f32) -> Point<Pixels> {
-        point(px(self.x + x), px(self.y + y))
+        point(px(self.x + x * self.zoom), px(self.y + y * self.zoom))
     }
 
     fn area(&self, x: f32, y: f32, w: f32, h: f32) -> Bounds<Pixels> {
-        Bounds::new(self.at(x, y), size(px(w.max(0.0)), px(h.max(0.0))))
+        Bounds::new(self.at(x, y), size(px(w.max(0.0) * self.zoom), px(h.max(0.0) * self.zoom)))
     }
 
     fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, round: f32, color: impl Into<Background>) {
         if w > 0.0 && h > 0.0 {
             let area = self.area(x, y, w, h);
-            self.window.paint_quad(fill(area, color).corner_radii(px(round.min(w / 2.0).min(h / 2.0))));
+            self.window.paint_quad(fill(area, color).corner_radii(px(round.min(w / 2.0).min(h / 2.0) * self.zoom)));
         }
     }
 
     /// A strip in the middle of the bar.
     fn band(&mut self, from: f32, to: f32, h: f32, color: impl Into<Background>) {
         self.rect(from, -h / 2.0, to - from, h, 0.0, color);
+    }
+
+    /// The bar from `from` to `to` in `n` pieces, each from one colour to the next.
+    fn pieces(&mut self, from: f32, to: f32, h: f32, n: usize, color: impl Fn(f32) -> Hsla) {
+        let at = |i: usize| from + (to - from) * i as f32 / n as f32;
+        for i in 0..n {
+            // a hair of overlap hides the seams
+            self.band(at(i), at(i + 1) + if i + 1 < n { 0.5 } else { 0.0 }, h, across(color(at(i)), color(at(i + 1))));
+        }
+    }
+
+    /// The round end of the played part.
+    fn cap(&mut self, x: f32, h: f32, color: Hsla) {
+        if x > h {
+            let r = h / 2.0;
+            let area = self.area(x, -r, r, h);
+            let round = px(r * self.zoom);
+            self.window.paint_quad(fill(area, color).corner_radii(Corners { top_right: round, bottom_right: round, ..Default::default() }));
+        }
     }
 
     fn oval(&mut self, x: f32, y: f32, rx: f32, ry: f32, color: Hsla) {
@@ -159,7 +180,7 @@ impl Pen<'_> {
 
     fn ring(&mut self, x: f32, y: f32, rx: f32, ry: f32, line: f32, color: Hsla) {
         let area = self.area(x - rx, y - ry, rx * 2.0, ry * 2.0);
-        self.window.paint_quad(quad(area, px(rx.min(ry)), transparent_black(), px(line.min(rx)), color, BorderStyle::Solid));
+        self.window.paint_quad(quad(area, px(rx.min(ry) * self.zoom), transparent_black(), px(line.min(rx) * self.zoom), color, BorderStyle::Solid));
     }
 
     /// Light round a strip in the middle of the bar, that fades within about `reach` px.
@@ -169,19 +190,12 @@ impl Pen<'_> {
             // blurred is taller than the strip itself
             let tall = h + reach * 0.7;
             let area = self.area(from, -tall / 2.0, to - from, tall);
-            self.window.paint_drop_shadows(area, Corners::all(px(0.0)), &[BoxShadow { color, offset: point(px(0.), px(0.)), blur_radius: px(reach * 0.42), spread_radius: px(0.), inset: false }]);
+            self.window.paint_drop_shadows(area, Corners::all(px(0.0)), &[BoxShadow { color, offset: point(px(0.), px(0.)), blur_radius: px(reach * 0.42 * self.zoom), spread_radius: px(0.), inset: false }]);
         }
     }
 
-    /// Light round a point, that fades within about `r` px.
-    fn spark(&mut self, x: f32, r: f32, color: Hsla) {
-        let core = r * 0.45;
-        let area = self.area(x - core, -core, core * 2.0, core * 2.0);
-        self.window.paint_drop_shadows(area, Corners::all(px(core)), &[BoxShadow { color, offset: point(px(0.), px(0.)), blur_radius: px(r * 0.36), spread_radius: px(0.), inset: false }]);
-    }
-
     fn line(&mut self, points: impl IntoIterator<Item = (f32, f32)>, width: f32, color: impl Into<Background>) {
-        let mut path = PathBuilder::stroke(px(width));
+        let mut path = PathBuilder::stroke(px(width * self.zoom));
         for (i, (x, y)) in points.into_iter().enumerate() {
             let at = self.at(x, y);
             if i == 0 { path.move_to(at) } else { path.line_to(at) }
@@ -218,8 +232,12 @@ fn steps(length: f32, step: f32) -> usize {
 }
 
 fn stage(paint: impl FnOnce(&mut Pen, &mut App) + 'static) -> Canvas<()> {
+    stage_at(1.0, paint)
+}
+
+fn stage_at(zoom: f32, paint: impl FnOnce(&mut Pen, &mut App) + 'static) -> Canvas<()> {
     canvas(|_, _, _| {}, move |b, _, window, cx| {
-        let mut pen = Pen { window, x: b.origin.x.into(), y: f32::from(b.origin.y) + f32::from(b.size.height) / 2.0 };
+        let mut pen = Pen { window, x: b.origin.x.into(), y: f32::from(b.origin.y) + f32::from(b.size.height) / 2.0, zoom };
         paint(&mut pen, cx);
     })
     .absolute()
@@ -231,142 +249,128 @@ fn clock(bar: &Bar) -> f32 {
     if bar.effects { bar.time.rem_euclid(3600.0) as f32 } else { 0.4 }
 }
 
-/// The handle of a glowing bar at `x`: a hot point with a halo.
-fn halo(p: &mut Pen, x: f32, h: f32, color: Hsla, power: f32, flare: f32) {
-    let a = |a: f32| (a * power * (1.0 + flare)).min(1.0);
-    p.spark(x - 2.0, 26.0 + h, color.opacity(a(0.32)));
-    p.spark(x - 1.0, 13.0 + h, whiter(color, 0.35).opacity(a(0.6)));
-    p.spark(x, 6.0 + h * 0.8, whiter(color, 0.8).opacity(a(0.95)));
-}
-
-/// One frame of a light's loop, or two that fade into each other, with its right end at `right`.
-fn loop_frames(kind: Kind, time: f64, fade: bool) -> [(usize, f32); 2] {
+/// The picture a flame's loop shows at `time`.
+fn loop_frame(kind: Kind, time: f64) -> usize {
     let (.., n, secs) = kind.loop_of();
-    let at = (time / secs).rem_euclid(1.0) * n as f64;
-    let i = at as usize % n;
-    let part = if fade { at.fract() as f32 } else { 0.0 };
-    // the first stays as it is until the second covers it by half, so their sum hardly dips
-    [(i, (2.0 - 2.0 * part).min(1.0)), ((i + 1) % n, (2.0 * part).min(1.0))]
+    ((time / secs).rem_euclid(1.0) * n as f64) as usize % n
 }
 
-/// A glowing bar in `colors`, the first at the handle.
-pub(crate) fn shining(bar: &Bar, shine: Shine, colors: [u32; 3]) -> Vec<AnyElement> {
-    let (x, w, h, t) = (bar.x(), bar.w, bar.h, clock(bar));
-    let (power, len) = if bar.effects { (bar.light.power, bar.light.length) } else { (0.35, bar.light.length) };
-    let [head, mid, tail] = colors;
-    let mut all = Vec::new();
-    // a pulse of light that runs up to the handle and makes it flare
-    let phase = (t / 3.4).fract();
-    let pulse_at = x - (420.0 - 430.0 * smooth(0.0, 1.0, phase));
-    let pulse = if bar.effects { smooth(0.0, 0.25, phase) } else { 0.0 };
-    let flare = if bar.effects { 0.35 * ((-((phase - 0.97) / 0.05).powi(2)).exp() + (-((phase + 0.03) / 0.05).powi(2)).exp()) } else { 0.0 };
-    let bump = move |at: f32| pulse * (-((at - pulse_at) / 40.0).powi(2)).exp();
-    match shine {
-        Shine::Trail => {
-            let color = move |at: f32| run([tail, mid, head], at / x.max(1.0));
-            all.push(stage(move |p, _| {
-                let n = steps(x, 60.0).min(24);
-                for i in 0..n {
-                    let (a, b) = (x * i as f32 / n as f32, x * (i + 1) as f32 / n as f32);
-                    p.glow(a, b, h, h + 9.0, color((a + b) / 2.0).opacity(((0.22 + bump((a + b) / 2.0) * 0.5) * power).min(1.0)));
-                }
-                let near = (440.0f32).min(x);
-                p.band(0.0, x - near, h, across(color(0.0), color(x - near)));
-                let hot = move |at: f32| {
-                    let d = x - at;
-                    let core = (-((d - 3.0).max(0.0) / (34.0 * len)).powf(1.6)).exp();
-                    whiter(color(at), (core.max((-d / (52.0 * len)).exp() * 0.72) + bump(at) * 0.4).min(1.0))
-                };
-                let n = steps(near, 11.0);
-                for i in 0..n {
-                    let at = |i: usize| x - near + near * i as f32 / n as f32;
-                    p.band(at(i), at(i + 1) + 0.5, h, across(hot(at(i)), hot(at(i + 1))));
-                }
-            }).into_any_element());
-            if bar.effects {
-                let key = Key { kind: Kind::Cone, colors: [head; 3], power: (power * 100.0) as u32 };
-                if let Some(picture) = bar_light::light(key) {
-                    let (cw, ch, ..) = Kind::Cone.loop_of();
-                    // near the start there is only room for a short one
-                    let long = (cw as f32 * len).min(x);
-                    let tall = ch as f32 * (0.8 + h / 25.0);
-                    for (frame, alpha) in loop_frames(Kind::Cone, bar.time, true) {
-                        let picture = picture.clone();
-                        all.push(div().absolute().size_full().opacity(alpha).child(stage(move |p, _| {
-                            let whole = p.area(x - long, -tall / 2.0, long, tall);
-                            let seen = p.area((x - long).max(0.0), -tall / 2.0, long.min(x), tall);
-                            let _ = p.window.paint_image(seen, whole, Corners::default(), picture, frame, false);
-                        })).into_any_element());
-                    }
-                }
+/// The light a bar shows now. It belongs to the bar's place in the window, so its
+/// pictures are freed with it.
+#[derive(Default)]
+struct Shown {
+    lamp: Option<Lamp>,
+    pieces: Vec<Piece>,
+}
+
+/// Paints the light of `lamp`, working it out again when it changed.
+fn light_up(p: &mut Pen, lamp: Lamp, cx: &mut App) {
+    // 30 pictures a second do, and a quarter of a px can't be told apart
+    let lamp = Lamp { time: (lamp.time * 30.0).floor() / 30.0, x: (lamp.x * 4.0).round() / 4.0, ..lamp };
+    let shown = p.window.use_keyed_state("bar-light", cx, |_, cx| {
+        cx.on_release(|shown: &mut Shown, cx| {
+            for piece in shown.pieces.drain(..) {
+                cx.drop_image(piece.picture, None);
             }
-            all.push(stage(move |p, cx| {
-                halo(p, x, h, solid(head), power, flare);
-                p.dot(x, 0.0, h * 0.5 + 0.6, white(1.0));
-                // whatever another colour left behind
-                for old in bar_light::forget_old() {
-                    cx.drop_image(old, Some(p.window));
-                }
-            }).into_any_element());
+        })
+        .detach();
+        Shown::default()
+    });
+    if shown.read(cx).lamp != Some(lamp) {
+        let old = shown.update(cx, |shown, _| {
+            shown.lamp = Some(lamp);
+            std::mem::replace(&mut shown.pieces, lamp.pieces())
+        });
+        for piece in old {
+            cx.drop_image(piece.picture, Some(p.window));
         }
-        Shine::Flow => all.push(stage(move |p, _| {
-            let color = move |at: f32| ramp(colors, at / w * 1.6 - t * 0.055);
-            let n = steps(x, 26.0).min(64);
-            let at = |i: usize| x * i as f32 / n as f32;
-            for i in 0..n {
-                let m = (at(i) + at(i + 1)) / 2.0;
-                p.glow(at(i), at(i + 1), h, h + 12.0, color(m).opacity(((0.6 + bump(m) * 0.4) * power).min(1.0)));
-            }
-            for i in 0..n {
-                p.band(at(i), at(i + 1) + 0.5, h, across(whiter(color(at(i)), 0.05 + bump(at(i)) * 0.5), whiter(color(at(i + 1)), 0.05 + bump(at(i + 1)) * 0.5)));
-            }
-            halo(p, x, h, color(x), power * 0.9, flare);
-            p.dot(x, 0.0, h * 0.8, white(1.0));
-        }).into_any_element()),
-        Shine::Neon => all.push(stage(move |p, _| {
-            let color = move |at: f32| run([tail, mid, head], at / x.max(1.0));
-            let live = power * (1.0 + 0.05 * (t * 2.1).sin());
-            let n = if tail == head { 1 } else { steps(x, 50.0).min(32) };
-            let at = |i: usize| x * i as f32 / n as f32;
-            for (reach, strength) in [(32.0, 0.3), (12.0, 0.7)] {
-                for i in 0..n {
-                    let m = (at(i) + at(i + 1)) / 2.0;
-                    p.glow(at(i), at(i + 1), h, h + reach, color(m).opacity(((strength + bump(m) * 0.3) * live).min(1.0)));
-                }
-            }
-            halo(p, x, h, color(x), power * 0.7, flare);
+    }
+    let (up, down) = lamp.reach();
+    let scale = p.window.scale_factor();
+    let whole_px = |v: Pixels| px((f32::from(v) * scale).round() / scale);
+    for piece in &shown.read(cx).pieces {
+        let tall = (up + down) as f32;
+        let whole = p.area(piece.from - piece.step, -(up as f32), piece.to - piece.from + piece.step * 2.0, tall);
+        let mut seen = p.area(piece.from, -(up as f32), piece.to - piece.from, tall);
+        // they meet on a whole pixel, or a line shows between them
+        let (from, to) = (whole_px(seen.left()), whole_px(seen.right()));
+        seen.origin.x = from;
+        seen.size.width = to - from;
+        let _ = if bar_light::ADDS {
+            p.window.paint_light(seen, whole, piece.picture.clone())
+        } else {
+            p.window.paint_image(seen, whole, Corners::default(), piece.picture.clone(), 0, false)
+        };
+    }
+}
+
+/// A glowing bar in `colors`, the first at the end of the played part.
+pub(crate) fn shining(bar: &Bar, shine: Shine, colors: [u32; 3]) -> Vec<AnyElement> {
+    let z = bar.zoom;
+    let (x, w, h, t) = (bar.x() / z, bar.w / z, bar.h / z, clock(bar));
+    let len = bar.light.length;
+    let [head, mid, tail] = colors;
+    let lamp = Lamp {
+        shine,
+        x,
+        w,
+        half: h / 2.0,
+        time: t,
+        // as bright as Cone is out of the box
+        power: bar.light.power * if bar.effects { 0.8 } else { 0.35 },
+        length: len,
+        moving: bar.effects,
+        wave: 2.6 + h * 0.2,
+        colors,
+    };
+    let paint: Box<dyn FnOnce(&mut Pen, &mut App)> = match shine {
+        Shine::Trail => Box::new(move |p, cx| {
+            // white-hot at the end
+            let color = move |at: f32| {
+                let d = (x - at).max(0.0);
+                let core = (-((d - 3.0).max(0.0) / (34.0 * len)).powf(1.6)).exp();
+                whiter(whiter(run([tail, mid, head], at / x.max(1.0)), 0.07), core.max((-d / (52.0 * len)).exp() * 0.72))
+            };
+            let near = (260.0 * len).min(x);
+            p.pieces(0.0, x - near, h, steps(x - near, 160.0), color);
+            p.pieces(x - near, x, h, steps(near, 9.0), color);
+            p.cap(x, h, color(x));
+            light_up(p, lamp, cx);
+        }),
+        Shine::Flow => Box::new(move |p, cx| {
+            let color = move |at: f32| whiter(ramp(colors, at / w * 1.6 - t * 0.055), 0.3 * (-(x - at).max(0.0) / (52.0 * len)).exp());
+            p.pieces(0.0, x, h, steps(x, 20.0), color);
+            p.cap(x, h, color(x));
+            light_up(p, lamp, cx);
+        }),
+        Shine::Neon => Box::new(move |p, cx| {
             // the tube: white inside, its colour towards the edges
+            let color = move |at: f32| run([tail, mid, head], at / x.max(1.0));
+            let n = if tail == head { 1 } else { steps(x, 40.0) };
+            let at = |i: usize| x * i as f32 / n as f32;
             for i in 0..n {
-                let (l, c) = (at(i + 1) - at(i) + 0.5, color((at(i) + at(i + 1)) / 2.0));
+                let (l, c) = (at(i + 1) - at(i) + if i + 1 < n { 0.5 } else { 0.0 }, color((at(i) + at(i + 1)) / 2.0));
                 p.rect(at(i), -h / 2.0, l, h / 2.0, 0.0, down(c, whiter(c, 0.95)));
                 p.rect(at(i), 0.0, l, h / 2.0, 0.0, down(whiter(c, 0.95), c));
             }
-            p.dot(x, 0.0, h * 0.7, white(1.0));
-        }).into_any_element()),
-        Shine::Wave => all.push(stage(move |p, _| {
-            let high = 2.6 + h * 0.35;
-            let y = move |at: f32| high * smooth(0.0, 18.0, x - at) * smooth(0.0, 18.0, at) * (at / 7.2 - t * 3.4).sin();
+            p.cap(x, h, whiter(color(x), 0.6));
+            light_up(p, lamp, cx);
+        }),
+        Shine::Wave => Box::new(move |p, cx| {
             let n = ((x / 3.0) as usize).clamp(1, 480);
-            let points = move || (0..=n).map(move |i| x * i as f32 / n as f32).map(move |at| (at, y(at)));
-            let thick = (h * 0.55).max(2.4);
-            for (wide, a) in [(14.0, 0.10), (8.5, 0.14), (4.0, 0.2)] {
-                p.line(points(), thick + wide, across(solid(tail), solid(head)).opacity((a * power).min(1.0)));
-            }
-            p.line(points(), thick, across(solid(tail), solid(head)));
+            let points = (0..=n).map(move |i| x * i as f32 / n as f32).map(move |at| (at, lamp.wave_at(at)));
+            p.line(points, (h * 0.8).clamp(2.4, 5.2), across(solid(tail), solid(head)));
+            light_up(p, lamp, cx);
             let tall = 16.0 + h * 0.8;
-            halo(p, x, h, solid(head), power * 0.5, flare);
             p.rect(x - 2.0, -tall / 2.0, 4.0, tall, 2.0, whiter(solid(head), 0.75));
-        }).into_any_element()),
+        }),
         Shine::Fire => {
-            let k = bar.k.max(0.6) * (0.8 + h / 25.0);
-            all.push(stage(move |p, cx| {
-                for i in 0..12 {
-                    let (a, b) = (x * i as f32 / 12.0, x * (i + 1) as f32 / 12.0);
-                    let near = (-(x - b) / 160.0).exp();
-                    p.glow(a, b, h + 8.0 * k * near, h + 16.0, solid(mid).opacity(((0.25 + 0.4 * near) * power).min(1.0)));
-                }
+            let k = 0.8 + h / 25.0;
+            let power = lamp.power;
+            Box::new(move |p, cx| {
+                light_up(p, lamp, cx);
                 p.band(0.0, x, h, across(mix(tail, mid, 0.5), mix(mid, head, 0.5)));
-                let lit = |kind| bar_light::light(Key { kind, colors: [tail, mid, head], power: 100 });
+                let lit = |kind| bar_light::light(Key { kind, colors: [tail, mid, head] });
                 if let (Some(flames), Some(embers)) = (lit(Kind::Flames), lit(Kind::Embers)) {
                     let mut put = |kind: Kind, picture, right: f32| {
                         let (fw, fh, ..) = kind.loop_of();
@@ -382,7 +386,7 @@ pub(crate) fn shining(bar: &Bar, shine: Shine, colors: [u32; 3]) -> Vec<AnyEleme
                         let (from, to) = (whole_px(seen.left()), whole_px(seen.right()));
                         seen.origin.x = from;
                         seen.size.width = to - from;
-                        let frame = loop_frames(kind, t as f64, false)[0].0;
+                        let frame = loop_frame(kind, t as f64);
                         let _ = p.window.paint_image(seen, whole, Corners::default(), picture, frame, false);
                         right - long
                     };
@@ -394,7 +398,7 @@ pub(crate) fn shining(bar: &Bar, shine: Shine, colors: [u32; 3]) -> Vec<AnyEleme
                 for old in bar_light::forget_old() {
                     cx.drop_image(old, Some(p.window));
                 }
-                if power > 0.5 {
+                if power > 0.4 {
                     // sparks
                     for i in 0..7 {
                         let life = t * (0.7 + 0.5 * hash(i)) + hash(i + 40);
@@ -405,10 +409,10 @@ pub(crate) fn shining(bar: &Bar, shine: Shine, colors: [u32; 3]) -> Vec<AnyEleme
                         }
                     }
                 }
-            }).into_any_element());
+            })
         }
-    }
-    all
+    };
+    vec![stage_at(z, paint).into_any_element()]
 }
 
 const PARTY: [u32; 6] = [0xFF4F87, 0xFFC93C, 0x3DDC97, 0x38B6FF, 0xA66CFF, 0xFF7A3D];
@@ -958,12 +962,10 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
-    fn a_light_loop_fades_from_frame_to_frame() {
-        let secs = Kind::Cone.loop_of().4;
-        assert_eq!(loop_frames(Kind::Cone, 0.0, true), [(0, 1.0), (1, 0.0)]);
-        let [(a, first), (b, second)] = loop_frames(Kind::Cone, secs * 15.75 / 16.0, true);
-        assert_eq!((a, b), (15, 0));
-        assert!((first - 0.5).abs() < 0.01 && second == 1.0);
-        assert_eq!(loop_frames(Kind::Flames, 0.0, false)[1].1, 0.0);
+    fn a_loop_starts_again_after_its_last_picture() {
+        let (.., n, secs) = Kind::Flames.loop_of();
+        assert_eq!(loop_frame(Kind::Flames, 0.0), 0);
+        assert_eq!(loop_frame(Kind::Flames, secs * (n as f64 - 0.5) / n as f64), n - 1);
+        assert_eq!(loop_frame(Kind::Flames, secs), 0);
     }
 }

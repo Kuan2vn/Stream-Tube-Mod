@@ -32,5 +32,9 @@ aspect ratio via `WM_SIZING`, and capture cursor half-edge direction on
 `WM_ENTERSIZEMOVE` so Picture-in-Picture supports native Windows border/corner
 resizing while keeping the video's aspect ratio.
 
+Images can be drawn as light: `Window::paint_light` (added to `gpui-pre`) marks a
+polychrome sprite whose colour is added to what is below. The sprite shader returns
+premultiplied colours for it, and for ordinary images too, which look the same as before.
+
 Every change is marked with "Stream Tube patch". Drop this folder and the
 `[patch.crates-io]` entry in `Cargo.toml` once upstream handles bidi text and touchscreen scrolling.

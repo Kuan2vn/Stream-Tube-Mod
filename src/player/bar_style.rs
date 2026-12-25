@@ -146,6 +146,10 @@ pub(crate) struct Bar {
     /// glow, shine and the small things that fly off the figure
     pub effects: bool,
     pub light: Light,
+    /// how large the light is on the screen, less than 1 in a small window
+    pub zoom: f32,
+    /// it lies on the lower edge of the picture, where a figure has to stand higher
+    pub on_edge: bool,
 }
 
 /// How the glowing bars shine.
@@ -158,8 +162,11 @@ pub(crate) struct Light {
     pub length: f32,
 }
 
+const WARM: [u32; 3] = [0xFF8A1F; 3];
+
 /// Colours for the glowing bars: setting value, name, and the colours from the handle back.
 pub(crate) const MIXES: &[(&str, &str, [u32; 3])] = &[
+    ("warm", "Warm orange", WARM),
     ("sunset", "Sunset", [0xFFD166, 0xFF9147, 0xFF4E6A]),
     ("aurora", "Aurora", [0x22D3EE, 0x7A5CFF, 0xFF5EDB]),
     ("sea", "Sea", [0x2DD4BF, 0x38A3FF, 0x6D7BFF]),
@@ -187,6 +194,13 @@ fn to_rgb(c: Hsla) -> u32 {
 
 /// The colours a glowing bar takes, from the handle back.
 fn light_colors(shine: Shine, chosen: Option<[u32; 3]>, accent: Hsla) -> [u32; 3] {
+    let (chosen, accent) = match chosen {
+        // orange is what fire looks like by itself
+        Some(WARM) => (None, rgb(WARM[0]).into()),
+        // a single colour gets its neighbours where the bar runs through several
+        Some([a, b, c]) if a == b && b == c && shine != Shine::Fire => (None, rgb(a).into()),
+        _ => (chosen, accent),
+    };
     match (shine, chosen) {
         // real fire, unless it was given colours: then hot at the tips and dark at the root
         (Shine::Fire, None) => [0xFFE680, 0xFF751A, 0xBF1703],
@@ -329,7 +343,7 @@ impl Bar {
             power: s.progress_light_power.clamp(30, 200) as f32 / 100.0,
             length: s.progress_light_length.clamp(40, 200) as f32 / 100.0,
         };
-        Bar { w, h, frac, time, accent, k, tinted: s.progress_tinted, effects: s.progress_effects && s.animations, light }
+        Bar { w, h, frac, time, accent, k, tinted: s.progress_tinted, effects: s.progress_effects && s.animations, light, zoom: 1.0, on_edge: false }
     }
 
     /// Where the played part ends, in px.
@@ -497,10 +511,17 @@ impl Bar {
         img(SharedString::from(format!("bar/{name}-{step}.svg")))
             .absolute()
             .left(px(x - w * self.k / 2.0))
-            .top(px((self.h - FIGURE_H * self.k) / 2.0 - lift * self.k))
+            .top(px((self.h - FIGURE_H * self.k) / 2.0 - (lift * self.k).max(self.edge(FIGURE_H * self.k))))
             .w(px(w * self.k))
             .h(px(FIGURE_H * self.k))
             .into_any_element()
+    }
+}
+
+impl Bar {
+    /// How far something `tall` has to move up to stay whole.
+    fn edge(&self, tall: f32) -> f32 {
+        if self.on_edge { (tall - self.h) / 2.0 } else { 0.0 }
     }
 }
 
@@ -521,6 +542,12 @@ pub(crate) fn reach(style: BarStyle, k: f32) -> f32 {
         BarStyle::Dachshund => 18.0 * k + (k - 1.0).max(0.0) * 10.0,
         _ => 18.0 * k,
     }
+}
+
+/// How large the bar is in a small player `w` px wide, next to the one under a video:
+/// it, its light and its figure cover less there.
+pub(crate) fn small(w: f32) -> f32 {
+    (w / 850.0).clamp(0.55, 1.0)
 }
 
 /// The bar's height with the pointer on it, `percent` of normal: a little more under
@@ -629,7 +656,7 @@ pub(crate) fn played(style: BarStyle, bar: Bar) -> Option<Played> {
             // others leave a light in their own colours
             let look = known.or(own.map(|[light, dark]| theme_of(dark, light, Scene::Light(Shine::Trail), Ahead::Nothing, STARS)));
             // Nyan Cat flies in the middle of its ribbon, the others stand on the bar
-            let lift = if nyan { (h / 2.0 - 22.0).max(0.0) } else { picture_lift(k) };
+            let lift = if nyan { (h / 2.0 - 22.0).max(0.0) } else { picture_lift(k) }.max(bar.edge(h));
             let trail = match look.filter(|_| bar.tinted) {
                 Some(look) => {
                     let mut trail = bar_scene::ahead(&bar, look.ahead, w);

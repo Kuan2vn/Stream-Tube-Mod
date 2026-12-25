@@ -754,7 +754,8 @@ impl SettingsPage {
         let accent = p.accent;
         let s = store::settings_snapshot();
         let tinted = s.progress_tinted;
-        let make = bar_style::Bar::new(W, 4.0, 1.0, 0.0, 0.0, accent, &s);
+        // a small bar with a light to match
+        let make = bar_style::Bar { zoom: 0.7, ..bar_style::Bar::new(W, 4.0, 1.0, 0.0, 0.0, accent, &s) };
         let bar_at = move |style: BarStyle, time: f64, frac: f32| {
             let bar = bar_style::Bar { frac, time, ..make };
             let track = bar_track(div().absolute().left(px(14.)).top(px(30.)), W, 4.0, if bar_style::hollow(style, tinted) { frac } else { 0.0 });

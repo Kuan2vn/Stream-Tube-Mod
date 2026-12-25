@@ -1,7 +1,11 @@
-//! The two things a glowing seek bar can't get from plain quads and shadows: the smoky
-//! cone of light behind the handle, and fire. Both are worked out once per colour on a
-//! thread of their own, as a short loop of small pictures that then only slide along
-//! with the bar. The formulas follow the light bar of the Cone player (a WebGL shader).
+//! The light of a glowing seek bar. It follows the light bar of the Cone player, a WebGL
+//! shader, formula by formula: the light is added to the picture below it instead of
+//! covering it, which is what makes it look like light and not like paint.
+//!
+//! `Lamp` works the light out for one moment, coarsely where it is smooth, which takes
+//! well under a millisecond or two; the picture is kept while nothing changes. The flames
+//! are worked out once per colour, as a loop.
+use super::bar_scene::Shine;
 use gpui_kit::RenderImage;
 use parking_lot::Mutex;
 use std::sync::Arc;
@@ -9,7 +13,6 @@ use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum Kind {
-    Cone,
     /// the flames behind the handle, and the low ones further back, which repeat
     Flames,
     Embers,
@@ -19,8 +22,6 @@ pub(crate) enum Kind {
 pub(crate) struct Key {
     pub kind: Kind,
     pub colors: [u32; 3],
-    /// strength of the light in percent
-    pub power: u32,
 }
 
 /// How far the flames reach, after how many px the embers repeat, and what a picture
@@ -30,14 +31,12 @@ pub(crate) const EMBERS: u32 = 128;
 pub(crate) const SPARE: u32 = 4;
 
 impl Kind {
-    /// Size on the screen in px (at normal size), how much larger than the picture that
-    /// is, the number of pictures and how long they last together in seconds.
-    pub(crate) const fn loop_of(self) -> (u32, u32, u32, usize, f64) {
+    /// Size in px (at normal size), the number of pictures and how long they last
+    /// together in seconds.
+    pub(crate) const fn loop_of(self) -> (u32, u32, usize, f64) {
         match self {
-            // smooth, so half the size is enough
-            Kind::Cone => (340, 96, 2, 16, 5.6),
-            Kind::Flames => (FLAMES + SPARE, 56, 1, 24, 1.7),
-            Kind::Embers => (EMBERS + 2 * SPARE, 28, 1, 24, 1.7),
+            Kind::Flames => (FLAMES + SPARE, 56, 24, 1.7),
+            Kind::Embers => (EMBERS + 2 * SPARE, 28, 24, 1.7),
         }
     }
 }
@@ -127,17 +126,14 @@ fn clouds(x: f32, y: f32, wx: i32, wy: i32) -> f32 {
 }
 
 fn bake(key: Key) -> Vec<image::Frame> {
-    let (w, h, large, n, _) = key.kind.loop_of();
-    let (w, h, large) = (w / large, h / large, large as f32);
-    let power = key.power as f32 / 100.0;
+    let (w, h, n, _) = key.kind.loop_of();
     let colors = key.colors.map(channels);
     (0..n)
         .map(|i| {
             let turn = i as f32 / n as f32;
             let picture = image::RgbaImage::from_fn(w, h, |px, py| {
-                let (x, y) = ((px as f32 + 0.5) * large, (py as f32 + 0.5) * large);
+                let (x, y) = (px as f32 + 0.5, py as f32 + 0.5);
                 let (rgb, a) = match key.kind {
-                    Kind::Cone => cone(w as f32 * large - x, (y - h as f32 * large / 2.0).abs(), turn, colors[0], power),
                     Kind::Flames => fire(w as f32 - x, h as f32 - y, turn, colors),
                     Kind::Embers => fire(w as f32 - x + (FLAMES - SPARE) as f32, h as f32 - y, turn, colors),
                 };
@@ -152,30 +148,6 @@ fn bake(key: Key) -> Vec<image::Frame> {
         .collect()
 }
 
-/// The light `d` px behind the handle and `ay` px off the bar, `turn` (0 to 1) through
-/// the loop: its colour and how much it covers.
-fn cone(d: f32, ay: f32, turn: f32, color: [f32; 3], power: f32) -> ([f32; 3], f32) {
-    let white = [1.0; 3];
-    let spread = 4.0 + 25.0 * (1.0 - (-d / 66.0).exp());
-    let across = 0.62 * (-(ay / spread).powi(2)).exp() + 0.38 * (-ay / (spread * 1.05)).exp();
-    // wisps that drift back through it
-    let flow = clouds(d / 64.0 - turn * 4.0, ay / 30.0, 4, 64);
-    let along = smooth(-3.0, 24.0, d) * (-d / 92.0).exp() * 1.25 * smooth(340.0, 200.0, d);
-    let edge = smooth(48.0, 34.0, ay);
-    let v = across * along * (1.0 + (flow - 0.5) * 2.0) * edge;
-    let near = mix3(color, white, 0.35 + 0.45 * (-d / 40.0).exp());
-    let lit: [f32; 3] = std::array::from_fn(|i| (color[i] * 1.18 + near[i] * (-ay / 6.5).exp() * 0.55) * v * power);
-    let most = lit.into_iter().fold(0.0, f32::max);
-    if most <= 0.0 {
-        return (color, 0.0);
-    }
-    let full = 1.0 - (-most * 1.35).exp();
-    // hot parts go white, but keep some colour
-    let out = lit.map(|l| (1.0 - (-l * 1.35).exp()) * 0.35 + l / most * full * 0.65);
-    // it adds to a dark picture, and must not paint over a bright one
-    (out.map(|v| v / full.max(0.001)), full.powf(1.35) * 0.82)
-}
-
 /// Fire `up` px above the bar.
 fn fire(d: f32, up: f32, turn: f32, [deep, mid, hot]: [[f32; 3]; 3]) -> ([f32; 3], f32) {
     // the embers repeat, so they don't get lower
@@ -186,26 +158,326 @@ fn fire(d: f32, up: f32, turn: f32, [deep, mid, hot]: [[f32; 3]; 3]) -> ([f32; 3
     (color, smooth(0.06, 0.5, e) * 0.95)
 }
 
+// ---- the light -----------------------------------------------------------------
+
+/// Whether the renderer can add a picture's light to what is below (the Windows one,
+/// see vendor/gpui-pre-windows/PATCHES.md). Others lay it over.
+pub(crate) const ADDS: bool = cfg!(windows);
+
+/// A glowing bar at one moment, in px at normal size.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) struct Lamp {
+    pub shine: Shine,
+    /// where the played part ends, and the whole bar's width
+    pub x: f32,
+    pub w: f32,
+    /// half the bar's height
+    pub half: f32,
+    pub time: f32,
+    pub power: f32,
+    pub length: f32,
+    pub moving: bool,
+    /// how high the wave goes
+    pub wave: f32,
+    /// from the end of the played part to the start of the bar
+    pub colors: [u32; 3],
+}
+
+/// A piece of the light from `from` to `to`, in columns of `step` px, with one more
+/// column on each side.
+pub(crate) struct Piece {
+    pub from: f32,
+    pub to: f32,
+    pub step: f32,
+    pub picture: Arc<RenderImage>,
+}
+
+/// What a column of the light has in common.
+struct Column {
+    /// behind the end of the played part, and past either end of it
+    d: f32,
+    past: f32,
+    color: [f32; 3],
+    /// light that follows the shape of the shine, and how wide it spreads
+    strength: f32,
+    spread: f32,
+    start: f32,
+    wave: f32,
+}
+
+type Rgb = [f32; 3];
+
+fn add(to: &mut Rgb, color: Rgb, by: f32) {
+    for i in 0..3 {
+        to[i] += color[i] * by;
+    }
+}
+
+/// `t` from 0 at the start of the bar to 1 at the end of the played part.
+pub(crate) fn along([head, mid, tail]: [Rgb; 3], t: f32) -> Rgb {
+    if t < 0.5 { mix3(tail, mid, t * 2.0) } else { mix3(mid, head, t * 2.0 - 1.0) }
+}
+
+/// Round and round through three colours.
+pub(crate) fn round([a, b, c]: [Rgb; 3], t: f32) -> Rgb {
+    let t = t.rem_euclid(1.0) * 3.0;
+    let s = smooth(0.0, 1.0, t.fract());
+    match t as u32 {
+        0 => mix3(a, b, s),
+        1 => mix3(b, c, s),
+        _ => mix3(c, a, s),
+    }
+}
+
+impl Lamp {
+    /// How far the light goes up and down.
+    pub(crate) fn reach(&self) -> (u32, u32) {
+        match self.shine {
+            Shine::Trail => (78, 42),
+            Shine::Flow => (44, 40),
+            Shine::Neon => (70, 46),
+            Shine::Wave => (30, 30),
+            Shine::Fire => (62, 26),
+        }
+    }
+
+    fn colors(&self) -> [Rgb; 3] {
+        self.colors.map(channels)
+    }
+
+    fn flowing(&self, d: f32, y: f32) -> f32 {
+        if self.moving { clouds((d - self.time * 46.0) / 64.0, y / 30.0 + self.time * 0.13, 997, 991) } else { 0.5 }
+    }
+
+    fn column(&self, at: f32) -> Column {
+        let colors = self.colors();
+        let d = self.x - at;
+        let behind = d.max(0.0);
+        let mut c = Column {
+            d,
+            past: (-at).max(-d).max(0.0),
+            color: along(colors, (at / self.x.max(1.0)).clamp(0.0, 1.0)),
+            strength: 0.0,
+            spread: 1.0,
+            start: smooth(-5.0, 7.0, at),
+            wave: 0.0,
+        };
+        match self.shine {
+            Shine::Trail => {
+                c.spread = 2.2 + self.half * 0.7 + 25.0 * (1.0 - (-behind / (66.0 * self.length)).exp());
+                c.strength = smooth(-3.0, 24.0, d) * (-behind / (92.0 * self.length)).exp() * 1.25 * smooth(-6.0, 80.0, at);
+            }
+            Shine::Flow => c.color = round(colors, at / self.w.max(1.0) * 1.6 - self.time * 0.055),
+            Shine::Neon => {}
+            Shine::Wave => {
+                c.wave = self.wave_at(at);
+                c.strength = smooth(-5.0, 3.0, d) * c.start;
+            }
+            Shine::Fire => {
+                c.color = mix3(colors[2], colors[1], 0.6);
+                let flicker = if self.moving { 0.8 + 0.4 * noise(self.time * 5.0, 1.0, 997, 991) } else { 1.0 };
+                c.strength = smooth(-20.0, 20.0, d) * c.start * flicker;
+            }
+        }
+        c
+    }
+
+    /// The wave's line at `at`.
+    pub(crate) fn wave_at(&self, at: f32) -> f32 {
+        self.wave * smooth(0.0, 18.0, self.x - at) * smooth(0.0, 18.0, at) * (at / 7.2 - self.time * 3.4).sin()
+    }
+
+    /// The light of a column `y` px below the middle of the bar.
+    fn light(&self, c: &Column, y: f32) -> Rgb {
+        let far = y.abs();
+        let head = channels(self.colors[0]);
+        let white = [1.0; 3];
+        let played = c.past.hypot(far);
+        let mut lit = [0.0; 3];
+        match self.shine {
+            Shine::Trail => {
+                if c.strength > 0.002 {
+                    let across = 0.62 * (-(far / c.spread).powi(2)).exp() + 0.38 * (-far / (c.spread * 1.05)).exp();
+                    let cone = across * c.strength * (1.0 + (self.flowing(c.d, y) - 0.5) * 1.1);
+                    add(&mut lit, c.color, cone * 1.18);
+                    add(&mut lit, mix3(head, white, 0.35), cone * (-far / (self.half + 4.0)).exp() * 0.55);
+                }
+                add(&mut lit, c.color, (-played / (self.half + 3.0)).exp() * c.start * 0.10);
+                let r = (if c.d > 0.0 { c.d * 0.45 } else { c.d * 1.15 }).hypot(y * 1.05);
+                if r < 90.0 {
+                    add(&mut lit, mix3(head, white, 0.62), ((-r / 5.5).exp() * 1.15 + (-r / 17.0).exp() * 0.34) * 0.82);
+                }
+            }
+            Shine::Flow => {
+                add(&mut lit, c.color, (-played / (self.half * 1.1 + 3.5)).exp() * (0.42 + 0.16 * self.flowing(c.d, y)));
+                add(&mut lit, mix3(c.color, white, 0.4), (-c.d.hypot(y) / 8.0).exp() * 0.7);
+            }
+            Shine::Neon => {
+                let live = if self.moving { 1.0 + 0.05 * (self.time * 2.1).sin() + (self.flowing(c.d, y) - 0.5) * 0.22 } else { 1.0 };
+                add(&mut lit, c.color, ((-played / (self.half * 0.8 + 3.2)).exp() * 0.95 + (-played / 17.0).exp() * 0.30) * live);
+                add(&mut lit, mix3(head, white, 0.5), (-c.d.hypot(y) / 7.0).exp() * 0.6);
+            }
+            Shine::Wave => add(&mut lit, c.color, (-(y - c.wave).abs() / 5.0).exp() * 0.32 * c.strength),
+            Shine::Fire => {
+                let up = self.half * 0.6 - y;
+                add(&mut lit, c.color, if up > 0.0 { (-up / 20.0).exp() } else { (up / 6.0).exp() } * 0.30 * c.strength);
+            }
+        }
+        lit
+    }
+
+    /// The light at `y` as a pixel: its colour, already as strong as it is, and how much
+    /// it hides of what is below.
+    fn pixel(&self, c: &Column, y: f32, (up, down): (u32, u32)) -> [f32; 4] {
+        // nothing ends in a line where the picture does
+        let edge = smooth(up as f32, up as f32 - 30.0, -y) * smooth(down as f32, down as f32 - 20.0, y)
+            * smooth(-46.0, -26.0, c.d) * smooth(-38.0, -18.0, self.x - c.d) * self.power;
+        let lit = self.light(c, y).map(|v| v * edge);
+        let most = lit.into_iter().fold(0.0, f32::max);
+        if most < 0.002 {
+            return [0.0; 4];
+        }
+        // hot parts go white, but keep some colour
+        let full = 1.0 - (-most * 1.35).exp();
+        let l = lit.map(|v| (1.0 - (-v * 1.35).exp()) * 0.35 + v / most * full * 0.65);
+        // over the bar itself it is weaker
+        let bar = if self.shine != Shine::Wave && c.past <= 0.0 { (self.half - y.abs() + 0.5).clamp(0.0, 1.0) } else { 0.0 };
+        let hides = l.into_iter().fold(0.0, f32::max) * 0.30 * (1.0 - bar * 0.5);
+        let [r, g, b] = l.map(|v| v * (1.0 - bar * 0.4));
+        [r, g, b, hides]
+    }
+
+    /// From where to where in columns of what width.
+    fn cuts(&self) -> Vec<(f32, f32, f32)> {
+        const END: f32 = 40.0;
+        // the wave's light has to follow the wave
+        let (middle, rest) = if self.shine == Shine::Wave { (4.0, 4.0) } else { (4.0, 8.0) };
+        let mut all = Vec::new();
+        let mut at = self.x + 46.0;
+        let mut cut = |n: f32, step: f32| {
+            if n >= 1.0 {
+                all.push((at - n * step, at, step));
+                at -= n * step;
+            }
+            at
+        };
+        let left = cut(35.0, 2.0);
+        let left = if left > END { cut(((left - END) / middle).floor().min(108.0), middle) } else { left };
+        let left = if left > END { cut(((left - END) / rest).floor(), rest) } else { left };
+        cut(((left + END) / 2.0).ceil(), 2.0);
+        all
+    }
+
+    /// The light in a few pictures side by side.
+    pub(crate) fn pieces(&self) -> Vec<Piece> {
+        let reach = self.reach();
+        let rows = (reach.0 + reach.1) as usize;
+        // rows away from the bar are worked out every 3 px, the ones between are blended
+        let mut lines: Vec<f32> = Vec::new();
+        let mut y = 0.5 - reach.0 as f32;
+        while y < reach.1 as f32 {
+            lines.push(y);
+            y += if y.abs() < 10.0 || y + 3.0 > -10.0 && y < 0.0 { 1.0 } else { 3.0 };
+        }
+        lines.push(reach.1 as f32 + 3.0);
+        let mut seed = 0i32;
+        self.cuts().into_iter().map(|(from, to, step)| {
+            let n = ((to - from) / step).round() as usize + 2;
+            let mut picture = image::RgbaImage::new(n as u32, rows as u32);
+            let mut line = vec![[0.0f32; 4]; lines.len()];
+            for i in 0..n {
+                let column = self.column(from + (i as f32 - 0.5) * step);
+                for (v, y) in line.iter_mut().zip(&lines) {
+                    *v = self.pixel(&column, *y, reach);
+                }
+                let mut k = 0;
+                for row in 0..rows {
+                    let y = row as f32 + 0.5 - reach.0 as f32;
+                    while lines[k + 1] <= y {
+                        k += 1;
+                    }
+                    let t = (y - lines[k]) / (lines[k + 1] - lines[k]);
+                    let mut v: [f32; 4] = std::array::from_fn(|c| line[k][c] + (line[k + 1][c] - line[k][c]) * t);
+                    if v[3] <= 0.0 {
+                        continue;
+                    }
+                    if !ADDS {
+                        let most = v[0].max(v[1]).max(v[2]);
+                        v = [v[0] / most, v[1] / most, v[2] / most, most];
+                    }
+                    seed = seed.wrapping_add(1);
+                    // a little noise, or the faint end shows its steps
+                    let grain = hash(seed) - 0.5;
+                    let [r, g, b, a] = v.map(|v| (v * 255.0 + grain).round().clamp(0.0, 255.0) as u8);
+                    picture.put_pixel(i as u32, row as u32, image::Rgba([b, g, r, a]));
+                }
+            }
+            Piece { from, to, step, picture: Arc::new(RenderImage::new(vec![image::Frame::new(picture)])) }
+        }).collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn lamp(shine: Shine) -> Lamp {
+        Lamp { shine, x: 700.0, w: 1200.0, half: 2.5, time: 12.6, power: 1.0, length: 1.0, moving: true, wave: 3.6, colors: [0xFF8A1F, 0xFF8A1F, 0xFF8A1F] }
+    }
+
     #[test]
-    fn the_light_is_strongest_behind_the_handle_and_its_loop_has_no_jump() {
+    fn the_flames_loop_has_no_jump() {
         let color = channels(0xFF8A1F);
-        let at = |d: f32, ay: f32, turn: f32| cone(d, ay, turn, color, 1.0).1;
-        assert!(at(30.0, 1.0, 0.0) > at(200.0, 1.0, 0.0) && at(30.0, 1.0, 0.0) > at(30.0, 30.0, 0.0));
-        assert!(at(339.0, 0.0, 0.3) < 0.01 && at(60.0, 48.0, 0.3) < 0.01);
         for d in [10.0, 80.0, 150.0] {
-            assert!((at(d, 4.0, 0.0) - at(d, 4.0, 1.0)).abs() < 0.001);
             let fire = |turn: f32| fire(d, 6.0, turn, [color; 3]).1;
             assert!((fire(0.0) - fire(1.0)).abs() < 0.001);
         }
     }
 
     #[test]
+    fn the_light_is_strongest_behind_the_end_and_fades_out_before_its_edges() {
+        for shine in [Shine::Trail, Shine::Flow, Shine::Neon, Shine::Wave, Shine::Fire] {
+            let l = lamp(shine);
+            let (up, down) = l.reach();
+            let at = |x: f32, y: f32| l.pixel(&l.column(x), y, (up, down))[0];
+            assert!(at(690.0, 4.0) > at(690.0, 26.0), "{shine:?}");
+            assert!(at(690.0, 4.0) > at(740.0, 4.0), "{shine:?}");
+            for x in [-20.0, 0.0, 300.0, 690.0, 740.0] {
+                assert!(at(x, 0.6 - up as f32) < 0.01 && at(x, down as f32 - 0.6) < 0.01, "{shine:?} {x}");
+            }
+            assert!(at(745.5, 3.0) < 0.005 && at(-37.5, 3.0) < 0.005, "{shine:?}");
+        }
+        let l = lamp(Shine::Trail);
+        let at = |x: f32| l.pixel(&l.column(x), -8.0, l.reach())[0];
+        assert!(at(660.0) > at(500.0) * 2.0 && at(500.0) > at(200.0));
+    }
+
+    #[test]
+    fn the_pieces_of_a_light_join_without_a_gap() {
+        for x in [0.0, 3.0, 30.0, 47.5, 300.0, 1100.0, 2400.0] {
+            for shine in [Shine::Trail, Shine::Wave] {
+                let cuts = Lamp { x, ..lamp(shine) }.cuts();
+                assert!(cuts[0].1 >= x + 40.0 && cuts.last().unwrap().0 <= -38.0, "{x}");
+                assert!(cuts.windows(2).all(|c| c[0].0 == c[1].1), "{x} {cuts:?}");
+                assert!(cuts.iter().map(|c| (c.1 - c.0) / c.2).sum::<f32>() < 800.0, "{x}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_light_is_worked_out_quickly() {
+        for shine in [Shine::Trail, Shine::Flow, Shine::Neon, Shine::Wave, Shine::Fire] {
+            let start = Instant::now();
+            for i in 0..20 {
+                Lamp { time: i as f32 / 30.0, ..lamp(shine) }.pieces();
+            }
+            println!("LIGHT {shine:?}: {:.2} ms", start.elapsed().as_secs_f64() * 50.0);
+        }
+    }
+
+    #[test]
     fn lights_no_longer_drawn_are_given_back() {
-        let keys: Vec<Key> = (0..3).map(|i| Key { kind: Kind::Embers, colors: [i; 3], power: 100 }).collect();
+        let keys: Vec<Key> = (0..3).map(|i| Key { kind: Kind::Embers, colors: [i; 3] }).collect();
         for key in &keys {
             assert!(light(*key).is_none());
         }

@@ -5309,6 +5309,31 @@ impl Window {
         frame_index: usize,
         grayscale: bool,
     ) -> Result<()> {
+        self.paint_image_as(bounds, image_bounds, corner_radii, data, frame_index, grayscale, 0)
+    }
+
+    /// Stream Tube patch: paint an image of light, whose pixels are added to what is below
+    /// them (their alpha is how much of that they hide). Only the DirectX renderer
+    /// knows it; elsewhere such an image is laid over as usual.
+    pub fn paint_light(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        image_bounds: Bounds<Pixels>,
+        data: Arc<RenderImage>,
+    ) -> Result<()> {
+        self.paint_image_as(bounds, image_bounds, Corners::default(), data, 0, false, 1)
+    }
+
+    fn paint_image_as(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        image_bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        data: Arc<RenderImage>,
+        frame_index: usize,
+        grayscale: bool,
+        light: u32,
+    ) -> Result<()> {
         self.invalidator.debug_assert_paint();
 
         let visible_bounds = bounds.intersect(&image_bounds);
@@ -5387,7 +5412,7 @@ impl Window {
 
         self.next_frame.scene.insert_primitive(PolychromeSprite {
             order: 0,
-            pad: 0,
+            pad: light,
             grayscale: grayscale.into(),
             bounds: visible_bounds_snapped,
             content_mask,

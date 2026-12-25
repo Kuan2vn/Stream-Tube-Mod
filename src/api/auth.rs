@@ -367,6 +367,14 @@ fn oauth_post(url: &str, body: Value) -> Result<(u16, Value)> {
     http::post_json_status(url, &body, &[("User-Agent", TV_UA)])
 }
 
+/// Accounts that exist only while a test runs, the first one active.
+#[cfg(test)]
+pub(crate) fn set_test_accounts(names: &[&str]) {
+    let mut store = state().lock();
+    store.accounts = names.iter().map(|name| Stored { refresh_token: (*name).into(), account: Some(Account { name: (*name).into(), ..Default::default() }), ..Default::default() }).collect();
+    store.active = (!names.is_empty()).then_some(0);
+}
+
 #[cfg(test)]
 mod sign_in_url_tests {
     use super::{DeviceCode, sign_in_url};
