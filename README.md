@@ -29,7 +29,7 @@
 
 Everything from upstream [Stream Tube v1.2.0](https://github.com/Avaneesh-Inamdar/Stream-Tube-Desktop/releases/tag/v1.2.0) is included, together with the changes merged upstream right after it (caption auto-translate, mini player while scrolling the comments, taskbar progress, screenshot to clipboard, Picture and speed buttons, *Read further ahead*, hardware decoding modes, richer Windows media controls, *Start with Windows*, history by day), plus these additions:
 
-### 0. New in 1.2.0-mod.1
+### 0. New in 1.2.0-mod.1 and mod.2
 - **Coming back to a video tab is instant**: with *Independent tab playback*, a tab you leave keeps its last picture and goes on playing without being drawn, so returning shows the moving picture right away instead of reloading. A tab left for more than 10 minutes stops decoding the picture to save work; its video segments are fetched before it is shown again, so the sound does not drop out.
 - **Tabs on top, like a browser**: tabs live in the title row next to the window buttons; drag to reorder, middle-click to close, right-click for *Pin / Duplicate / Reopen closed / Close others*, `Ctrl+Shift+T` to reopen a closed tab. A tab whose video plays in the background shows it, and its icon pauses it.
 - **Tabs where and how you like them** (*Settings → Appearance → Tab bar*): in a row on top, in the toolbar (one row for everything), or as a column on the left. The column can stay, shrink to icons or hide completely; a toolbar button opens it, and so does resting the pointer on the window's left edge unless you turn that off. Six styles: Chrome, pills, underline, blocks, full width, icons.
@@ -127,7 +127,7 @@ Download the latest release from the [Releases page](https://github.com/Kuan2vn/
 Every release asset is built publicly on GitHub Actions by [`.github/workflows/release.yml`](.github/workflows/release.yml) with `SHA256SUMS.txt` and signed Sigstore build provenance attestations:
 
 ```sh
-gh attestation verify StreamTubeMod-1.2.0-mod.1-setup.exe --repo Kuan2vn/Stream-Tube-Mod
+gh attestation verify StreamTubeMod-1.2.0-mod.2-setup.exe --repo Kuan2vn/Stream-Tube-Mod
 ```
 
 ## Building from Source
@@ -145,7 +145,7 @@ cargo build --release --locked
 The binary is built at `target\release\streamtube.exe`. To build the Windows installer with [Inno Setup 6](https://jrsoftware.org/isinfo.php):
 
 ```powershell
-ISCC.exe /DAppVersion=1.2.0-mod.1 installer\streamtube.iss
+ISCC.exe /DAppVersion=1.2.0-mod.2 installer\streamtube.iss
 ```
 
 ### Keeping Up with Upstream
