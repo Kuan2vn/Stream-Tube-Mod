@@ -2325,11 +2325,14 @@ impl PlayerView {
         let hover_t = hover.map(|h| h as f64 * duration);
         let spans = chapter_spans(&chapters, duration, store::settings_snapshot().hide_chapters);
         let multi = spans.len() > 1;
-        let base_h = if active { 5. } else { 3. };
+        // percentages, so a value from a hand-edited file can't break the player
+        let thick = st.progress_thickness.clamp(50, 400) as f32 / 100.;
+        let figure_k = st.progress_figure.clamp(50, 250) as f32 / 100.;
+        let style = bar_style::current();
+        let base_h = (bar_style::thickness(style, thick * 100.) - if active { 0. } else { 2. * thick.min(1.) }).max(1.);
         let sb_spans = visible_sb_spans(&segments, duration, sb_show, &sb_actions);
         // the chosen look of the played part; the plain one is drawn below as before
-        let style = bar_style::current();
-        let mut styled = bar_style::played(style, bar_style::Bar { w: bar_w, h: base_h, frac, time, held: self.drag_seek.is_some(), accent });
+        let mut styled = bar_style::played(style, bar_style::Bar { w: bar_w, h: base_h, frac, time, held: self.drag_seek.is_some(), accent, k: figure_k, tinted: st.progress_tinted, effects: st.progress_effects && st.animations });
         let mut bar = div()
             .id("seekbar")
             .relative()
@@ -2341,7 +2344,7 @@ impl PlayerView {
             let w = b - a;
             let local = |f: f32| ((f - a) / w).clamp(0.0, 1.0);
             let hovered_here = hover.map(|h| h >= a && h < b).unwrap_or(false);
-            let h_px = if hovered_here && multi { 9. } else { base_h };
+            let h_px = if hovered_here && multi { base_h + 4. } else { base_h };
             let seg = div()
                 .relative()
                 .size_full()
@@ -2422,10 +2425,10 @@ impl PlayerView {
                 bar = bar.child(
                     div()
                         .absolute()
-                        .top(px(base_h / 2. - 6.5))
+                        .top(px(base_h / 2. - 6.5 * figure_k.max(thick / 2.)))
                         .left(relative(frac))
-                        .ml(px(-6.5))
-                        .size(px(13.))
+                        .ml(px(-6.5 * figure_k.max(thick / 2.)))
+                        .size(px(13. * figure_k.max(thick / 2.)))
                         .rounded_full()
                         .bg(accent)
                         .when(!active, |d| d.invisible()),
@@ -2434,7 +2437,7 @@ impl PlayerView {
         }
         // how far the keyboard just seeked, over the place it went to
         if let Some(KeyboardFeedback::Seek(by)) = pl.keyboard_feedback().filter(|_| hover.is_none() && duration > 0.0) {
-            bar = bar.children(seek_bubble(by, pl.feedback_serial(), bar_w * frac, bar_w, base_h / 2. + bar_style::reach(style).max(7.) + 7.));
+            bar = bar.children(seek_bubble(by, pl.feedback_serial(), bar_w * frac, bar_w, base_h / 2. + bar_style::reach(style, figure_k).max(7.) + 7.));
         }
 
         // hover preview: storyboard frame, chapter title, SponsorBlock category, time

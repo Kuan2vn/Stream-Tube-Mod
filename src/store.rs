@@ -190,6 +190,12 @@ pub struct Settings {
     pub show_storyboard: bool,
     /// look of the seek bar's played part (see `player::bar_style`)
     pub progress_style: String,
+    /// its thickness and the size of its figure in percent
+    pub progress_thickness: u32,
+    pub progress_figure: u32,
+    /// the played part takes the meme's colours, not the accent
+    pub progress_tinted: bool,
+    pub progress_effects: bool,
     // SponsorBlock account (private ID, used for voting)
     pub sb_user_id: String,
     // Premium-style features
@@ -427,6 +433,10 @@ impl Default for Settings {
             show_storyboard: true,
             animations: true,
             progress_style: "classic".into(),
+            progress_thickness: 100,
+            progress_figure: 100,
+            progress_tinted: true,
+            progress_effects: true,
             sb_user_id: String::new(),
             show_heatmap: true,
             jump_ahead: true,

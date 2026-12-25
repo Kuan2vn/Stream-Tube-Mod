@@ -1489,6 +1489,23 @@ mod shots {
                     wait(200, cx).await;
                     shot(&format!("set-{}{search}", name.split(' ').next().unwrap()), cx);
                 }
+                // the figure's size, dragged to the far end
+                cx.update(|_| store::update_settings(|s| s.progress_style = "meme:Crying Cat".into()));
+                window.update(cx, |_, w, cx| page.update(cx, |p, cx| p.show_section("Player", "", w, cx)))?;
+                wait(700, cx).await;
+                let b = cx.update(|cx| page.read(cx).figure_slider());
+                let (from, to) = (point(b.left() + px(40.), b.center().y), point(b.right() - px(1.), b.center().y));
+                for event in [
+                    PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position: from, click_count: 1, ..Default::default() }),
+                    PlatformInput::MouseMove(MouseMoveEvent { position: to, pressed_button: Some(MouseButton::Left), ..Default::default() }),
+                    PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position: to, click_count: 1, ..Default::default() }),
+                ] {
+                    let _ = window.update(cx, |_, w, cx| { w.dispatch_event(event, cx); });
+                    wait(100, cx).await;
+                }
+                wait(500, cx).await;
+                shot("set-size", cx);
+                anyhow::ensure!(store::settings_snapshot().progress_figure == 200, "the slider set {}", store::settings_snapshot().progress_figure);
                 // the sidebar's edge
                 let mouse = |event: fn(Point<Pixels>) -> PlatformInput, x: f32, cx: &mut AsyncApp| { let _ = window.update(cx, |_, w, cx| { w.dispatch_event(event(point(px(x), px(400.))), cx); }); };
                 let down = |position| PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position, click_count: 1, ..Default::default() });
@@ -1513,6 +1530,10 @@ mod shots {
                 }
             }
             if part != "settings" {
+                if let Ok(size) = std::env::var("SHOTS_SIZE") {
+                    let size: u32 = size.parse()?;
+                    cx.update(|_| store::update_settings(|s| { s.progress_thickness = size; s.progress_figure = size.min(200); }));
+                }
                 window.update(cx, |_, w, cx| app.update(cx, |app, cx| app.go(Route::Watch { id: "aqz-KE-bpKQ".into(), playlist: None, start: Some(240.) }, w, cx)))?;
                 wait(8000, cx).await;
                 let memes = crate::player::bar_style::memes().iter().map(|m| m.key());

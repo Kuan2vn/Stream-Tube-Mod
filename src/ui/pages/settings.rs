@@ -63,6 +63,11 @@ pub struct SettingsPage {
     open_dd: Option<&'static str>,
     dd_closed_at: std::time::Instant,
     cap_drag: Option<u32>,
+    /// a size slider of the progress bar being dragged, and its value
+    size_drag: Option<(BarSize, u32)>,
+    size_bounds: [std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>; 2],
+    /// the pointer is on the progress bar's preview, which moves meanwhile
+    preview_hover: bool,
     /// the progress bar style under the pointer, which moves
     bar_hover: Option<BarStyle>,
     cap_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
@@ -163,6 +168,9 @@ impl SettingsPage {
             open_dd: None,
             dd_closed_at: std::time::Instant::now() - std::time::Duration::from_secs(5),
             cap_drag: None,
+            size_drag: None,
+            size_bounds: Default::default(),
+            preview_hover: false,
             bar_hover: None,
             cap_bounds: std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
             search,
@@ -182,6 +190,12 @@ impl SettingsPage {
             }
         }));
         page
+    }
+
+    /// Where the figure size's slider is.
+    #[cfg(test)]
+    pub(crate) fn figure_slider(&self) -> Bounds<Pixels> {
+        self.size_bounds[1].get()
     }
 
     /// Shows the section with this English name, for the tests' pictures.
@@ -342,6 +356,37 @@ fn caption_preview(s: &Settings, size: u32) -> AnyElement {
         ))
         .child(text)
         .into_any_element()
+}
+
+/// The progress bar's sizes that have a slider, in percent.
+#[derive(Clone, Copy, PartialEq)]
+enum BarSize {
+    Thickness,
+    Figure,
+}
+
+impl BarSize {
+    fn range(self) -> (u32, u32) {
+        match self {
+            BarSize::Thickness => (60, 300),
+            BarSize::Figure => (60, 200),
+        }
+    }
+
+    fn of(self, s: &Settings) -> u32 {
+        let (low, high) = self.range();
+        match self {
+            BarSize::Thickness => s.progress_thickness,
+            BarSize::Figure => s.progress_figure,
+        }
+        .clamp(low, high)
+    }
+
+    /// The value at `frac` of the slider, in steps of 10.
+    fn at(self, frac: f32) -> u32 {
+        let (low, high) = self.range();
+        ((low as f32 + frac.clamp(0.0, 1.0) * (high - low) as f32) / 10.0).round() as u32 * 10
+    }
 }
 
 fn rgb_to(c: u32) -> Hsla {
@@ -624,8 +669,9 @@ impl SettingsPage {
         let p = pal(cx);
         let current = bar_style::current();
         let accent = p.accent;
+        let (tinted, effects) = { let s = store::settings_snapshot(); (s.progress_tinted, s.progress_effects && s.animations) };
         let bar_at = move |style: BarStyle, time: f64, frac: f32| {
-            let bar = bar_style::Bar { w: W, h: 4.0, frac, time, held: false, accent };
+            let bar = bar_style::Bar { w: W, h: 4.0, frac, time, held: false, accent, k: 1.0, tinted, effects };
             let track = div().absolute().left(px(14.)).top(px(30.)).w(px(W)).h(px(4.)).bg(hsla(0., 0., 1., 0.25));
             match bar_style::played(style, bar) {
                 Some(played) => track.children(played.trail).children(played.figure),
@@ -720,6 +766,119 @@ impl SettingsPage {
         let items: Vec<(String, String, bool, T)> = options.iter().map(|(v, l)| (t(l).to_string(), String::new(), *v == cur, v.clone())).collect();
         let label = items.iter().find(|i| i.2).map(|i| i.0.clone()).unwrap_or_default();
         self.select(id, label, 200., items, set, cx)
+    }
+
+    fn bar_size(&self, which: BarSize) -> u32 {
+        self.size_drag.filter(|d| d.0 == which).map_or_else(|| which.of(&store::settings_snapshot()), |d| d.1)
+    }
+
+    /// The chosen bar as large as in the player. It moves while the pointer is on it.
+    fn bar_preview(&self, cx: &mut Context<Self>) -> AnyElement {
+        const W: f32 = 380.0;
+        let s = store::settings_snapshot();
+        let accent = pal(cx).accent;
+        let style = bar_style::current();
+        let (h, k) = (bar_style::thickness(style, self.bar_size(BarSize::Thickness) as f32), self.bar_size(BarSize::Figure) as f32 / 100.0);
+        let (tinted, effects) = (s.progress_tinted, s.progress_effects && s.animations);
+        let draw = move |time: f64, frac: f32| {
+            let track = div().absolute().left(px(20.)).bottom(px(26. - h / 2.)).w(px(W)).h(px(h)).bg(hsla(0., 0., 1., 0.25));
+            match bar_style::played(style, bar_style::Bar { w: W, h, frac, time, held: false, accent, k, tinted, effects }) {
+                Some(played) => track.children(played.trail).children(played.figure),
+                None => {
+                    let r = 6.5 * k.max(h / 10.0);
+                    track
+                        .child(div().h_full().w(px(W * frac)).bg(accent))
+                        .child(div().absolute().top(px(h / 2. - r)).left(px(W * frac - r)).size(px(r * 2.)).rounded_full().bg(accent))
+                }
+            }
+        };
+        let stage = div().relative().w(px(W + 40.)).max_w_full().h(px(126.)).rounded_lg().overflow_hidden().bg(rgb(0x14161B));
+        let stage = if self.preview_hover {
+            stage.with_animation("bar-preview", Animation::new(std::time::Duration::from_secs(12)).repeat().with_max_fps(30.0), move |d, t| d.child(draw(t as f64 * 12.0, 0.15 + 0.7 * t))).into_any_element()
+        } else {
+            stage.child(draw(0.9, 0.6)).into_any_element()
+        };
+        div()
+            .id("bar-preview-stage")
+            .child(stage)
+            .on_hover(cx.listener(|this, over: &bool, _, cx| {
+                this.preview_hover = *over;
+                cx.notify();
+            }))
+            .into_any_element()
+    }
+
+    fn bar_size_slider(&self, id: &'static str, which: BarSize, cx: &mut Context<Self>) -> AnyElement {
+        let p = pal(cx);
+        let value = self.bar_size(which);
+        let (low, high) = which.range();
+        let frac = (value - low) as f32 / (high - low) as f32;
+        let bounds = self.size_bounds[which as usize].clone();
+        let at = move |this: &Self, x: Pixels| {
+            let b = this.size_bounds[which as usize].get();
+            let w = f32::from(b.size.width);
+            which.at(if w > 0.0 { f32::from(x - b.origin.x) / w } else { 0.0 })
+        };
+        let track = div()
+            .relative()
+            .w_full()
+            .h(px(4.))
+            .rounded_full()
+            .bg(p.hover)
+            .child(div().h_full().rounded_full().w(relative(frac)).bg(p.accent))
+            .child(div().absolute().top(px(-5.)).left(relative(frac)).ml(px(-7.)).size(px(14.)).rounded_full().bg(p.accent));
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_3()
+            .child(
+                div()
+                    .id(id)
+                    .relative()
+                    .w(px(200.))
+                    .py_3()
+                    .cursor_pointer()
+                    .child(canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {}).absolute().size_full())
+                    .child(track)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                            // a double click goes back to the normal size
+                            this.size_drag = Some((which, if ev.click_count == 2 { 100 } else { at(this, ev.position.x) }));
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, window, cx| {
+                        if this.size_drag.is_none_or(|d| d.0 != which) {
+                            return;
+                        }
+                        if ev.pressed_button != Some(MouseButton::Left) {
+                            this.finish_size_drag(window, cx);
+                            return;
+                        }
+                        let now = Some((which, at(this, ev.position.x)));
+                        if this.size_drag != now {
+                            this.size_drag = now;
+                            cx.notify();
+                        }
+                    }))
+                    .on_mouse_up(MouseButton::Left, cx.listener(|this, _: &MouseUpEvent, window, cx| this.finish_size_drag(window, cx)))
+                    .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _: &MouseUpEvent, window, cx| this.finish_size_drag(window, cx))),
+            )
+            .child(div().flex_none().w_12().text_right().text_sm().text_color(p.text2).child(format!("{value}%")))
+            .into_any_element()
+    }
+
+    fn finish_size_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((which, value)) = self.size_drag.take() {
+            store::update_settings(|s| match which {
+                BarSize::Thickness => s.progress_thickness = value,
+                BarSize::Figure => s.progress_figure = value,
+            });
+            after_change("progress-size", window, cx);
+            cx.notify();
+        }
     }
 
     fn caption_size_slider(&self, size: u32, cx: &mut Context<Self>) -> AnyElement {
@@ -1327,6 +1486,11 @@ impl SettingsPage {
         let s = store::settings_snapshot();
         sections()
             .child(Self::group("Progress bar", cx, |c, cx| c
+                .child(stacked_row("Preview", "Real size. Point at it to see it move", self.bar_preview(cx), cx))
+                .child(row("Bar thickness", "Double-click for the normal size", self.bar_size_slider("bar-thickness", BarSize::Thickness, cx), cx))
+                .child(row("Figure size", "The meme or the round handle", self.bar_size_slider("bar-figure", BarSize::Figure, cx), cx))
+                .child(row("Colours of the meme", "The played part takes the figure's colours instead of the app's", switch("bar-tinted", s.progress_tinted, |s, v| s.progress_tinted = v, cx), cx))
+                .child(row("Progress bar effects", "Glow, shine, and notes, drops or stars that fly off the meme", switch("bar-effects", s.progress_effects, |s, v| s.progress_effects = v, cx), cx))
                 .child(stacked_row("Progress bar style", "Point at one to see it move. GIFs you put in the memes folder show up here after a restart", self.bar_styles(cx), cx))
                 .child(row("Seek bar preview thumbnails", "", switch("sbprev", s.show_storyboard, |s, v| s.show_storyboard = v, cx), cx))
                 .child(row("Most replayed graph", "Heat line above the seek bar", switch("heat", s.show_heatmap, |s, v| s.show_heatmap = v, cx), cx))
