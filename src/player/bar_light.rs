@@ -16,6 +16,8 @@ pub(crate) enum Kind {
     /// the flames behind the handle, and the low ones further back, which repeat
     Flames,
     Embers,
+    /// a soft spot, for `bar_touch`
+    Glow,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -29,6 +31,8 @@ pub(crate) struct Key {
 pub(crate) const FLAMES: u32 = 192;
 pub(crate) const EMBERS: u32 = 128;
 pub(crate) const SPARE: u32 = 4;
+/// The picture of a spot shows it to this many times its reach.
+pub(crate) const GLOW_OVER: f32 = 1.4;
 
 impl Kind {
     /// Size in px (at normal size), the number of pictures and how long they last
@@ -37,6 +41,7 @@ impl Kind {
         match self {
             Kind::Flames => (FLAMES + SPARE, 56, 24, 1.7),
             Kind::Embers => (EMBERS + 2 * SPARE, 28, 24, 1.7),
+            Kind::Glow => (96, 48, 1, 1.0),
         }
     }
 }
@@ -141,6 +146,7 @@ fn bake(key: Key) -> Vec<image::Frame> {
                 let (rgb, a) = match key.kind {
                     Kind::Flames => fire(w as f32 - x, h as f32 - y, turn, colors),
                     Kind::Embers => fire(w as f32 - x + (FLAMES - SPARE) as f32, h as f32 - y, turn, colors),
+                    Kind::Glow => glow((x / w as f32 * 2.0 - 1.0) * GLOW_OVER, (y / h as f32 * 2.0 - 1.0) * GLOW_OVER, colors[0]),
                 };
                 // a little noise, or the faint end shows its steps
                 let a = a * 255.0 + (hash((px + py * 977 + i as u32 * 31) as i32) - 0.5) * if a > 0.004 { 1.0 } else { 0.0 };
@@ -151,6 +157,16 @@ fn bake(key: Key) -> Vec<image::Frame> {
             image::Frame::new(picture)
         })
         .collect()
+}
+
+/// A soft spot of light, `x` and `y` in parts of its reach.
+fn glow(x: f32, y: f32, color: [f32; 3]) -> ([f32; 3], f32) {
+    let lit = mix3(color, [1.0; 3], 0.4).map(|v| v * (-(x * x + y * y) * 3.4).exp());
+    let most = lit[0].max(lit[1]).max(lit[2]).max(0.001);
+    let strong = 1.0 - (-most * 1.35).exp();
+    // bright light turns a little white, but keeps most of its colour
+    let light: [f32; 3] = std::array::from_fn(|i| (1.0 - (-lit[i] * 1.35).exp()) * 0.35 + lit[i] / most * strong * 0.65);
+    if ADDS { (light, strong * 0.3) } else { (light.map(|v| v / strong.max(0.001)), strong) }
 }
 
 /// Fire `up` px above the bar.

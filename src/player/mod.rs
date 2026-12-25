@@ -1,7 +1,9 @@
 pub mod aspect;
 mod bar_light;
+pub(crate) mod bar_pack;
 mod bar_scene;
 pub(crate) mod bar_style;
+mod bar_touch;
 pub mod controller;
 pub mod mpv;
 pub mod view;

@@ -66,6 +66,8 @@ pub struct Settings {
     pub proxy: String,
     // Player
     pub theater_mode: bool,
+    /// a smaller video on the watch page, for a wider "Up next" with larger pictures
+    pub compact_player: bool,
     pub theater_full_height: bool,
     /// the playlist beside the video in theater mode, not below it
     pub theater_playlist_aside: bool,
@@ -190,6 +192,8 @@ pub struct Settings {
     pub caption_blur: f32,
     pub controls_hide_ms: u64,
     pub show_storyboard: bool,
+    /// "+5" over the seek bar after a seek from the keyboard
+    pub seek_bubble: bool,
     /// look of the seek bar's played part (see `player::bar_style`)
     pub progress_style: String,
     /// its thickness and the size of its figure in percent
@@ -198,6 +202,8 @@ pub struct Settings {
     /// the played part takes the meme's colours, not the accent
     pub progress_tinted: bool,
     pub progress_effects: bool,
+    /// lights that answer a click, a seek and the pointer (see `player::bar_touch`)
+    pub progress_touch: bool,
     /// colours of the glowing bars: "accent", one of `bar_style::MIXES`, or "own" for the
     /// three below (from the handle back)
     pub progress_light: String,
@@ -345,6 +351,7 @@ impl Default for Settings {
             ytdlp_path: String::new(),
             proxy: String::new(),
             theater_mode: false,
+            compact_player: false,
             theater_full_height: false,
             theater_playlist_aside: true,
             pip_always_on_top: false,
@@ -457,12 +464,14 @@ impl Default for Settings {
             caption_blur: 0.0,
             controls_hide_ms: 2500,
             show_storyboard: true,
+            seek_bubble: true,
             animations: true,
             progress_style: "classic".into(),
             progress_thickness: 100,
             progress_figure: 100,
             progress_tinted: true,
             progress_effects: true,
+            progress_touch: true,
             progress_light: "warm".into(),
             progress_light_own: [0x22D3EE, 0x7A5CFF, 0xFF5EDB],
             progress_light_power: 100,

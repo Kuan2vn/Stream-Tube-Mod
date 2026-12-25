@@ -508,6 +508,16 @@ pub fn toggle_theater_mode(cx: &mut App) {
     cx.refresh_windows();
 }
 
+/// A smaller video with a wider "Up next", or the normal layout again. From theater
+/// mode it goes to the smaller one.
+pub fn toggle_compact_player(cx: &mut App) {
+    store::update_settings(|s| {
+        s.compact_player = s.theater_mode || !s.compact_player;
+        s.theater_mode = false;
+    });
+    cx.refresh_windows();
+}
+
 /// The player fills the whole window (no top bar, sidebar or page) without going
 /// to OS fullscreen, like the "Windowed FullScreen" browser extension.
 pub fn toggle_windowed_fullscreen(window: &mut Window, cx: &mut App) {
@@ -1880,6 +1890,114 @@ mod shots {
         });
     }
 
+    /// The smaller player, the lights on the seek bar, the Incognito note that can be
+    /// hidden, and progress bars that go out to a .zip and come back.
+    #[::core::prelude::v1::test]
+    #[ignore = "starts a native window and plays a public YouTube video"]
+    fn smaller_player_touch_lights_and_bar_packs() {
+        run_app(size(px(2000.), px(1100.)), |s| {
+            s.default_quality = 720;
+            s.theme = "dark".into();
+            s.ui_scale = 1.25;
+            s.restore_tabs = false;
+            s.progress_style = "light".into();
+            s.progress_light = "aurora".into();
+            s.controls_hide_ms = 8000;
+            s.compact_player = false;
+        }, async move |window, app, cx| {
+            let wait = async |ms: u64, cx: &mut AsyncApp| cx.background_executor().timer(Duration::from_millis(ms)).await;
+            let send = |event: PlatformInput, cx: &mut AsyncApp| { let _ = window.update(cx, |_, w, cx| { w.dispatch_event(event, cx); }); };
+            let shot = |name: &str, cx: &mut AsyncApp| { let _ = window.update(cx, |_, w, _| save(w, name)); };
+            let slot = |cx: &mut AsyncApp| cx.update(|cx| cx.global::<crate::ui::slot::PlayerSlot>().0.get());
+            window.update(cx, |_, w, cx| { crate::ui::apply_theme(Some(w), cx); app.update(cx, |app, cx| app.go(Route::Watch { id: "aqz-KE-bpKQ".into(), playlist: None, start: Some(300.) }, w, cx)) })?;
+            wait(8000, cx).await;
+            shot("normal", cx);
+            let before = slot(cx).ok_or_else(|| anyhow::anyhow!("no player on the page"))?;
+            cx.update(|cx| super::toggle_compact_player(cx));
+            wait(2500, cx).await;
+            shot("compact", cx);
+            let small = slot(cx).ok_or_else(|| anyhow::anyhow!("no player on the page"))?;
+            println!("PLAYER {:?} -> {:?}", before.size, small.size);
+            anyhow::ensure!(small.size.width < before.size.width * 0.93, "the player did not get smaller");
+            // a click on the bar, with the light a moment later
+            let p = cx.update(|cx| player(cx));
+            let bar = |x: f32| point(small.left() + px(12.) + (small.size.width - px(24.)) * x, small.bottom() - px(70.));
+            let move_to = |at: Point<Pixels>, held: bool| PlatformInput::MouseMove(MouseMoveEvent { position: at, pressed_button: held.then_some(MouseButton::Left), ..Default::default() });
+            let down = |at| PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position: at, click_count: 1, ..Default::default() });
+            let up = |at| PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position: at, click_count: 1, ..Default::default() });
+            for i in 0..4 {
+                send(move_to(bar(0.30 + i as f32 * 0.001), false), cx);
+                wait(150, cx).await;
+            }
+            shot("grip", cx);
+            send(down(bar(0.70)), cx);
+            wait(30, cx).await;
+            send(up(bar(0.70)), cx);
+            for i in 0..5 {
+                wait(110, cx).await;
+                shot(&format!("ring-{i}"), cx);
+            }
+            wait(1500, cx).await;
+            let frac = cx.update(|cx| p.read(cx).time / p.read(cx).duration.max(1.));
+            anyhow::ensure!((frac - 0.70).abs() < 0.03, "the click went to {frac}");
+            send(down(bar(0.70)), cx);
+            for i in 0..12 {
+                send(move_to(bar(0.70 - i as f32 * 0.02), true), cx);
+                wait(30, cx).await;
+            }
+            shot("drag", cx);
+            send(up(bar(0.48)), cx);
+            wait(200, cx).await;
+            shot("released", cx);
+            // the seconds only show while the pointer is not on the bar
+            send(move_to(small.center(), false), cx);
+            wait(1500, cx).await;
+            cx.update(|cx| p.update(cx, |p, cx| p.seek_by_with_feedback(10., cx)));
+            wait(250, cx).await;
+            shot("key-on", cx);
+            wait(1500, cx).await;
+            cx.update(|_| store::update_settings(|s| { s.seek_bubble = false; s.progress_touch = false; }));
+            cx.update(|cx| p.update(cx, |p, cx| p.seek_by_with_feedback(10., cx)));
+            wait(250, cx).await;
+            shot("key-off", cx);
+            cx.update(|_| store::update_settings(|s| { s.seek_bubble = true; s.progress_touch = true; }));
+            // from theater mode the button goes to the small player, not to the normal one
+            cx.update(|cx| { super::toggle_theater_mode(cx); super::toggle_compact_player(cx); });
+            let s = store::settings_snapshot();
+            anyhow::ensure!(s.compact_player && !s.theater_mode, "from theater mode");
+            // the note is gone for good once hidden, and back in a new Incognito session
+            window.update(cx, |_, w, cx| app.update(cx, |a, cx| a.new_tab(Route::Downloads, true, w, cx)))?;
+            cx.update(|cx| super::set_incognito(true, cx));
+            wait(500, cx).await;
+            shot("incognito", cx);
+            app.update(cx, |a, cx| { a.incognito_note_hidden = true; cx.notify(); });
+            wait(300, cx).await;
+            shot("incognito-hidden", cx);
+            window.update(cx, |_, w, cx| app.update(cx, |a, cx| a.new_tab(Route::Downloads, true, w, cx)))?;
+            anyhow::ensure!(app.read_with(cx, |a, _| a.active_profile().is_incognito() && a.incognito_note_hidden), "back in the next Incognito tab");
+            window.update(cx, |_, w, cx| app.update(cx, |a, cx| { let n = a.active_tab; a.close_tab(n, w, cx); let n = a.active_tab; if a.active_profile().is_incognito() { a.close_tab(n, w, cx) } }))?;
+            anyhow::ensure!(app.read_with(cx, |a, _| !a.incognito_note_hidden), "still hidden in a new session");
+            // out to a .zip, and back into an empty folder
+            use crate::player::{bar_pack, bar_style};
+            let zip = store::data_dir().join("bars.zip");
+            let n = bar_style::memes().len();
+            anyhow::ensure!(n > 20, "this test wants the memes in its profile");
+            let old = std::fs::read(bar_style::memes()[0].path())?;
+            anyhow::ensure!(bar_pack::export(&zip)? == n, "not every picture is in the pack");
+            anyhow::ensure!(bar_pack::import(&[zip.clone()])? == bar_pack::Imported { added: 0, had: n, look: true }, "a second import");
+            std::fs::remove_file(bar_style::memes()[0].path())?;
+            store::update_settings(|s| s.progress_style = "neon".into());
+            anyhow::ensure!(bar_pack::import(&[zip])? == bar_pack::Imported { added: 1, had: n - 1, look: true }, "one was missing");
+            anyhow::ensure!(std::fs::read(bar_style::memes()[0].path())? == old && bar_style::memes().len() == n, "it did not come back");
+            anyhow::ensure!(store::settings_snapshot().progress_style == "light", "the look did not come back");
+            // one that was never there shows without a restart
+            let new = store::data_dir().join("99 Fresh One.gif");
+            std::fs::write(&new, &old)?;
+            anyhow::ensure!(bar_pack::import(&[new])?.added == 1 && bar_style::memes().last().is_some_and(|m| m.name == "Fresh One"), "the new one is not in the list");
+            Ok(())
+        });
+    }
+
     /// "Open in an Incognito tab" and "Open as …" change that one tab, and what is opened from it.
     #[::core::prelude::v1::test]
     #[ignore = "starts a native window and plays a public YouTube video"]
@@ -2510,6 +2628,8 @@ pub struct AppView {
     /// holds it (px from the edge)
     sidebar_width: f32,
     sidebar_drag: Option<f32>,
+    /// "You're incognito" was hidden; it is back when Incognito is used anew
+    incognito_note_hidden: bool,
     /// the last press on the mini player's title moved it (so its click doesn't open the video)
     mini_dragged: bool,
     /// the user asked for the mini player explicitly; automatic navigation must
@@ -2982,6 +3102,7 @@ impl AppView {
             mini_drag: None,
             sidebar_width: store::kv_get("sidebar_width").and_then(|s| s.parse().ok()).and_then(sidebar_width_at).unwrap_or(SIDEBAR_WIDTH),
             sidebar_drag: None,
+            incognito_note_hidden: false,
             mini_dragged: false,
             explicit_miniplayer: false,
             main_view,
@@ -3574,6 +3695,7 @@ impl AppView {
         self.apply_runtime_profile(next);
         if !self.tabs.iter().any(|t| t.profile.is_incognito()) {
             crate::api::streams::clear_incognito_cache();
+            self.incognito_note_hidden = false;
         }
         self.clear_profile_caches();
         self.history.clear();
@@ -3963,6 +4085,7 @@ impl AppView {
         let tab = self.tabs.remove(index);
         if !self.tabs.iter().any(|t| t.profile.is_incognito()) {
             crate::api::streams::clear_incognito_cache();
+            self.incognito_note_hidden = false;
         }
         let closed_video = tab.playback.as_ref().map(|(id, ..)| id.clone());
         if !tab.profile.is_incognito() {
@@ -7053,7 +7176,7 @@ impl Render for AppView {
             } else {
                 Some(self.render_sized_sidebar(ui.sidebar_open && room >= px(RAIL_BELOW), window, cx))
             };
-            let incognito_banner = crate::incognito::active().then(|| {
+            let incognito_banner = (crate::incognito::active() && !self.incognito_note_hidden).then(|| {
                 div()
                     .id("incognito-banner")
                     .flex()
@@ -7082,6 +7205,21 @@ impl Render for AppView {
                             .hover(move |s| s.bg(p.hover))
                             .child(t("Turn off"))
                             .on_click(|_, _, cx| set_incognito(false, cx)),
+                    )
+                    .child(
+                        div()
+                            .id("incognito-banner-hide")
+                            .px_2()
+                            .py_0p5()
+                            .rounded_md()
+                            .font_weight(FontWeight::MEDIUM)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(p.hover))
+                            .child(t("Hide"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.incognito_note_hidden = true;
+                                cx.notify();
+                            })),
                     )
             });
             let side_tabs = self.render_side_tabs(window, cx);

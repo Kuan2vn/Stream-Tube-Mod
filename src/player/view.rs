@@ -1,6 +1,6 @@
 //! Video surface + YouTube-style controls.
 use super::aspect;
-use super::bar_style;
+use super::{bar_style, bar_touch};
 use super::controller::{KeyboardFeedback, Player, CAPTION_MARGIN, caption_align_at, caption_align_frac, caption_size_at, caption_size_frac, caption_size_percent};
 use crate::i18n::{t as translate, tf};
 use crate::api::json::format_duration;
@@ -426,6 +426,8 @@ pub struct PlayerView {
     /// the seek bar's height and end as drawn, on their way to where they should be, the
     /// end it was last given, and when they last moved
     bar_drawn: Option<(f32, f32, f32, Instant)>,
+    /// the lights that answer a click or a seek on it
+    touch: bar_touch::Touch,
     _sub: Subscription,
 }
 
@@ -469,6 +471,7 @@ impl PlayerView {
             controls_alpha: 1.0,
             alpha_at: None,
             bar_drawn: None,
+            touch: bar_touch::Touch::new(),
             _sub: sub,
         }
     }
@@ -511,6 +514,29 @@ impl PlayerView {
         // not laid out yet: the first real place isn't something to glide to
         self.bar_drawn = (x > 0.0).then_some((h, x_now, x, now));
         (h, x_now)
+    }
+
+    /// The lights that answer the pointer and seeks on a bar `w` px wide, for this frame,
+    /// and how much of the bar's own light shows.
+    fn touch_bar(&mut self, w: f32, zoom: f32, window: &mut Window, cx: &App) -> (Vec<bar_touch::Spot>, f32) {
+        let st = store::settings_snapshot();
+        let pl = self.player.read(cx);
+        let (now, serial) = (Instant::now(), pl.feedback_serial());
+        let keyed = std::mem::replace(&mut self.touch.serial, serial) != serial && matches!(pl.keyboard_feedback(), Some(KeyboardFeedback::Seek(by)) if by.abs() >= 0.5);
+        if !st.progress_touch || !st.animations || cx.reduce_motion() || w < 1.0 {
+            self.touch.rest();
+            return (Vec::new(), 1.0);
+        }
+        if let Some(video) = pl.video.as_ref().filter(|_| pl.duration > 0.0) {
+            self.touch.shows(&video.id, pl.time < 3.0, now);
+            if keyed {
+                self.touch.ring((pl.time / pl.duration) as f32, now);
+            }
+        }
+        if self.touch.step(self.hover_frac.or(self.drag_seek).map(|f| f * w), self.drag_seek.is_some(), now) {
+            window.request_animation_frame();
+        }
+        (self.touch.spots(w, zoom, now), self.touch.bloom())
     }
 
     fn poke(&mut self, cx: &mut Context<Self>) {
@@ -1337,7 +1363,7 @@ impl Render for PlayerView {
         }
 
         if mini {
-            return root.child(self.render_mini_controls(alpha, paused, time, duration, radius, cx)).into_any_element();
+            return root.child(self.render_mini_controls(alpha, paused, time, duration, radius, window, cx)).into_any_element();
         }
 
         if let Some(video) = video.filter(|v| ui.shorts && !self.pip && v.is_short) {
@@ -2186,7 +2212,7 @@ pub(crate) fn feedback_layers(feedback: Option<KeyboardFeedback>, serial: u64, b
 }
 
 impl PlayerView {
-    fn render_mini_controls(&self, alpha: f32, paused: bool, time: f64, duration: f64, radius: Pixels, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_mini_controls(&mut self, alpha: f32, paused: bool, time: f64, duration: f64, radius: Pixels, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let frac = if duration > 0.0 { (time / duration) as f32 } else { 0.0 };
         let pp = self.player.clone();
         let pp2 = self.player.clone();
@@ -2318,6 +2344,7 @@ impl PlayerView {
                 let w = f32::from(seek_b.get().size.width);
                 let zoom = bar_style::small(w);
                 let over = alpha > 0. || active;
+                let (spots, light_part) = self.touch_bar(w, zoom, window, cx);
                 let tall = |active| (bar_style::thickness(style, st.progress_thickness.clamp(50, 400) as f32, active) * zoom.max(0.8)).max(3.);
                 let h = if over { tall(active) } else { tall(false).min(3.) };
                 let accent = pal(cx).accent;
@@ -2325,7 +2352,7 @@ impl PlayerView {
                 let stands = if over { bar_style::stands(style, st.progress_tinted, h, k) } else { 0. };
                 // a scene needs its figure; without it a line in its colours is enough
                 let played = if over || matches!(style, bar_style::BarStyle::Light(_)) {
-                    bar_style::played(style, bar_style::Bar { zoom, on_edge: true, ..bar_style::Bar::new(w, h, k, frac, time, accent, &st) })
+                    bar_style::played(style, bar_style::Bar { zoom, on_edge: true, ..bar_style::Bar::new(w, h, k, frac, time, accent, &st) }.dimmed(light_part))
                 } else {
                     None
                 };
@@ -2343,6 +2370,7 @@ impl PlayerView {
                         Some(played) => d.children(played.trail).when(alpha > 0., |d| d.child(div().absolute().inset_0().opacity(alpha).children(played.figure))),
                         None => d.child(div().h_full().w(relative(frac)).bg(plain)),
                     })
+                    .children(bar_touch::draw(spots, w, h, zoom, plain))
             })
     }
 
@@ -2401,8 +2429,10 @@ impl PlayerView {
         let (zoom, small) = if edge && bar_w > 0.0 { (bar_style::small(bar_w).max(0.8), bar_style::small(bar_w).max(0.6)) } else { (1.0, 1.0) };
         let figure_k = figure_k * small;
         let rest_h = bar_style::thickness(style, thick * 100., false).max(1.5);
+        let (spots, light_part) = self.touch_bar(bar_w, zoom, window, cx);
         let (base_h, frac) = {
-            let to = bar_style::thickness(style, thick * 100., active).max(1.5);
+            let held = if self.drag_seek.is_some() && st.progress_touch { 1.25 } else { 1.0 };
+            let to = bar_style::thickness(style, thick * 100., active).max(1.5) * held;
             let (h, x) = self.ease_bar(to, bar_w * frac, window, cx);
             (h, if bar_w > 0.0 { (x / bar_w).clamp(0.0, 1.0) } else { frac })
         };
@@ -2410,7 +2440,7 @@ impl PlayerView {
         let stands = if edge { bar_style::stands(style, st.progress_tinted, rest_h, figure_k) } else { 0.0 };
         let sb_spans = visible_sb_spans(&segments, duration, sb_show, &sb_actions);
         // the chosen look of the played part; the plain one is drawn below as before
-        let mut styled = bar_style::played(style, bar_style::Bar { zoom, on_edge: edge, ..bar_style::Bar::new(bar_w, base_h, figure_k, frac, time, accent, &st) });
+        let mut styled = bar_style::played(style, bar_style::Bar { zoom, on_edge: edge, ..bar_style::Bar::new(bar_w, base_h, figure_k, frac, time, accent, &st) }.dimmed(light_part));
         // some let the plain bar show through: it then starts where they end
         let bare = if styled.is_some() && bar_style::hollow(style, st.progress_tinted) { frac } else { 0.0 };
         let mut bar = div()
@@ -2478,6 +2508,8 @@ impl PlayerView {
                 .children(gaps.map(|a| div().absolute().top_0().h_full().left(relative(a)).ml(px(-2.)).w(px(2.)).bg(hsla(0., 0., 0., 0.55))))
                 .children(sb_spans.iter().map(|s| div().absolute().top_0().h_full().left(relative(s.start)).w(relative(s.end - s.start)).bg(sb_segment_bg(s.color))));
         }
+        let [_, _, head] = bar_style::plain_colors(style, &st, accent);
+        bar = bar.children(bar_touch::draw(spots, bar_w, base_h, zoom, head));
         // A-B repeat: shade the looped section and mark each point
         if duration > 0.0 {
             if let Some((a, b)) = pl.ab_loop() {
@@ -2528,7 +2560,7 @@ impl PlayerView {
             }
         }
         // how far the keyboard just seeked, over the place it went to
-        if let Some(KeyboardFeedback::Seek(by)) = pl.keyboard_feedback().filter(|_| hover.is_none() && duration > 0.0) {
+        if let Some(KeyboardFeedback::Seek(by)) = pl.keyboard_feedback().filter(|_| st.seek_bubble && hover.is_none() && duration > 0.0) {
             bar = bar.children(seek_bubble(by, pl.feedback_serial(), bar_w * frac, bar_w, base_h / 2. + bar_style::reach(style, figure_k).max(7.) + 7.));
         }
 
@@ -2959,6 +2991,12 @@ impl PlayerView {
                     }
                 }))
             })
+            .when(!ui.fullscreen && !ui.windowed && !self.pip && crate::ui::pages::watch::side_by_side(&ui) && !crate::ui::music::on(cx), |d| {
+                let small = st.compact_player && !st.theater_mode;
+                d.child(ctl_btn("c-compact", if small { "panel-right-close" } else { "panel-right-open" }).tooltip(move |window, cx| {
+                    component::tooltip::Tooltip::new(translate(if small { "Normal player size" } else { "Smaller player" })).build(window, cx)
+                }).on_click(|_, _, cx| crate::ui::app::toggle_compact_player(cx)))
+            })
             .when(!ui.fullscreen && !self.pip && !narrow, |d| {
                 d.child(ctl_btn("c-theater", "rectangle-horizontal").tooltip(control_tip(if st.theater_mode { "Default view" } else { "Theater mode" }, "t")).on_click(|_, _, cx| {
                     crate::ui::app::toggle_theater_mode(cx);
@@ -3057,6 +3095,7 @@ impl PlayerView {
     /// Ends a seek-bar, volume or speed drag: seeks to where the bar was let go, or saves the value.
     fn finish_drag(&mut self, cx: &mut Context<Self>) {
         if let Some(f) = self.drag_seek.take() {
+            self.touch.ring(f, Instant::now());
             self.player.update(cx, |p, _| {
                 let d = p.duration;
                 p.seek_interactive(f as f64 * d)

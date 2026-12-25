@@ -839,7 +839,8 @@ pub fn compact_row(v: &VideoItem, thumb_size: Size<Pixels>, active: bool, on_cli
     let extra = extra.into();
     let p = pal(cx);
     let (title, thumb) = branded(v, cx);
-    let thumb = if thumb == v.thumbnail {
+    // the small picture would look coarse on a large card
+    let thumb = if thumb == v.thumbnail && thumb_size.width < px(240.) {
         v.compact_thumbnail.clone().unwrap_or(thumb)
     } else {
         thumb
@@ -877,7 +878,7 @@ pub fn compact_row(v: &VideoItem, thumb_size: Size<Pixels>, active: bool, on_cli
                 .flex_1()
                 .min_w_0()
                 .gap_1()
-                .child(video_title(SharedString::from(format!("crt-{}", v.id)), title, 2).text_sm().font_weight(FontWeight::SEMIBOLD).text_color(p.text))
+                .child(video_title(SharedString::from(format!("crt-{}", v.id)), title, if thumb_size.height > px(130.) { 3 } else { 2 }).text_sm().font_weight(FontWeight::SEMIBOLD).text_color(p.text))
                 .child({
                     // the channel name opens the channel, like on youtube.com; the rest of the row opens the video
                     let cid = v.channel_id.clone();

@@ -12,7 +12,7 @@ use super::bar_scene::{self, Ahead, Scene};
 use crate::store;
 use gpui_kit::*;
 
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
@@ -63,7 +63,8 @@ pub(crate) fn current() -> BarStyle {
 /// What the setting of a meme starts with, before its name.
 const MEME: &str = "meme:";
 /// More files than this are hardly meant.
-const MEME_LIMIT: usize = 200;
+pub(crate) const MEME_LIMIT: usize = 200;
+pub(crate) const PICTURE_KINDS: [&str; 5] = ["gif", "webp", "png", "jpg", "jpeg"];
 
 pub(crate) struct Meme {
     pub name: String,
@@ -74,31 +75,70 @@ impl Meme {
     pub(crate) fn key(&self) -> String {
         format!("{MEME}{}", self.name)
     }
+
+    pub(crate) fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    pub(crate) fn file_name(&self) -> String {
+        self.path.file_name().unwrap_or_default().to_string_lossy().into_owned()
+    }
 }
 
 pub(crate) fn memes_dir() -> PathBuf {
     store::data_dir().join("memes")
 }
 
-/// The pictures in the memes folder, in the order of their file names. Read once, so
-/// a file added later shows after a restart.
-pub(crate) fn memes() -> &'static [Meme] {
-    static MEMES: OnceLock<Vec<Meme>> = OnceLock::new();
-    MEMES.get_or_init(|| read_memes(&memes_dir()))
+type Memes = &'static [&'static Meme];
+
+fn known_memes() -> &'static RwLock<Memes> {
+    static MEMES: OnceLock<RwLock<Memes>> = OnceLock::new();
+    MEMES.get_or_init(|| RwLock::new(keep(read_memes(&memes_dir()).into_iter().map(|m| &*Box::leak(Box::new(m))).collect())))
 }
 
-fn read_memes(dir: &std::path::Path) -> Vec<Meme> {
+/// The list lives as long as the app; there is a new one only when an import adds pictures.
+fn keep(memes: Vec<&'static Meme>) -> Memes {
+    Box::leak(memes.into_boxed_slice())
+}
+
+/// The pictures in the memes folder, in the order of their file names, then those added
+/// since: a `BarStyle::Meme` keeps its place. The folder is read at the start and after
+/// an import, so a file put there by hand shows after a restart.
+pub(crate) fn memes() -> Memes {
+    *known_memes().read()
+}
+
+/// Adds the pictures that came into the memes folder meanwhile. Slow: not on the UI thread.
+pub(crate) fn find_new_memes() {
+    let found = read_memes(&memes_dir());
+    let mut known = known_memes().write();
+    let mut all = known.to_vec();
+    for meme in found {
+        if all.len() < MEME_LIMIT && all.iter().all(|m| m.name != meme.name) {
+            all.push(Box::leak(Box::new(meme)));
+        }
+    }
+    if all.len() > known.len() {
+        *known = keep(all);
+    }
+}
+
+/// "01 Nyan Cat.gif" is Nyan Cat: the number only sorts.
+pub(crate) fn meme_name_of(file: &std::path::Path) -> String {
+    let stem = file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    let name = stem.trim_start_matches(|c: char| c.is_ascii_digit() || " .-_".contains(c)).trim();
+    if name.is_empty() { stem } else { name.to_string() }
+}
+
+pub(crate) fn read_memes(dir: &std::path::Path) -> Vec<Meme> {
     let mut files: Vec<PathBuf> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|f| f.path()).filter(|p| {
-        let kind = p.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
-        ["gif", "webp", "png", "jpg", "jpeg"].contains(&kind.as_str()) && p.is_file()
+        let kind = p.extension().and_then(|e| e.to_str()).unwrap_or_default();
+        PICTURE_KINDS.iter().any(|k| kind.eq_ignore_ascii_case(k)) && p.is_file()
     }).collect();
     files.sort();
     let mut memes: Vec<Meme> = Vec::new();
     for path in files {
-        // "01 Nyan Cat.gif": the number only sorts
-        let stem = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-        let name = stem.trim_start_matches(|c: char| c.is_ascii_digit() || " .-_".contains(c)).trim();
-        let name = if name.is_empty() { stem } else { name.to_string() };
+        let name = meme_name_of(&path);
         if memes.len() < MEME_LIMIT && memes.iter().all(|m| m.name != name) {
             memes.push(Meme { name, path });
         }
@@ -391,6 +431,13 @@ impl Bar {
             length: s.progress_light_length.clamp(40, 200) as f32 / 100.0,
         };
         Bar { w, h, frac, time, accent, k, tinted: s.progress_tinted, effects: s.progress_effects && s.animations, light, zoom: 1.0, on_edge: false }
+    }
+
+    /// With `part` of its light showing, as while it is dragged.
+    pub(crate) fn dimmed(mut self, part: f32) -> Self {
+        self.light.power *= part;
+        self.light.length *= part;
+        self
     }
 
     /// Where the played part ends, in px.
@@ -758,9 +805,9 @@ struct Pictures {
 
 static PICTURES: Mutex<Pictures> = Mutex::new(Pictures { list: Vec::new(), reading: false });
 /// Larger files are hardly meant as a small figure.
-const CUSTOM_LIMIT: u64 = 20 << 20;
+pub(crate) const CUSTOM_LIMIT: u64 = 20 << 20;
 
-fn custom_path() -> PathBuf {
+pub(crate) fn custom_path() -> PathBuf {
     store::data_dir().join("progress-picture")
 }
 

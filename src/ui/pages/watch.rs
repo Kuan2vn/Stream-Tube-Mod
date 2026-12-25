@@ -2221,7 +2221,7 @@ impl WatchPage {
             }
         } else if let Some(w) = self.info.ready().cloned() {
             // nothing queued: YouTube's suggestions, as autoplay would take them
-            list = list.child(self.render_related(&w, cx));
+            list = list.child(self.render_related(&w, None, cx));
         } else {
             list = list.child(spinner(cx));
         }
@@ -2262,15 +2262,18 @@ impl WatchPage {
             .into_any_element()
     }
 
-    fn render_related(&mut self, w: &WatchInfo, cx: &mut Context<Self>) -> AnyElement {
+    /// "Up next". Beside a smaller player its pictures take their part of the column
+    /// (`large_in`), as on youtube.com.
+    fn render_related(&mut self, w: &WatchInfo, large_in: Option<Pixels>, cx: &mut Context<Self>) -> AnyElement {
         let p = pal(cx);
         let s = store::settings_snapshot();
         if s.hide_related {
             return div().into_any_element();
         }
         let autoplay = s.autoplay_next;
-        let width = s.up_next_thumbnail_width;
-        let thumb_size = size(px(width as f32), px((width * 9 / 16) as f32));
+        let width = large_in.map_or(0., |w| (f32::from(w) * 0.56).round()).max(s.up_next_thumbnail_width as f32);
+        let thumb_size = size(px(width), px((width * 9. / 16.).round()));
+        let short_w = large_in.map_or(px(126.), |w| (w - px(16.)) / 3.);
         let mut col = div().flex().flex_col().gap_2().child(
             div()
                 .flex()
@@ -2374,7 +2377,7 @@ impl WatchPage {
                     .gap_2()
                     .py_2()
                     .child(div().flex().items_center().gap_2().child(icon("zap").text_color(p.accent)).child(div().font_weight(FontWeight::SEMIBOLD).child("Shorts")))
-                    .child(div().flex().gap_2().overflow_hidden().children(shorts.iter().take(3).map(|v| shorts_card(v, px(126.), cx)))),
+                    .child(div().flex().gap_2().overflow_hidden().children(shorts.iter().take(3).map(|v| shorts_card(v, short_w, cx)))),
             );
         }
         if self.related_more_loading {
@@ -2382,6 +2385,14 @@ impl WatchPage {
         }
         col.into_any_element()
     }
+}
+
+/// The width of "Up next" beside the video.
+const SIDE_COLUMN: f32 = 402.;
+
+/// Whether the window has room for "Up next" beside the video.
+pub(crate) fn side_by_side(ui: &UiState) -> bool {
+    ui.viewport.width - ui.side_tabs - px(48.) > px(1000.)
 }
 
 impl Render for WatchPage {
@@ -2478,7 +2489,7 @@ impl Render for WatchPage {
             return self.render_now_playing(cx);
         }
         let vp = ui.viewport;
-        let side_w = px(402.);
+        let mut side_w = px(SIDE_COLUMN);
         let chrome = crate::ui::app::chrome_height(ui.tab_bar_open);
         let mut page_w = vp.width - ui.side_tabs;
         // Theater mode keeps the live chat (as youtube.com does) or the playlist beside
@@ -2504,8 +2515,13 @@ impl Render for WatchPage {
         }
         let avail = page_w - px(48.);
         // next to a third column, two need room for the text's size too
-        let two_col = avail > if beside { (window.rem_size() * 62.5).max(px(1000.)) } else { px(1000.) };
+        let two_col = if beside { avail > (window.rem_size() * 62.5).max(px(1000.)) } else { side_by_side(&ui) };
         self.narrow = !two_col;
+        let compact = settings.compact_player && !theater && two_col;
+        if compact {
+            // about the share it has on youtube.com, and room for the text's size
+            side_w = (page_w * 0.29).max(window.rem_size() * 25.).min(page_w * 0.4).max(side_w);
+        }
         // the main column grows with the window, as long as the player still fits
         // below the top bar with the start of the title showing (#230)
         let max_primary = ((vp.height - chrome - px(120.)) * (16. / 9.)).max(px(1280.));
@@ -2532,7 +2548,7 @@ impl Render for WatchPage {
         let chapters_panel = self.render_chapters_panel(cx);
         let queue_panel = if queue_aside { None } else { self.render_queue_panel(window, cx) };
         let chat_panel = if chat_aside { None } else { self.render_chat((two_col && !theater).then_some(player_h), window, cx) };
-        let related = info.as_ref().map(|w| self.render_related(w, cx));
+        let related = info.as_ref().map(|w| self.render_related(w, compact.then_some(side_w), cx));
         let secondary = div()
             .flex()
             .flex_col()

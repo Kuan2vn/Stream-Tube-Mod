@@ -1,5 +1,6 @@
 use crate::api::services::SB_CATEGORIES;
 use crate::i18n::{AppLanguage, t, tf};
+use crate::player::bar_pack;
 use crate::player::bar_style::{self, BarStyle};
 use crate::store::{self, Settings};
 use crate::ui::widgets::*;
@@ -648,6 +649,43 @@ fn choose_bar_picture(cx: &mut App) {
     .detach();
 }
 
+/// Adds progress bars from .zip packs or single pictures.
+fn import_bars(cx: &mut App) {
+    let rx = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: true, prompt: Some(t("Import").into()) });
+    cx.spawn(async move |cx| {
+        let Ok(Ok(Some(paths))) = rx.await else { return };
+        let done = blocking(move || bar_pack::import(&paths)).await;
+        let _ = cx.update(|cx| {
+            match done {
+                Ok(done) if done.had > 0 => toast(cx, tf!("Progress bars added: {0}. Already here: {1}", done.added, done.had)),
+                Ok(done) => toast(cx, tf!("Progress bars added: {0}", done.added)),
+                Err(e) => toast(cx, tf!("Import failed: {0}", e)),
+            }
+            cx.refresh_windows();
+        });
+    })
+    .detach();
+}
+
+/// Saves every picture of the progress bars and their settings as one .zip.
+fn export_bars(cx: &mut App) {
+    let dir = dirs::document_dir().unwrap_or_else(std::env::temp_dir);
+    let rx = cx.prompt_for_new_path(&dir, Some("streamtube-progress-bars.zip"));
+    cx.spawn(async move |cx| {
+        let Ok(Ok(Some(mut path))) = rx.await else { return };
+        if path.extension().is_none() {
+            path.set_extension("zip");
+        }
+        let to = path.clone();
+        let done = blocking(move || bar_pack::export(&to)).await;
+        let _ = cx.update(|cx| match done {
+            Ok(_) => toast(cx, tf!("Exported to {0}", path.display())),
+            Err(e) => toast(cx, tf!("Export failed: {0}", e)),
+        });
+    })
+    .detach();
+}
+
 /// Inline segmented control, for settings with a few (3 or fewer) options.
 fn segmented<T: PartialEq + Clone + 'static>(id: &'static str, options: &[(T, &str)], cur: T, set: fn(&mut Settings, T), cx: &App) -> Div {
     let p = pal(cx);
@@ -768,7 +806,10 @@ impl SettingsPage {
             }
         };
         let mut tiles = div().flex().flex_wrap().gap_2();
-        let memes = bar_style::memes().iter().enumerate().map(|(i, m)| (m.key(), BarStyle::Meme(i as u16), m.name.clone()));
+        // those added by an import are at the end of the list until the next start
+        let mut memes: Vec<_> = bar_style::memes().iter().enumerate().collect();
+        memes.sort_by_key(|(_, m)| m.path());
+        let memes = memes.into_iter().map(|(i, m)| (m.key(), BarStyle::Meme(i as u16), m.name.clone()));
         let own = |&(key, style, name): &(&str, BarStyle, &str)| (key.to_string(), style, t(name).to_string());
         // the user's own picture comes last
         let (custom, drawn) = bar_style::STYLES.split_last().unwrap();
@@ -839,6 +880,8 @@ impl SettingsPage {
                     let _ = std::fs::create_dir_all(&dir);
                     cx.open_with_system(&dir);
                 }))
+                .child(pill("bar-import", Some("upload"), "Import…", cx).tooltip(|window, cx| component::tooltip::Tooltip::new(t("A .zip of progress bars, or pictures")).build(window, cx)).on_click(|_, _, cx| import_bars(cx)))
+                .child(pill("bar-export", Some("download"), "Export…", cx).tooltip(|window, cx| component::tooltip::Tooltip::new(t("All pictures and the bar's settings in one .zip")).build(window, cx)).on_click(|_, _, cx| export_bars(cx)))
                 .when(current == BarStyle::Custom, |d| {
                     d.child(pill("bar-picture", Some("image-plus"), "Choose another picture…", cx).on_click(|_, _, cx| choose_bar_picture(cx)))
                 }),
@@ -1688,8 +1731,10 @@ impl SettingsPage {
                 .child(row("Figure size", "The meme or the round handle", self.bar_size_slider("bar-figure", BarSize::Figure, cx), cx))
                 .child(row("Colours of the meme", "The played part takes the figure's colours instead of the app's", switch("bar-tinted", s.progress_tinted, |s, v| s.progress_tinted = v, cx), cx))
                 .child(row("Progress bar effects", "The light, the moving scenes, and what flies off the meme", switch("bar-effects", s.progress_effects, |s, v| s.progress_effects = v, cx), cx))
-                .child(stacked_row("Progress bar style", "Point at one to see it move. GIFs you put in the memes folder show up here after a restart", self.bar_styles(cx), cx))
+                .child(row("Lights when clicking and seeking", "A click sends light both ways, a spot follows the pointer, dragging draws the light in, a new video starts with a sweep", switch("bar-touch", s.progress_touch, |s, v| s.progress_touch = v, cx), cx))
+                .child(stacked_row("Progress bar style", "Point at one to see it move. Import adds a .zip of bars, or GIFs of your own", self.bar_styles(cx), cx))
                 .child(row("Seek bar preview thumbnails", "", switch("sbprev", s.show_storyboard, |s, v| s.show_storyboard = v, cx), cx))
+                .child(row("Seconds over the bar when seeking", "“+10” or “−10” over the handle after an arrow key", switch("seek-bubble", s.seek_bubble, |s, v| s.seek_bubble = v, cx), cx))
                 .child(row("Most replayed graph", "Heat line above the seek bar", switch("heat", s.show_heatmap, |s, v| s.show_heatmap = v, cx), cx))
                 .child(row("Jump ahead", "Button to skip to the most replayed part", switch("jump", s.jump_ahead, |s, v| s.jump_ahead = v, cx), cx))
                 .child(row("Arrow key seek step", "", self.choice("step", &[(5.0f64, "5s"), (10.0, "10s"), (15.0, "15s"), (30.0, "30s")], s.seek_step, |s, v| s.seek_step = v, cx), cx))))
@@ -1708,6 +1753,7 @@ impl SettingsPage {
                 .child(row("Scroll over video to change volume", "", switch("video-wheel-volume", s.video_wheel_volume, |s, v| s.video_wheel_volume = v, cx), cx))))
             .child(Self::group("Layout", cx, |c, cx| c
                 .child(row("Theater mode", "Use the wider player layout when opening a video", switch("theater-mode", s.theater_mode, |s, v| s.theater_mode = v, cx), cx))
+                .child(row("Smaller player", "The video takes less of the page and Up next gets larger pictures, as on youtube.com. Not in theater mode", switch("compact-player", s.compact_player, |s, v| s.compact_player = v, cx), cx))
                 .child(row(
                     "Full-height theater mode",
                     "Fit the video in the space below the top bar and tabs.",
