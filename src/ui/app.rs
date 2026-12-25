@@ -455,14 +455,16 @@ pub fn go_back_keep_playing(window: &mut Window, cx: &mut App) {
     }
 }
 
+/// In and out of fullscreen. Out of either kind: with the video filling the window
+/// the button reads "Exit full screen", so it must not go on to the real one.
 pub fn toggle_fullscreen(window: &mut Window, cx: &mut App) {
-    window.toggle_fullscreen();
     let ui = cx.global_mut::<UiState>();
     if ui.windowed {
-        // windowed fullscreen -> real fullscreen, the layout stays the same
         ui.windowed = false;
+        ui.fullscreen = false;
     } else {
         ui.fullscreen = !ui.fullscreen;
+        window.toggle_fullscreen();
     }
     cx.refresh_windows();
 }
@@ -492,12 +494,7 @@ pub fn toggle_windowed_fullscreen(window: &mut Window, cx: &mut App) {
 
 /// Leaves either kind of fullscreen.
 pub fn exit_fullscreen(window: &mut Window, cx: &mut App) {
-    let ui = cx.global_mut::<UiState>();
-    if ui.windowed {
-        ui.windowed = false;
-        ui.fullscreen = false;
-        cx.refresh_windows();
-    } else if ui.fullscreen {
+    if cx.global::<UiState>().fullscreen {
         toggle_fullscreen(window, cx);
     }
 }
@@ -1338,7 +1335,7 @@ mod shots {
     }
 
     /// Saves what the window shows (it may be off screen or covered).
-    fn save(window: &Window, name: &str) {
+    pub(super) fn save(window: &Window, name: &str) {
         #[link(name = "user32")]
         unsafe extern "system" {
             fn PrintWindow(hwnd: isize, dc: isize, flags: u32) -> i32;
@@ -1399,7 +1396,7 @@ mod shots {
             let wait = async |ms: u64, cx: &mut AsyncApp| cx.background_executor().timer(Duration::from_millis(ms)).await;
             let shot = |name: &str, cx: &mut AsyncApp| { let _ = window.update(cx, |_, w, _| save(w, name)); };
             let hwnd = window.update(cx, |_, win, cx| { crate::ui::apply_theme(Some(win), cx); hwnd(win) })?;
-            resize(hwnd, w as i32, 900);
+            resize(hwnd, w as i32, std::env::var("SHOTS_H").ok().and_then(|v| v.parse().ok()).unwrap_or(900));
             wait(5000, cx).await;
             shot("1-home", cx);
             if one_tab { return Ok(()); }
@@ -1456,7 +1453,7 @@ mod shots {
             let shot = |name: &str, cx: &mut AsyncApp| { let _ = window.update(cx, |_, w, _| save(w, name)); };
             let set = |f: fn(&mut store::Settings), cx: &mut AsyncApp| cx.update(|cx| { store::update_settings(f); cx.refresh_windows(); });
             let hwnd = window.update(cx, |_, win, cx| { crate::ui::apply_theme(Some(win), cx); hwnd(win) })?;
-            resize(hwnd, w as i32, 900);
+            resize(hwnd, w as i32, std::env::var("SHOTS_H").ok().and_then(|v| v.parse().ok()).unwrap_or(900));
             for r in [Route::Search("lofi".into()), Route::Watch { id: "aqz-KE-bpKQ".into(), playlist: None, start: Some(60.) }, Route::Downloads, Route::History, Route::Settings] {
                 window.update(cx, |_, w, cx| app.update(cx, |app, cx| app.new_tab(r, true, w, cx)))?;
                 wait(500, cx).await;
@@ -1649,6 +1646,14 @@ mod shots {
             if std::env::var_os("COST_IDLE_ONLY").is_some() { return Ok(()); }
             go(Route::Watch { id: "aqz-KE-bpKQ".into(), playlist: None, start: Some(60.) }, cx);
             wait(9000, cx).await;
+            // a few styles only: "light,meme:Sonic"
+            if let Ok(keys) = std::env::var("COST_KEYS") {
+                for key in keys.split(',') {
+                    cx.update(|_| store::update_settings(|s| s.progress_style = key.into()));
+                    measure(&format!("controls on, {key}"), 1, cx).await;
+                }
+                return Ok(());
+            }
             for (motion, name) in [(false, "without"), (true, "with")] {
                 cx.update(|cx| cx.set_reduce_motion(!motion));
                 measure(&format!("{name}: video alone"), 0, cx).await;
@@ -1680,7 +1685,7 @@ mod shots {
             let wait = async |ms: u64, cx: &mut AsyncApp| cx.background_executor().timer(Duration::from_millis(ms)).await;
             let shot = |name: &str, cx: &mut AsyncApp| { let _ = window.update(cx, |_, w, _| save(w, name)); };
             let hwnd = window.update(cx, |_, win, cx| { crate::ui::apply_theme(Some(win), cx); hwnd(win) })?;
-            resize(hwnd, w as i32, 900);
+            resize(hwnd, w as i32, std::env::var("SHOTS_H").ok().and_then(|v| v.parse().ok()).unwrap_or(900));
             if part != "bars" {
                 window.update(cx, |_, w, cx| app.update(cx, |app, cx| app.go(Route::Settings, w, cx)))?;
                 wait(1500, cx).await;
@@ -1695,6 +1700,11 @@ mod shots {
                     wait(200, cx).await;
                     shot(&format!("set-{}{search}", name.split(' ').next().unwrap()), cx);
                 }
+                // the colours of the glowing bars, with the user's own open
+                cx.update(|_| store::update_settings(|s| { s.progress_style = "light".into(); s.progress_light = "own".into(); }));
+                window.update(cx, |_, w, cx| page.update(cx, |p, cx| p.show_section("Player", "", w, cx)))?;
+                wait(1200, cx).await;
+                shot("set-light", cx);
                 // the figure's size, dragged to the far end
                 cx.update(|_| store::update_settings(|s| s.progress_style = "meme:Crying Cat".into()));
                 window.update(cx, |_, w, cx| page.update(cx, |p, cx| p.show_section("Player", "", w, cx)))?;
@@ -1742,6 +1752,20 @@ mod shots {
                 }
                 window.update(cx, |_, w, cx| app.update(cx, |app, cx| app.go(Route::Watch { id: "aqz-KE-bpKQ".into(), playlist: None, start: Some(240.) }, w, cx)))?;
                 wait(8000, cx).await;
+                if part == "lights" {
+                    // every glowing bar in a few of the colours
+                    for style in ["light", "flow", "neon", "wave", "fire"] {
+                        for mix in ["accent", "aurora", "sunset", "ice", "own"] {
+                            cx.update(|cx| {
+                                store::update_settings(|s| { s.progress_style = style.into(); s.progress_light = mix.into(); s.progress_light_own = [0x39FF14, 0x00E5FF, 0xFF00AA]; });
+                                crate::player::controller::player(cx).update(cx, |p, cx| p.show_keyboard_feedback(crate::player::controller::KeyboardFeedback::Seek(0.), cx));
+                            });
+                            wait(800, cx).await;
+                            shot(&format!("light-{style}-{mix}"), cx);
+                        }
+                    }
+                    return Ok(());
+                }
                 let memes = crate::player::bar_style::memes().iter().map(|m| m.key());
                 for (i, key) in crate::player::bar_style::STYLES.iter().map(|s| s.0.to_string()).chain(memes).enumerate() {
                     if key == "custom" {
@@ -2070,6 +2094,69 @@ mod watch_page_live {
             anyhow::ensure!(comments_after == comments, "folded comments kept loading ({comments} -> {comments_after})");
             anyhow::ensure!(related_after > related, "scrolling down did not load more of Up Next ({related} -> {related_after})");
             Ok(())
+        });
+    }
+
+    /// Theater mode keeps the live chat or the playlist beside the video, down to the
+    /// window's bottom; and leaving a video that fills the window doesn't go fullscreen.
+    #[::core::prelude::v1::test]
+    #[ignore = "starts a native window and opens a public YouTube live stream"]
+    fn theater_columns_and_leaving_the_full_window() {
+        let id = std::env::var("STREAMTUBE_TEST_LIVE").unwrap_or_else(|_| "jfKfPfyJRdk".into());
+        let list = std::env::var("STREAMTUBE_TEST_LIST").unwrap_or_else(|_| "PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI".into());
+        run_app(size(px(1600.), px(900.)), |s| {
+            s.theater_mode = true;
+            s.theater_playlist_aside = true;
+            s.ui_scale = 1.25;
+            s.app_language = serde_json::from_str("\"vi\"").unwrap();
+        }, async move |window, app, cx| {
+            let wait = async |ms: u64, cx: &mut AsyncApp| cx.background_executor().timer(Duration::from_millis(ms)).await;
+            let shot = |name: &str, cx: &mut AsyncApp| if std::env::var_os("SHOTS_DIR").is_some() { let _ = window.update(cx, |_, w, _| super::shots::save(w, name)); };
+            let slot = |cx: &mut AsyncApp| cx.update(|cx| cx.global::<crate::ui::slot::PlayerSlot>().0.get());
+            let state = |cx: &mut AsyncApp| -> anyhow::Result<(bool, bool, bool)> { window.update(cx, |_, w, cx| { let ui = cx.global::<UiState>(); (ui.fullscreen, ui.windowed, w.is_fullscreen()) }) };
+            // the video alone takes the whole width
+            window.update(cx, |_, w, cx| app.update(cx, |app, cx| app.go(Route::Watch { id: "aqz-KE-bpKQ".into(), playlist: None, start: None }, w, cx)))?;
+            wait(5000, cx).await;
+            let alone = slot(cx).ok_or_else(|| anyhow::anyhow!("no player"))?;
+            shot("theater-video", cx);
+            anyhow::ensure!(alone.size.width > px(1400.), "alone: {alone:?}");
+            for leave in ["button", "escape", "'"] {
+                window.update(cx, |_, w, cx| toggle_windowed_fullscreen(w, cx))?;
+                wait(500, cx).await;
+                anyhow::ensure!(state(cx)? == (true, true, false), "fills the window: {:?}", state(cx)?);
+                window.update(cx, |_, w, cx| match leave { "button" => toggle_fullscreen(w, cx), "escape" => exit_fullscreen(w, cx), _ => toggle_windowed_fullscreen(w, cx) })?;
+                wait(900, cx).await;
+                anyhow::ensure!(state(cx)? == (false, false, false), "left with {leave}: {:?}", state(cx)?);
+            }
+            // a playlist, beside the video and below it
+            window.update(cx, |_, w, cx| app.update(cx, |app, cx| app.go(Route::Watch { id: "dQw4w9WgXcQ".into(), playlist: Some(list), start: None }, w, cx)))?;
+            for _ in 0..100 { if cx.update(|cx| player(cx).read(cx).queue.len()) > 1 { break; } wait(150, cx).await; }
+            wait(1500, cx).await;
+            shot("theater-list", cx);
+            let beside = slot(cx).unwrap();
+            let column = alone.size.width - beside.size.width;
+            anyhow::ensure!(column >= px(400.) && column <= alone.size.width * 0.29, "beside: {beside:?}");
+            cx.update(|cx| { store::update_settings(|s| s.theater_playlist_aside = false); cx.refresh_windows(); });
+            wait(500, cx).await;
+            anyhow::ensure!(slot(cx).unwrap().size.width == alone.size.width, "below: {:?}", slot(cx));
+            shot("theater-list-below", cx);
+            // a live stream's chat
+            window.update(cx, |_, w, cx| app.update(cx, |app, cx| app.go(Route::Watch { id: id.clone(), playlist: None, start: None }, w, cx)))?;
+            for _ in 0..200 {
+                wait(150, cx).await;
+                let layout = cx.update(|cx| app.read(cx).page.clone().downcast::<crate::ui::pages::watch::WatchPage>().ok()?.read(cx).chat_layout());
+                let Some((list, max, n, _)) = layout else { continue };
+                if n < 20 || list.size.height <= px(0.) { continue }
+                wait(1200, cx).await;
+                shot("theater-chat", cx);
+                let (video, view) = (slot(cx).unwrap(), window.update(cx, |_, w, _| w.viewport_size())?);
+                println!("THEATER video {video:?}, chat {list:?}, window {view:?}");
+                anyhow::ensure!(list.left() >= video.right() && list.right() <= view.width, "the chat is not beside the video");
+                anyhow::ensure!(list.bottom() < view.height && list.bottom() > view.height - px(110.), "the chat does not reach the bottom");
+                anyhow::ensure!(max.y > px(0.), "the chat does not scroll");
+                return Ok(());
+            }
+            anyhow::bail!("the live chat did not load")
         });
     }
 

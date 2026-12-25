@@ -278,7 +278,7 @@ pub(crate) fn parse_tile(t: &Value) -> Option<VideoItem> {
                 .pointer("/text/accessibility/accessibilityData/label")
                 .and_then(Value::as_str)
                 .filter(|l| l.trim_start().starts_with(|c: char| c.is_ascii_digit()))
-                .map(str::to_string)
+                .map(short_magnitude)
                 .unwrap_or(tx);
             if channel_id.is_none() {
                 channel_id = find(r, "browseEndpoint").and_then(|b| b.get("browseId")).and_then(Value::as_str).map(str::to_string);
@@ -460,6 +460,17 @@ fn parse_shorts_lockup(r: &Value) -> Option<VideoItem> {
 
 /// View and viewer counts in the languages YouTube answers in, besides
 /// English ("61 Mn görüntüleme", "1,2 B izleyici", "3 M de vues").
+/// "142 nghìn lượt xem" as youtube.com shows it: "142 N lượt xem". Labels for screen
+/// readers, which are read for their words ("views"), spell the size of a number out.
+fn short_magnitude(label: &str) -> String {
+    const WORDS: [(&str, &str); 6] = [(" nghìn ", " N "), (" triệu ", " Tr "), (" tỷ ", " T "), (" thousand ", "K "), (" million ", "M "), (" billion ", "B ")];
+    match WORDS.iter().find_map(|(long, short)| label.split_once(long).map(|(n, rest)| (n, short, rest))) {
+        // only right after a number
+        Some((n, short, rest)) if n.ends_with(|c: char| c.is_ascii_digit()) => format!("{n}{short}{rest}"),
+        _ => label.to_string(),
+    }
+}
+
 fn is_count_text(low: &str) -> bool {
     const WORDS: [&str; 20] = [
         "görüntüleme", "izleyici", "izlen", "bekleniyor", "vue", "aufruf", "visualiz", "vista", "weergave", "spectat", "zuschau",
@@ -535,6 +546,7 @@ fn parse_lockup(l: &Value) -> Option<Item> {
             {
                 let mut label = opt_text(count.get("accessibilityLabel")).unwrap_or(count_text);
                 one_line(&mut label);
+                let label = short_magnitude(&label);
                 views = Some(label);
                 published = Some(date_text);
                 continue;
@@ -2118,6 +2130,29 @@ mod tests {
             "contentId": id, "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
             "metadata": { "lockupMetadataViewModel": { "title": { "content": title } } }
         }})
+    }
+
+    #[test]
+    fn view_counts_are_as_short_as_on_the_web() {
+        for (label, short) in [
+            ("142 nghìn lượt xem", "142 N lượt xem"),
+            ("1,2 triệu lượt xem", "1,2 Tr lượt xem"),
+            ("5,1 nghìn người đang xem", "5,1 N người đang xem"),
+            ("2 tỷ lượt xem", "2 T lượt xem"),
+            ("1.2 million views", "1.2M views"),
+            ("830 lượt xem", "830 lượt xem"),
+            ("One of a million things", "One of a million things"),
+        ] {
+            assert_eq!(super::short_magnitude(label), short);
+        }
+        let mut card = lockup("video", "Title");
+        card["lockupViewModel"]["metadata"]["lockupMetadataViewModel"]["metadata"] = json!({
+            "contentMetadataViewModel": { "metadataRows": [{ "metadataParts": [
+                { "text": { "content": "142 N lượt xem" }, "accessibilityLabel": "142 nghìn lượt xem" },
+                { "text": { "content": "2 ngày trước" } }
+            ] }] }
+        });
+        assert_eq!(collect_items(&card).items[0].as_video().unwrap().views_text.as_deref(), Some("142 N lượt xem"));
     }
 
     #[test]

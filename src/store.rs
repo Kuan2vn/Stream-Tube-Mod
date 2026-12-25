@@ -67,6 +67,8 @@ pub struct Settings {
     // Player
     pub theater_mode: bool,
     pub theater_full_height: bool,
+    /// the playlist beside the video in theater mode, not below it
+    pub theater_playlist_aside: bool,
     pub pip_always_on_top: bool,
     /// open picture-in-picture when the main window loses focus while a video plays,
     /// and close it again when the window gets it back (like Chrome)
@@ -196,6 +198,13 @@ pub struct Settings {
     /// the played part takes the meme's colours, not the accent
     pub progress_tinted: bool,
     pub progress_effects: bool,
+    /// colours of the glowing bars: "accent", one of `bar_style::MIXES`, or "own" for the
+    /// three below (from the handle back)
+    pub progress_light: String,
+    pub progress_light_own: [u32; 3],
+    /// how bright and how long their light is, in percent
+    pub progress_light_power: u32,
+    pub progress_light_length: u32,
     // SponsorBlock account (private ID, used for voting)
     pub sb_user_id: String,
     // Premium-style features
@@ -337,6 +346,7 @@ impl Default for Settings {
             proxy: String::new(),
             theater_mode: false,
             theater_full_height: false,
+            theater_playlist_aside: true,
             pip_always_on_top: false,
             auto_pip: false,
             scroll_mini_player: true,
@@ -453,6 +463,10 @@ impl Default for Settings {
             progress_figure: 100,
             progress_tinted: true,
             progress_effects: true,
+            progress_light: "accent".into(),
+            progress_light_own: [0x22D3EE, 0x7A5CFF, 0xFF5EDB],
+            progress_light_power: 100,
+            progress_light_length: 100,
             sb_user_id: String::new(),
             show_heatmap: true,
             jump_ahead: true,

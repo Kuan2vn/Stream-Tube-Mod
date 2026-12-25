@@ -65,7 +65,9 @@ pub struct SettingsPage {
     cap_drag: Option<u32>,
     /// a size slider of the progress bar being dragged, and its value
     size_drag: Option<(BarSize, u32)>,
-    size_bounds: [std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>; 4],
+    size_bounds: [std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>; 8],
+    /// which of the user's own light colours the colour sliders change
+    light_slot: usize,
     /// the pointer is on the progress bar's preview, which moves meanwhile
     preview_hover: bool,
     /// the progress bar style under the pointer, which moves
@@ -170,6 +172,7 @@ impl SettingsPage {
             cap_drag: None,
             size_drag: None,
             size_bounds: Default::default(),
+            light_slot: 0,
             preview_hover: false,
             bar_hover: None,
             cap_bounds: std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
@@ -393,6 +396,11 @@ enum BarSize {
     Figure,
     TopBar,
     VideoGap,
+    LightPower,
+    LightLength,
+    /// of one of the user's own light colours
+    Hue,
+    Shade,
 }
 
 impl BarSize {
@@ -402,25 +410,61 @@ impl BarSize {
             BarSize::Figure => (60, 200),
             BarSize::TopBar => (80, 140),
             BarSize::VideoGap => (0, 200),
+            BarSize::LightPower => (30, 200),
+            BarSize::LightLength => (40, 200),
+            BarSize::Hue => (0, 355),
+            BarSize::Shade => (0, 100),
         }
     }
 
-    fn of(self, s: &Settings) -> u32 {
+    fn of(self, s: &Settings, slot: usize) -> u32 {
         let (low, high) = self.range();
         match self {
             BarSize::Thickness => s.progress_thickness,
             BarSize::Figure => s.progress_figure,
             BarSize::TopBar => s.top_bar_size,
             BarSize::VideoGap => s.video_gap,
+            BarSize::LightPower => s.progress_light_power,
+            BarSize::LightLength => s.progress_light_length,
+            BarSize::Hue => (rgb_to(s.progress_light_own[slot]).h * 360.0).round() as u32,
+            BarSize::Shade => ((rgb_to(s.progress_light_own[slot]).l - SHADES.0) / (SHADES.1 - SHADES.0) * 100.0).round().max(0.0) as u32,
         }
         .clamp(low, high)
     }
 
-    /// The value at `frac` of the slider, in steps of 10.
+    fn set(self, s: &mut Settings, slot: usize, value: u32) {
+        match self {
+            BarSize::Thickness => s.progress_thickness = value,
+            BarSize::Figure => s.progress_figure = value,
+            BarSize::TopBar => s.top_bar_size = value,
+            BarSize::VideoGap => s.video_gap = value,
+            BarSize::LightPower => s.progress_light_power = value,
+            BarSize::LightLength => s.progress_light_length = value,
+            BarSize::Hue => s.progress_light_own[slot] = light_color(value, BarSize::Shade.of(s, slot)),
+            BarSize::Shade => s.progress_light_own[slot] = light_color(BarSize::Hue.of(s, slot), value),
+        }
+    }
+
+    /// Whether it picks a colour, which has no normal size.
+    fn is_color(self) -> bool {
+        matches!(self, BarSize::Hue | BarSize::Shade)
+    }
+
+    /// The value at `frac` of the slider, in steps of 10 (finer for colours).
     fn at(self, frac: f32) -> u32 {
         let (low, high) = self.range();
-        ((low as f32 + frac.clamp(0.0, 1.0) * (high - low) as f32) / 10.0).round() as u32 * 10
+        let step = if self.is_color() { 5 } else { 10 };
+        ((low as f32 + frac.clamp(0.0, 1.0) * (high - low) as f32) / step as f32).round() as u32 * step
     }
+}
+
+/// The darkest and the lightest of the user's own light colours.
+const SHADES: (f32, f32) = (0.35, 0.95);
+
+/// A strong colour of this hue (degrees) and shade (0 dark, 100 nearly white).
+fn light_color(hue: u32, shade: u32) -> u32 {
+    let c = Rgba::from(hsla(hue as f32 / 360.0, 0.95, SHADES.0 + (SHADES.1 - SHADES.0) * shade.min(100) as f32 / 100.0, 1.0));
+    [c.r, c.g, c.b].into_iter().fold(0, |all, v| all << 8 | (v.clamp(0.0, 1.0) * 255.0).round() as u32)
 }
 
 fn rgb_to(c: u32) -> Hsla {
@@ -641,6 +685,11 @@ fn segmented<T: PartialEq + Clone + 'static>(id: &'static str, options: &[(T, &s
     d
 }
 
+/// The bar under a preview, without the part up to `from`.
+fn bar_track(place: Div, w: f32, h: f32, from: f32) -> Div {
+    place.w(px(w)).h(px(h)).child(div().absolute().top_0().right_0().h_full().w(relative(1.0 - from)).bg(hsla(0., 0., 1., 0.25)))
+}
+
 fn accent_swatches(cur: u32, cx: &App) -> Div {
     let p = pal(cx);
     let mut d = div().flex().flex_none().items_center().gap_2();
@@ -703,10 +752,12 @@ impl SettingsPage {
         let p = pal(cx);
         let current = bar_style::current();
         let accent = p.accent;
-        let (tinted, effects) = { let s = store::settings_snapshot(); (s.progress_tinted, s.progress_effects && s.animations) };
+        let s = store::settings_snapshot();
+        let tinted = s.progress_tinted;
+        let make = bar_style::Bar::new(W, 4.0, 1.0, 0.0, 0.0, accent, &s);
         let bar_at = move |style: BarStyle, time: f64, frac: f32| {
-            let bar = bar_style::Bar { w: W, h: 4.0, frac, time, accent, k: 1.0, tinted, effects };
-            let track = div().absolute().left(px(14.)).top(px(30.)).w(px(W)).h(px(4.)).bg(hsla(0., 0., 1., 0.25));
+            let bar = bar_style::Bar { frac, time, ..make };
+            let track = bar_track(div().absolute().left(px(14.)).top(px(30.)), W, 4.0, if bar_style::hollow(style, tinted) { frac } else { 0.0 });
             match bar_style::played(style, bar) {
                 Some(played) => track.children(played.trail).children(played.figure),
                 None => track
@@ -802,21 +853,96 @@ impl SettingsPage {
         self.select(id, label, 200., items, set, cx)
     }
 
+    /// The colours of the glowing bars, and three of the user's own.
+    fn light_colors(&self, cx: &mut Context<Self>) -> Div {
+        let p = pal(cx);
+        let s = store::settings_snapshot();
+        let accent = p.accent;
+        let own = s.progress_light_own.map(rgb_to);
+        let mixes = std::iter::once(("accent", "App colour", [accent; 3]))
+            .chain(bar_style::MIXES.iter().map(|(key, name, colors)| (*key, *name, colors.map(rgb_to))))
+            .chain(std::iter::once(("own", "Your own", own)));
+        let current = if bar_style::chosen_mix(&s).is_some() { s.progress_light.clone() } else { "accent".into() };
+        let half = |a: Hsla, b: Hsla| div().flex_1().h_full().bg(linear_gradient(90., linear_color_stop(a, 0.), linear_color_stop(b, 1.)));
+        let mut row = div().flex().flex_wrap().gap_2();
+        for (key, name, [head, mid, tail]) in mixes {
+            let active = key == current;
+            row = row.child(
+                div()
+                    .id(SharedString::from(format!("light-{key}")))
+                    .w(px(92.))
+                    .p(px(6.))
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .rounded_lg()
+                    .border_2()
+                    .border_color(if active { p.accent } else { p.border })
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(p.hover))
+                    .child(div().h(px(12.)).w_full().flex().rounded_full().overflow_hidden().child(half(tail, mid)).child(half(mid, head)))
+                    .child(div().text_xs().text_center().truncate().text_color(p.text).when(active, |d| d.font_weight(FontWeight::SEMIBOLD)).child(t(name)))
+                    .on_click(move |_, window, cx| {
+                        store::update_settings(|s| s.progress_light = key.into());
+                        after_change("progress-light", window, cx);
+                    }),
+            );
+        }
+        let mut all = div().flex().flex_col().gap_3().child(row);
+        if current == "own" {
+            let slots = [(0, "At the handle"), (1, "In the middle"), (2, "At the start")].map(|(i, name)| {
+                let active = i == self.light_slot;
+                // the one being dragged shows its new colour
+                let color = if active { rgb_to(light_color(self.bar_size(BarSize::Hue), self.bar_size(BarSize::Shade))) } else { own[i] };
+                div()
+                    .id(("light-slot", i))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .pl(px(6.))
+                    .pr_3()
+                    .py(px(5.))
+                    .rounded_full()
+                    .border_2()
+                    .border_color(if active { p.accent } else { p.border })
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(p.hover))
+                    .child(div().size(px(18.)).rounded_full().bg(color))
+                    .child(div().text_sm().text_color(p.text).child(t(name)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.light_slot = i;
+                        cx.notify();
+                    }))
+            });
+            let label = |name: &'static str| div().w(px(72.)).flex_none().text_sm().text_color(p.text2).child(t(name));
+            all = all
+                .child(div().flex().flex_wrap().gap_2().children(slots))
+                .child(div().flex().items_center().child(label("Colour")).child(self.bar_size_slider("light-hue", BarSize::Hue, cx)))
+                .child(div().flex().items_center().child(label("Lightness")).child(self.bar_size_slider("light-shade", BarSize::Shade, cx)));
+        }
+        all
+    }
+
     fn bar_size(&self, which: BarSize) -> u32 {
-        self.size_drag.filter(|d| d.0 == which).map_or_else(|| which.of(&store::settings_snapshot()), |d| d.1)
+        self.size_drag.filter(|d| d.0 == which).map_or_else(|| which.of(&store::settings_snapshot(), self.light_slot), |d| d.1)
     }
 
     /// The chosen bar as large as in the player. It moves while the pointer is on it.
     fn bar_preview(&self, cx: &mut Context<Self>) -> AnyElement {
         const W: f32 = 380.0;
-        let s = store::settings_snapshot();
+        let mut s = Settings::clone(&store::settings_snapshot());
+        // what is being dragged shows at once
+        if let Some((which, value)) = self.size_drag {
+            which.set(&mut s, self.light_slot, value);
+        }
         let accent = pal(cx).accent;
         let style = bar_style::current();
         let (h, k) = (bar_style::thickness(style, self.bar_size(BarSize::Thickness) as f32), self.bar_size(BarSize::Figure) as f32 / 100.0);
-        let (tinted, effects) = (s.progress_tinted, s.progress_effects && s.animations);
+        let hollow = bar_style::hollow(style, s.progress_tinted);
+        let make = bar_style::Bar::new(W, h, k, 0.0, 0.0, accent, &s);
         let draw = move |time: f64, frac: f32| {
-            let track = div().absolute().left(px(20.)).bottom(px(26. - h / 2.)).w(px(W)).h(px(h)).bg(hsla(0., 0., 1., 0.25));
-            match bar_style::played(style, bar_style::Bar { w: W, h, frac, time, accent, k, tinted, effects }) {
+            let track = bar_track(div().absolute().left(px(20.)).bottom(px(26. - h / 2.)), W, h, if hollow { frac } else { 0.0 });
+            match bar_style::played(style, bar_style::Bar { frac, time, ..make }) {
                 Some(played) => track.children(played.trail).children(played.figure),
                 None => {
                     let r = 6.5 * k.max(h / 10.0);
@@ -853,14 +979,20 @@ impl SettingsPage {
             let w = f32::from(b.size.width);
             which.at(if w > 0.0 { f32::from(x - b.origin.x) / w } else { 0.0 })
         };
-        let track = div()
-            .relative()
-            .w_full()
-            .h(px(4.))
-            .rounded_full()
-            .bg(p.hover)
-            .child(div().h_full().rounded_full().w(relative(frac)).bg(p.accent))
-            .child(div().absolute().top(px(-5.)).left(relative(frac)).ml(px(-7.)).size(px(14.)).rounded_full().bg(p.accent));
+        let track = div().relative().w_full().h(px(4.)).rounded_full();
+        let track = if which.is_color() {
+            // the colours themselves, and the chosen one in the knob
+            let (hue, shade) = (self.bar_size(BarSize::Hue), self.bar_size(BarSize::Shade));
+            let at = |f: f32| -> Hsla { rgb_to(if which == BarSize::Hue { light_color((f * 360.0) as u32, 40) } else { light_color(hue, (f * 100.0) as u32) }) };
+            let strip = div().absolute().top(px(-3.)).left_0().w_full().h(px(10.)).rounded_full().overflow_hidden().flex()
+                .children((0..12).map(|i| div().flex_1().h_full().bg(linear_gradient(90., linear_color_stop(at(i as f32 / 12.0), 0.), linear_color_stop(at((i + 1) as f32 / 12.0), 1.)))));
+            track.child(strip).child(div().absolute().top(px(-7.)).left(relative(frac)).ml(px(-9.)).size(px(18.)).rounded_full().border_2().border_color(white()).shadow_md().bg(rgb_to(light_color(hue, shade))))
+        } else {
+            track
+                .bg(p.hover)
+                .child(div().h_full().rounded_full().w(relative(frac)).bg(p.accent))
+                .child(div().absolute().top(px(-5.)).left(relative(frac)).ml(px(-7.)).size(px(14.)).rounded_full().bg(p.accent))
+        };
         div()
             .flex()
             .flex_none()
@@ -879,7 +1011,7 @@ impl SettingsPage {
                         MouseButton::Left,
                         cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                             // a double click goes back to the normal size
-                            this.size_drag = Some((which, if ev.click_count == 2 { 100 } else { at(this, ev.position.x) }));
+                            this.size_drag = Some((which, if ev.click_count == 2 && !which.is_color() { 100 } else { at(this, ev.position.x) }));
                             cx.notify();
                         }),
                     )
@@ -900,18 +1032,14 @@ impl SettingsPage {
                     .on_mouse_up(MouseButton::Left, cx.listener(|this, _: &MouseUpEvent, window, cx| this.finish_size_drag(window, cx)))
                     .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _: &MouseUpEvent, window, cx| this.finish_size_drag(window, cx))),
             )
-            .child(div().flex_none().w_12().text_right().text_sm().text_color(p.text2).child(format!("{value}%")))
+            .when(!which.is_color(), |d| d.child(div().flex_none().w_12().text_right().text_sm().text_color(p.text2).child(format!("{value}%"))))
             .into_any_element()
     }
 
     fn finish_size_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((which, value)) = self.size_drag.take() {
-            store::update_settings(|s| match which {
-                BarSize::Thickness => s.progress_thickness = value,
-                BarSize::Figure => s.progress_figure = value,
-                BarSize::TopBar => s.top_bar_size = value,
-                BarSize::VideoGap => s.video_gap = value,
-            });
+            let slot = self.light_slot;
+            store::update_settings(|s| which.set(s, slot, value));
             after_change("progress-size", window, cx);
             cx.notify();
         }
@@ -1544,13 +1672,19 @@ impl SettingsPage {
     /// What is on the player and how it is used.
     fn player(&self, cx: &mut Context<Self>) -> Div {
         let s = store::settings_snapshot();
+        let shines = matches!(bar_style::current(), BarStyle::Light(_));
         sections()
             .child(Self::group("Progress bar", cx, |c, cx| c
                 .child(stacked_row("Preview", "Real size. Point at it to see it move", self.bar_preview(cx), cx))
+                .when(shines, |c| c
+                    .child(stacked_row("Colours of the light", "For the glowing bars: light trail, flowing colours, neon, wave and fire", self.light_colors(cx), cx))
+                    .child(row("Brightness of the light", "Double-click for the normal size", self.bar_size_slider("light-power", BarSize::LightPower, cx), cx))
+                    .when(bar_style::current() == BarStyle::Light(bar_style::Shine::Trail), |c| c
+                        .child(row("Length of the light", "How far it reaches back from the handle", self.bar_size_slider("light-length", BarSize::LightLength, cx), cx))))
                 .child(row("Bar thickness", "Double-click for the normal size", self.bar_size_slider("bar-thickness", BarSize::Thickness, cx), cx))
                 .child(row("Figure size", "The meme or the round handle", self.bar_size_slider("bar-figure", BarSize::Figure, cx), cx))
                 .child(row("Colours of the meme", "The played part takes the figure's colours instead of the app's", switch("bar-tinted", s.progress_tinted, |s, v| s.progress_tinted = v, cx), cx))
-                .child(row("Progress bar effects", "Glow, shine, and notes, drops or stars that fly off the meme", switch("bar-effects", s.progress_effects, |s, v| s.progress_effects = v, cx), cx))
+                .child(row("Progress bar effects", "The light, the moving scenes, and what flies off the meme", switch("bar-effects", s.progress_effects, |s, v| s.progress_effects = v, cx), cx))
                 .child(stacked_row("Progress bar style", "Point at one to see it move. GIFs you put in the memes folder show up here after a restart", self.bar_styles(cx), cx))
                 .child(row("Seek bar preview thumbnails", "", switch("sbprev", s.show_storyboard, |s, v| s.show_storyboard = v, cx), cx))
                 .child(row("Most replayed graph", "Heat line above the seek bar", switch("heat", s.show_heatmap, |s, v| s.show_heatmap = v, cx), cx))
@@ -1575,6 +1709,12 @@ impl SettingsPage {
                     "Full-height theater mode",
                     "Fit the video in the space below the top bar and tabs.",
                     switch("theater-full-height", s.theater_full_height, |s, v| s.theater_full_height = v, cx),
+                    cx,
+                ))
+                .child(row(
+                    "Playlist beside the video in theater mode",
+                    "It fills the right side, like the live chat. Otherwise it is below the video",
+                    switch("theater-aside", s.theater_playlist_aside, |s, v| s.theater_playlist_aside = v, cx),
                     cx,
                 ))
                 .child(row("Ambient mode", "Soft glow of the video's colors around the player", switch("amb", s.ambient_mode, |s, v| s.ambient_mode = v, cx), cx))

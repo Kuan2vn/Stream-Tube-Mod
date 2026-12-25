@@ -2332,7 +2332,9 @@ impl PlayerView {
         let base_h = (bar_style::thickness(style, thick * 100.) - if active { 0. } else { 2. * thick.min(1.) }).max(1.);
         let sb_spans = visible_sb_spans(&segments, duration, sb_show, &sb_actions);
         // the chosen look of the played part; the plain one is drawn below as before
-        let mut styled = bar_style::played(style, bar_style::Bar { w: bar_w, h: base_h, frac, time, accent, k: figure_k, tinted: st.progress_tinted, effects: st.progress_effects && st.animations });
+        let mut styled = bar_style::played(style, bar_style::Bar::new(bar_w, base_h, figure_k, frac, time, accent, &st));
+        // some let the plain bar show through: it then starts where they end
+        let bare = if styled.is_some() && bar_style::hollow(style, st.progress_tinted) { frac } else { 0.0 };
         let mut bar = div()
             .id("seekbar")
             .relative()
@@ -2349,10 +2351,10 @@ impl PlayerView {
                 .relative()
                 .size_full()
                 .overflow_hidden()
-                .bg(hsla(0., 0., 1., 0.25))
+                .child(div().absolute().top_0().right_0().h_full().w(relative(1.0 - local(bare))).bg(hsla(0., 0., 1., 0.25)))
                 .children(cache.iter().filter_map(|&(start, end)| {
                     if duration <= 0.0 { return None }
-                    let left = local((start / duration) as f32);
+                    let left = local(((start / duration) as f32).max(bare));
                     let right = local((end / duration) as f32);
                     (right > left).then(|| div().absolute().top_0().left(relative(left)).h_full().w(relative(right - left)).bg(hsla(0., 0., 1., 0.4)))
                 }))

@@ -88,6 +88,8 @@ pub struct WatchPage {
     queue_scroll_pending: bool,
     chat: Option<LiveChat>,
     fullscreen_chat: bool,
+    /// drawing the column beside the page (theater mode), where a panel takes all the height
+    aside: bool,
     /// repaints the chapters panel when playback moves into another chapter
     chapters_ticker: Option<Task<()>>,
     chapters_shown: Option<usize>,
@@ -296,6 +298,7 @@ impl WatchPage {
             queue_scroll_pending: false,
             chat: None,
             fullscreen_chat: false,
+            aside: false,
             chapters_ticker: None,
             chapters_shown: None,
             _sub: sub,
@@ -457,8 +460,9 @@ impl WatchPage {
             .py_2()
             .border_b_1()
             .border_color(p.border)
-            .child(div().flex_1().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(translate("Live chat")))
-            .child(chip("chat-top", translate("Top"), chat.top, cx).on_click(cx.listener(|this, _, _, cx| {
+            // a long title gives way, so the buttons stay in the panel
+            .child(div().flex_1().min_w_0().truncate().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(translate("Live chat")))
+            .child(chip("chat-top", translate("Top"), chat.top, cx).flex_none().px_2p5().py_1().text_sm().on_click(cx.listener(|this, _, _, cx| {
                 if let Some(c) = &mut this.chat {
                     if !c.top {
                         c.top = true;
@@ -466,7 +470,7 @@ impl WatchPage {
                     }
                 }
             })))
-            .child(chip("chat-all", translate("All"), !chat.top, cx).on_click(cx.listener(|this, _, _, cx| {
+            .child(chip("chat-all", translate("All"), !chat.top, cx).flex_none().px_2p5().py_1().text_sm().on_click(cx.listener(|this, _, _, cx| {
                 if let Some(c) = &mut this.chat {
                     if c.top {
                         c.top = false;
@@ -486,7 +490,7 @@ impl WatchPage {
         let mut panel = div()
             .flex()
             .flex_col()
-            .mb_4()
+            .when(!self.aside, |d| d.mb_4())
             .rounded_xl()
             .border_1()
             .border_color(p.border)
@@ -1903,7 +1907,15 @@ impl WatchPage {
             .and_then(|w| w.playlist.as_ref().map(|p| p.title.clone()))
             .or(self.local_playlist.as_ref().map(|l| l.1.clone()))
             .unwrap_or_else(|| translate("Queue").into());
-        let mut list = div().id("queue-list").flex().flex_col().max_h(px(400.)).overflow_y_scroll().track_scroll(&self.queue_scroll);
+        let tall = self.aside;
+        let mut list = div()
+            .id("queue-list")
+            .flex()
+            .flex_col()
+            .when(!tall, |d| d.max_h(px(400.)))
+            .when(tall, |d| d.flex_1().min_h_0().py_1())
+            .overflow_y_scroll()
+            .track_scroll(&self.queue_scroll);
         // Wait for the first layout pass before calling scroll_to_top_of_item;
         // GPUI only records overflow and bounds during prepaint, so an earlier
         // call is consumed without scrolling.
@@ -1962,7 +1974,7 @@ impl WatchPage {
                     .gap_1()
                     .px_2()
                     .child(div().w_5().text_xs().text_color(p.text2).text_center().child(if pos == Some(i) { "▶".to_string() } else { (i + 1).to_string() }))
-                    .child(compact_row_with(
+                    .child(div().flex_1().min_w_0().child(compact_row_with(
                         v,
                         pos == Some(i),
                         Some(Arc::new(move |_, cx: &mut App| {
@@ -1976,7 +1988,7 @@ impl WatchPage {
                         })),
                         extra,
                         cx,
-                    )),
+                    ))),
             );
         }
         let plc2 = pl.clone();
@@ -1992,7 +2004,8 @@ impl WatchPage {
                 .border_1()
                 .border_color(p.border)
                 .overflow_hidden()
-                .mb_4()
+                .when(!tall, |d| d.mb_4())
+                .when(tall, |d| d.flex_1().min_h_0())
                 .child(
                     div()
                         .flex()
@@ -2017,6 +2030,17 @@ impl WatchPage {
                             div()
                                 .flex()
                                 .flex_none()
+                                .when(tall || store::settings_snapshot().theater_mode && !self.narrow, |d| {
+                                    d.child(
+                                        icon_button("q-aside", "panel-right", cx)
+                                            .when(tall, |b| b.text_color(p.accent))
+                                            .tooltip(move |window, cx| Tooltip::new(translate(if tall { "Move below the video" } else { "Show beside the video" })).build(window, cx))
+                                            .on_click(|_, _, cx| {
+                                                store::update_settings(|s| s.theater_playlist_aside = !s.theater_playlist_aside);
+                                                cx.refresh_windows();
+                                            }),
+                                    )
+                                })
                                 .child(
                                     icon_button("q-loop", "repeat", cx)
                                         .when(loop_queue, |b| b.text_color(p.accent))
@@ -2053,7 +2077,7 @@ impl WatchPage {
                                 })),
                         ),
                 )
-                .child(nested_scroll("queue-wrap", list))
+                .child(nested_scroll("queue-wrap", list).when(tall, |d| d.flex().flex_col().flex_1().min_h_0()))
                 .into_any_element(),
         )
     }
@@ -2454,14 +2478,36 @@ impl Render for WatchPage {
             return self.render_now_playing(cx);
         }
         let vp = ui.viewport;
-        let page_w = vp.width - ui.side_tabs;
-        let avail = page_w - px(48.);
         let side_w = px(402.);
-        let two_col = avail > px(1000.);
+        let chrome = crate::ui::app::chrome_height(ui.tab_bar_open);
+        let mut page_w = vp.width - ui.side_tabs;
+        // Theater mode keeps the live chat (as youtube.com does) or the playlist beside
+        // the page, over its whole height, and the video takes the rest.
+        let room = theater && page_w > px(1048.);
+        let chat_aside = room && self.chat.as_ref().is_some_and(|c| !c.hidden) && self.info.ready().is_some_and(|w| w.live_chat.is_some());
+        let queue_aside = room && settings.theater_playlist_aside && player(cx).read(cx).queue.len() > 1;
+        self.aside = chat_aside || queue_aside;
+        // wider with a larger interface, as long as the video keeps most of the room
+        let aside_w = (window.rem_size() * 25.125).min(page_w * 0.28).max(side_w);
+        let aside = self.aside.then(|| {
+            let gap = px(12.);
+            let height = vp.height - chrome - gap * 2.;
+            // both share the column
+            let chat = if chat_aside { self.render_chat(Some(if queue_aside { (height - gap) * 0.6 } else { height }), window, cx) } else { None };
+            let queue = if queue_aside { self.render_queue_panel(window, cx) } else { None };
+            div().id("theater-aside").w(aside_w).h_full().flex_none().flex().flex_col().gap(gap).p(gap).bg(p.bg).children(chat).children(queue).into_any_element()
+        });
+        // what stays below the video looks as usual
+        let beside = std::mem::take(&mut self.aside);
+        if beside {
+            page_w -= aside_w;
+        }
+        let avail = page_w - px(48.);
+        // next to a third column, two need room for the text's size too
+        let two_col = avail > if beside { (window.rem_size() * 62.5).max(px(1000.)) } else { px(1000.) };
         self.narrow = !two_col;
         // the main column grows with the window, as long as the player still fits
         // below the top bar with the start of the title showing (#230)
-        let chrome = crate::ui::app::chrome_height(ui.tab_bar_open);
         let max_primary = ((vp.height - chrome - px(120.)) * (16. / 9.)).max(px(1280.));
         let primary_w = if two_col { (avail - side_w - px(24.)).min(max_primary) } else { avail };
         let full_height = theater && settings.theater_full_height;
@@ -2484,8 +2530,8 @@ impl Render for WatchPage {
             _ => spinner(cx).into_any_element(),
         };
         let chapters_panel = self.render_chapters_panel(cx);
-        let queue_panel = self.render_queue_panel(window, cx);
-        let chat_panel = self.render_chat((two_col && !theater).then_some(player_h), window, cx);
+        let queue_panel = if queue_aside { None } else { self.render_queue_panel(window, cx) };
+        let chat_panel = if chat_aside { None } else { self.render_chat((two_col && !theater).then_some(player_h), window, cx) };
         let related = info.as_ref().map(|w| self.render_related(w, cx));
         let secondary = div()
             .flex()
@@ -2520,7 +2566,7 @@ impl Render for WatchPage {
             .child(crate::ui::slot::player_slot(cx));
 
         let body = if theater {
-            return page_scroll("watch-scroll", &self.scroll)
+            let page = page_scroll("watch-scroll", &self.scroll)
                 .flex_col()
                 .child(player_box)
                 .child(
@@ -2533,8 +2579,11 @@ impl Render for WatchPage {
                         .when(!two_col, |d| d.flex_col())
                         .child(div().w(primary_w).flex_none().child(primary_info))
                         .child(div().pt_3().child(secondary)),
-                )
-                .into_any_element();
+                );
+            return match aside {
+                Some(aside) => div().size_full().flex().child(div().relative().flex_1().min_w_0().h_full().child(page)).child(aside).into_any_element(),
+                None => page.into_any_element(),
+            };
         } else {
             div()
                 .flex()

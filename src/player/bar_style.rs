@@ -1,11 +1,14 @@
-//! Looks of the seek bar's played part: the plain one, and a few with a figure in
-//! place of the round handle: drawings of this app's own (`assets/bar`), a picture the
+//! Looks of the seek bar's played part: the plain one, glowing ones (`bar_light`,
+//! `bar_scene`), and a few with a figure in place of the round handle: drawings of this app's own (`assets/bar`), a picture the
 //! user picks, or the memes in the `memes` folder of the data directory. None of
 //! those come with the app: the pictures belong to their makers.
 //!
 //! What moves takes its step from the video's own clock. The player is drawn again
 //! for every video frame anyway, so an animated bar costs no extra redraw, and it
 //! stands still with the video.
+use super::bar_light;
+pub(crate) use super::bar_scene::Shine;
+use super::bar_scene::{self, Ahead, Scene};
 use crate::store;
 use gpui_kit::*;
 
@@ -16,6 +19,7 @@ use std::sync::{Arc, OnceLock};
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum BarStyle {
     Classic,
+    Light(Shine),
     Rainbow,
     Rocket,
     Duck,
@@ -29,6 +33,11 @@ pub(crate) enum BarStyle {
 /// Setting value, style and name, in the order the settings show them.
 pub(crate) const STYLES: &[(&str, BarStyle, &str)] = &[
     ("classic", BarStyle::Classic, "Classic"),
+    ("light", BarStyle::Light(Shine::Trail), "Light trail"),
+    ("flow", BarStyle::Light(Shine::Flow), "Flowing colours"),
+    ("neon", BarStyle::Light(Shine::Neon), "Neon tube"),
+    ("wave", BarStyle::Light(Shine::Wave), "Wave"),
+    ("fire", BarStyle::Light(Shine::Fire), "Fire"),
     ("rainbow", BarStyle::Rainbow, "Rainbow"),
     ("rocket", BarStyle::Rocket, "Rocket"),
     ("duck", BarStyle::Duck, "Rubber duck"),
@@ -136,6 +145,61 @@ pub(crate) struct Bar {
     pub tinted: bool,
     /// glow, shine and the small things that fly off the figure
     pub effects: bool,
+    pub light: Light,
+}
+
+/// How the glowing bars shine.
+#[derive(Clone, Copy)]
+pub(crate) struct Light {
+    /// from the handle to the start of the bar, None for the accent
+    pub colors: Option<[u32; 3]>,
+    /// how bright and how long the light is, 1 for normal
+    pub power: f32,
+    pub length: f32,
+}
+
+/// Colours for the glowing bars: setting value, name, and the colours from the handle back.
+pub(crate) const MIXES: &[(&str, &str, [u32; 3])] = &[
+    ("sunset", "Sunset", [0xFFD166, 0xFF9147, 0xFF4E6A]),
+    ("aurora", "Aurora", [0x22D3EE, 0x7A5CFF, 0xFF5EDB]),
+    ("sea", "Sea", [0x2DD4BF, 0x38A3FF, 0x6D7BFF]),
+    ("candy", "Candy", [0xFF7EB6, 0xFFB3D1, 0xA78BFA]),
+    ("violet", "Violet", [0xE879F9, 0xA855F7, 0x6366F1]),
+    ("forest", "Young leaves", [0xFDE047, 0xA3E635, 0x34D399]),
+    ("ember", "Embers", [0xFFD9A0, 0xFF8A1F, 0xFF3B2F]),
+    ("gold", "Gold", [0xFFF0B3, 0xFFC533, 0xD98A00]),
+    ("ice", "Ice", [0xE0F7FF, 0x7DD3FC, 0x38BDF8]),
+    ("rainbow", "Rainbow", [0xFF5E5B, 0x4ADE80, 0x5B8CFF]),
+];
+
+/// The colours chosen in the settings, None for the accent.
+pub(crate) fn chosen_mix(s: &store::Settings) -> Option<[u32; 3]> {
+    if s.progress_light == "own" {
+        return Some(s.progress_light_own);
+    }
+    MIXES.iter().find(|m| m.0 == s.progress_light).map(|m| m.2)
+}
+
+fn to_rgb(c: Hsla) -> u32 {
+    let c = Rgba::from(c);
+    [c.r, c.g, c.b].into_iter().fold(0u32, |all, v| all << 8 | (v.clamp(0.0, 1.0) * 255.0).round() as u32)
+}
+
+/// The colours a glowing bar takes, from the handle back.
+fn light_colors(shine: Shine, chosen: Option<[u32; 3]>, accent: Hsla) -> [u32; 3] {
+    match (shine, chosen) {
+        // real fire, unless it was given colours: then hot at the tips and dark at the root
+        (Shine::Fire, None) => [0xFFE680, 0xFF751A, 0xBF1703],
+        (Shine::Fire, Some([a, b, c])) => {
+            let a = Hsla::from(rgb(a));
+            let c = Hsla::from(rgb(c));
+            [to_rgb(Hsla { l: a.l + (1.0 - a.l) * 0.55, ..a }), b, to_rgb(Hsla { l: c.l * 0.7, ..c })]
+        }
+        (_, Some(colors)) => colors,
+        // its neighbours on the colour wheel
+        (Shine::Flow | Shine::Wave, None) => [0.0, -38.0, 42.0].map(|by| to_rgb(Hsla { h: (accent.h + by / 360.0).rem_euclid(1.0), ..accent })),
+        (_, None) => [to_rgb(accent); 3],
+    }
 }
 
 // ---- colours and effects of the pictures ------------------------------------
@@ -149,7 +213,9 @@ enum Fx {
     Drops(u32),
     Bubbles(u32),
     Puffs,
-    Speed,
+    /// what the meme says, a few words at a time
+    Words(&'static [&'static str]),
+    Nothing,
 }
 
 const NOTES: Fx = Fx::Sign("\u{266A}", &[0xFFFFFF, 0xFF8AC4, 0x8AD8FF, 0xFFE07A]);
@@ -157,39 +223,66 @@ const STARS: Fx = Fx::Sign("\u{2726}", &[0xFFFFFF, 0xFFE07A]);
 const HEARTS: Fx = Fx::Sign("\u{2665}", &[0xFF4F87, 0xFF9EC4]);
 const MARKS: Fx = Fx::Sign("?", &[0xFFFFFF, 0xC9BBFF]);
 
-/// Bars that go with well-known memes: a part of the name (the first that fits
-/// counts), the colours the played part runs through, and what flies.
-const THEMES: &[(&str, [u32; 2], Fx)] = &[
-    ("pop cat", [0xFFB3C9, 0xFF3D73], Fx::Bubbles(0xFFB3C9)),
-    ("oiia", [0x39FF88, 0xB14CFF], NOTES),
-    ("happy", [0xFFC247, 0xFF4F9A], Fx::Confetti),
-    ("banana cat", [0xFFF07A, 0xF5B400], Fx::Drops(0x6EC8FF)),
-    ("huh", [0xD5CBFF, 0x7A66E8], MARKS),
-    ("bongo", [0xFFFFFF, 0xFF8FBE], NOTES),
-    ("kitten", [0xFFD6A6, 0xFF7750], NOTES),
-    ("loading", [0xE4E8EE, 0x7F8DA3], Fx::Sign("\u{2022}", &[0xFFFFFF, 0xB8C2D0])),
-    ("crying", [0xA8DEFF, 0x2A78E4], Fx::Drops(0x8FD3FF)),
-    ("dancing doge", [0xFFDF85, 0xEC7F31], NOTES),
-    ("doge", [0xFFE9A3, 0xD79A2B], STARS),
-    ("cheems", [0xFFD894, 0xB4682A], STARS),
-    ("toothless", [0x5566FF, 0x17E5C0], NOTES),
-    ("banana", [0xFFF47A, 0xFFAE00], Fx::Confetti),
-    ("pedro", [0xFF5FA2, 0x6E55FF], NOTES),
-    ("coffin", [0xF8DC7C, 0x96602B], NOTES),
-    ("rick", [0xFF6FB5, 0x52A8FF], HEARTS),
-    ("chill", [0x9BE3D2, 0x37907F], Fx::Puffs),
-    ("tung", [0xF0A35E, 0x8A4518], STARS),
-    ("hamster", [0xC6CFDB, 0x5A7FB0], Fx::Drops(0x8FD3FF)),
-    ("monkey", [0xE8623A, 0x35A78C], Fx::Drops(0xBFE8FF)),
-    ("dat boi", [0x9CFF6B, 0x179A3C], Fx::Puffs),
-    ("sonic", [0x4FC3FF, 0x1238E0], Fx::Speed),
-    ("among", [0xFF6B5E, 0xB3101F], STARS),
-    ("shrek", [0xCBE85A, 0x5A8D18], Fx::Bubbles(0xB6D94C)),
+/// What a meme brings to its bar.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Theme {
+    /// from the start of the bar to the figure
+    colors: [u32; 2],
+    scene: Scene,
+    ahead: Ahead,
+    fx: Fx,
+}
+
+const fn theme_of(a: u32, b: u32, scene: Scene, ahead: Ahead, fx: Fx) -> Theme {
+    Theme { colors: [a, b], scene, ahead, fx }
+}
+
+/// Bars that go with well-known memes, by a part of the name (the first that fits counts).
+const THEMES: &[(&str, Theme)] = &[
+    ("nyan", theme_of(0xFF9BFF, 0xFF3399, Scene::Ribbon, Ahead::Stars, Fx::Nothing)),
+    ("pop cat", theme_of(0xFFB3C9, 0xFF3D73, Scene::Beads, Ahead::Pellets(0xFFB3C9), Fx::Bubbles(0xFFB3C9))),
+    ("oiia", theme_of(0x39FF88, 0xB14CFF, Scene::Helix, Ahead::Nothing, NOTES)),
+    ("happy", theme_of(0xFFC247, 0xFF4F9A, Scene::Dance, Ahead::Nothing, Fx::Confetti)),
+    ("banana cat", theme_of(0xFFF07A, 0xF5B400, Scene::Banana, Ahead::Treats("\u{1F34C}"), Fx::Drops(0x6EC8FF))),
+    ("huh", theme_of(0xD5CBFF, 0x7A66E8, Scene::Voice, Ahead::Nothing, MARKS)),
+    ("bongo", theme_of(0xFFFFFF, 0xFF8FBE, Scene::Piano, Ahead::Nothing, NOTES)),
+    ("kitten", theme_of(0xFFD6A6, 0xFF7750, Scene::Paws, Ahead::Nothing, HEARTS)),
+    ("loading", theme_of(0xE4E8EE, 0x6F7F98, Scene::Stripes, Ahead::Nothing, Fx::Nothing)),
+    ("crying", theme_of(0xA8DEFF, 0x2A78E4, Scene::Flood, Ahead::Nothing, Fx::Drops(0x8FD3FF))),
+    ("dancing doge", theme_of(0xFFDF85, 0xEC7F31, Scene::Tiles, Ahead::Nothing, NOTES)),
+    ("doge", theme_of(0xD79A2B, 0xFFD45C, Scene::Light(Shine::Trail), Ahead::Coins, Fx::Words(&["wow", "much video", "very progress", "such seek", "so smooth"]))),
+    ("cheems", theme_of(0xFFE08A, 0xFFB01F, Scene::Cheese, Ahead::Treats("\u{1F354}"), Fx::Words(&["cheemsburbger", "mmmburger", "bomk"]))),
+    ("toothless", theme_of(0x5566FF, 0x17E5C0, Scene::Bolts, Ahead::Nothing, NOTES)),
+    ("banana", theme_of(0xC98A3A, 0x8E2DE2, Scene::Jelly, Ahead::Treats("\u{1F95C}"), Fx::Confetti)),
+    ("pedro", theme_of(0xFF5FA2, 0x6E55FF, Scene::Hoops, Ahead::Nothing, NOTES)),
+    ("coffin", theme_of(0x96602B, 0xF8DC7C, Scene::Beat, Ahead::Nothing, NOTES)),
+    ("rick", theme_of(0xFF4FB0, 0x35C6FF, Scene::Rails, Ahead::Nothing, HEARTS)),
+    ("chill", theme_of(0x9BE3D2, 0x37907F, Scene::Swell, Ahead::Nothing, Fx::Puffs)),
+    ("tung", theme_of(0xD08A4E, 0x8A4518, Scene::Log, Ahead::Nothing, Fx::Words(&["TUNG", "TUNG", "TUNG", "SAHUR!"]))),
+    ("hamster", theme_of(0xC6CFDB, 0x5A7FB0, Scene::Strings, Ahead::Treats("\u{1F33B}"), Fx::Drops(0x8FD3FF))),
+    ("monkey", theme_of(0xE8623A, 0x35A78C, Scene::Eyes, Ahead::Nothing, Fx::Drops(0xBFE8FF))),
+    ("dat boi", theme_of(0x9CFF6B, 0x179A3C, Scene::Road, Ahead::Nothing, Fx::Words(&["here come dat boi", "o waddup!"]))),
+    ("sonic", theme_of(0x4FC3FF, 0x1238E0, Scene::Hill, Ahead::Rings, Fx::Nothing)),
+    ("among", theme_of(0x8CFF9A, 0x2FC94F, Scene::Tasks, Ahead::Nothing, Fx::Words(&["sus", "red is sus", "?!"]))),
+    ("shrek", theme_of(0xCBE85A, 0x5A8D18, Scene::Slime, Ahead::Treats("\u{1F9C5}"), Fx::Bubbles(0xB6D94C))),
 ];
 
-fn theme(name: &str) -> Option<([u32; 2], Fx)> {
+fn theme(name: &str) -> Option<Theme> {
     let name = name.to_lowercase();
-    THEMES.iter().find(|(part, ..)| name.contains(part)).map(|(_, colors, fx)| (*colors, *fx))
+    THEMES.iter().find(|(part, _)| name.contains(part)).map(|(_, theme)| *theme)
+}
+
+fn meme_name(style: BarStyle) -> &'static str {
+    if let BarStyle::Meme(i) = style { memes()[i as usize].name.as_str() } else { "" }
+}
+
+/// Whether the plain bar would show through the played part, which then goes without it.
+pub(crate) fn hollow(style: BarStyle, tinted: bool) -> bool {
+    match style {
+        BarStyle::Light(shine) => Scene::Light(shine).hollow(),
+        BarStyle::Meme(_) => tinted && theme(meme_name(style)).is_some_and(|t| t.scene.hollow()),
+        _ => false,
+    }
 }
 
 /// Two shades of the colour a picture shows most (its pixels are BGRA), for memes
@@ -229,6 +322,21 @@ pub(crate) struct Played {
 }
 
 impl Bar {
+    /// A bar `w` by `h` px as the settings `s` want it, with a figure of size `k`.
+    pub(crate) fn new(w: f32, h: f32, k: f32, frac: f32, time: f64, accent: Hsla, s: &store::Settings) -> Self {
+        let light = Light {
+            colors: chosen_mix(s),
+            power: s.progress_light_power.clamp(30, 200) as f32 / 100.0,
+            length: s.progress_light_length.clamp(40, 200) as f32 / 100.0,
+        };
+        Bar { w, h, frac, time, accent, k, tinted: s.progress_tinted, effects: s.progress_effects && s.animations, light }
+    }
+
+    /// Where the played part ends, in px.
+    pub(crate) fn x(&self) -> f32 {
+        self.w * self.frac.clamp(0.0, 1.0)
+    }
+
     fn step(&self, per_second: f64) -> usize {
         (self.time * per_second).rem_euclid(2.0) as usize
     }
@@ -272,14 +380,16 @@ impl Bar {
     /// What flies off a figure `w` by `h` px whose centre is `lift` px above the bar at `x`.
     fn flying(&self, fx: Fx, x: f32, w: f32, h: f32, lift: f32) -> Vec<AnyElement> {
         const N: usize = 6;
+        if let Fx::Words(words) = fx {
+            return self.saying(words, x, w, h, lift);
+        }
         let k = self.k;
         let middle = self.h / 2.0 - lift;
         let mut all = Vec::new();
         for i in 0..N {
             // each on its own course, evenly spread in time
             let own = (i as f32 * 0.618).fract();
-            let pace = if fx == Fx::Speed { 1.6 } else { 0.5 };
-            let age = (self.time * pace + i as f64 / N as f64).rem_euclid(1.0) as f32;
+            let age = (self.time * 0.5 + i as f64 / N as f64).rem_euclid(1.0) as f32;
             let alpha = (1.0 - age) * (age * 8.0).min(1.0);
             let back = x - w * 0.35 - (6.0 + age * 46.0 + own * 14.0) * k;
             let rise = middle - h * 0.1 - (age * 20.0 + own * 10.0) * k;
@@ -311,15 +421,52 @@ impl Bar {
                     let size = (4.0 + age * 7.0) * k;
                     (back, dot(back, self.h / 2.0 - (own * 6.0 + age * 5.0) * k, size, size).rounded_full().bg(hsla(0., 0., 1., alpha * 0.5)))
                 }
-                Fx::Speed => {
-                    let y = middle + (i as f32 / (N - 1) as f32 - 0.5) * h * 0.7;
-                    let color = Hsla::from(rgb([0xFFFFFF, 0x8FD8FF][i % 2])).opacity(alpha * 0.9);
-                    (back - 8.0 * k, dot(back, y, 20.0 * k, 1.5 * k).rounded_full().bg(color))
-                }
+                Fx::Words(_) | Fx::Nothing => continue,
             };
             if at > 4.0 && alpha > 0.02 {
                 all.push(piece.into_any_element());
             }
+        }
+        all
+    }
+
+    /// Words that come up behind a figure one after another and float away.
+    fn saying(&self, words: &'static [&'static str], x: f32, w: f32, h: f32, lift: f32) -> Vec<AnyElement> {
+        const COLORS: [u32; 5] = [0xFF5EDB, 0x4ADE80, 0x5BB8FF, 0xFFD166, 0xFF7A45];
+        let k = self.k;
+        let mut all = Vec::new();
+        for i in 0..2 {
+            let life = self.time * 0.42 + i as f64 * 0.5;
+            let (age, n) = (life.rem_euclid(1.0) as f32, life as usize * 2 + i);
+            let word = words[n % words.len()];
+            let wide = 130.0 * k;
+            let right = x - w * 0.45 - (4.0 + bar_light::hash(n as i32) * 40.0 + age * 14.0) * k;
+            // not enough room for it yet
+            if right < word.len() as f32 * 7.5 * k {
+                continue;
+            }
+            // two rows above the bar, so they never meet
+            let _ = (h, lift);
+            let top = -(27.0 + 19.0 * (n % 2) as f32 + age * 7.0) * k;
+            let alpha = bar_light::smooth(0.0, 0.12, age) * (1.0 - bar_light::smooth(0.72, 1.0, age));
+            all.push(
+                div()
+                    .absolute()
+                    .left(px(right - wide))
+                    .top(px(top))
+                    .w(px(wide))
+                    .h(px(17.0 * k))
+                    .flex()
+                    .justify_end()
+                    .whitespace_nowrap()
+                    .font_family("Comic Sans MS")
+                    .font_weight(FontWeight::BOLD)
+                    .text_size(px(13.0 * k))
+                    .line_height(px(17.0 * k))
+                    .text_color(Hsla::from(rgb(COLORS[n % COLORS.len()])).opacity(alpha))
+                    .child(word)
+                    .into_any_element(),
+            );
         }
         all
     }
@@ -367,6 +514,8 @@ fn picture_lift(k: f32) -> f32 {
 pub(crate) fn reach(style: BarStyle, k: f32) -> f32 {
     match style {
         BarStyle::Classic | BarStyle::Rainbow => 0.0,
+        BarStyle::Light(Shine::Fire) => 26.0 * k,
+        BarStyle::Light(_) => 7.0,
         BarStyle::Duck => 25.0 * k,
         BarStyle::Custom | BarStyle::Meme(_) => PICTURE_H * k / 2.0 + picture_lift(k),
         BarStyle::Dachshund => 18.0 * k + (k - 1.0).max(0.0) * 10.0,
@@ -391,10 +540,11 @@ pub(crate) fn played(style: BarStyle, bar: Bar) -> Option<Played> {
     if bar.w < 1.0 {
         return None;
     }
-    let x = bar.w * bar.frac.clamp(0.0, 1.0);
+    let x = bar.x();
     let k = bar.k;
     let (trail, figure) = match style {
         BarStyle::Classic => return None,
+        BarStyle::Light(shine) => (bar_scene::shining(&bar, shine, light_colors(shine, bar.light.colors, bar.accent)), vec![]),
         BarStyle::Rainbow => {
             // flows slowly along the bar
             let flow = (bar.time * 0.08).rem_euclid(1.0) as f32;
@@ -473,16 +623,26 @@ pub(crate) fn played(style: BarStyle, bar: Bar) -> Option<Played> {
         BarStyle::Custom | BarStyle::Meme(_) => {
             let (picture, w, own) = picture_at(style, bar.time)?;
             let (w, h) = (w * k, PICTURE_H * k);
-            let name = if let BarStyle::Meme(i) = style { memes()[i as usize].name.as_str() } else { "" };
-            let nyan = name.to_lowercase().contains("nyan");
-            let (colors, fx) = theme(name).map_or((own, STARS), |(colors, fx)| (Some(colors), fx));
+            let name = meme_name(style);
+            let known = theme(name);
+            let nyan = known.is_some_and(|t| t.scene == Scene::Ribbon);
+            // others leave a light in their own colours
+            let look = known.or(own.map(|[light, dark]| theme_of(dark, light, Scene::Light(Shine::Trail), Ahead::Nothing, STARS)));
             // Nyan Cat flies in the middle of its ribbon, the others stand on the bar
             let lift = if nyan { (h / 2.0 - 22.0).max(0.0) } else { picture_lift(k) };
-            let trail = match colors.filter(|_| bar.tinted) {
-                _ if nyan && bar.tinted => vec![bar.ribbon(x - w * 0.2, lift)],
-                Some([from, to]) => bar.band(x, rgb(from).into(), rgb(to).into()),
+            let trail = match look.filter(|_| bar.tinted) {
+                Some(look) => {
+                    let mut trail = bar_scene::ahead(&bar, look.ahead, w);
+                    if nyan {
+                        trail.push(bar.ribbon(x - w * 0.2, lift));
+                    } else {
+                        trail.extend(bar_scene::scene(&bar, look.scene, look.colors));
+                    }
+                    trail
+                }
                 None => bar.band(x, bar.accent, bar.accent),
             };
+            let fx = look.map_or(STARS, |look| look.fx);
             let mut figure = if bar.effects { bar.flying(fx, x, w, h, lift) } else { Vec::new() };
             figure.push(img(ImageSource::Render(picture)).absolute().left(px(x - w / 2.0)).top(px((bar.h - h) / 2.0 - lift)).w(px(w)).h(px(h)).into_any_element());
             (trail, figure)
@@ -556,7 +716,9 @@ pub(crate) fn set_custom(path: &std::path::Path) -> Option<Vec<Arc<RenderImage>>
 /// Forgets every picture but the one in use, and returns their images for the caller to free.
 pub(crate) fn forget_unused() -> Vec<Arc<RenderImage>> {
     let used = current();
-    take(&mut PICTURES.lock().list, |s| s != used)
+    let mut all = take(&mut PICTURES.lock().list, |s| s != used);
+    all.extend(bar_light::forget(0));
+    all
 }
 
 fn take(list: &mut Vec<(BarStyle, Slot)>, which: impl Fn(BarStyle) -> bool) -> Vec<Arc<RenderImage>> {
@@ -573,7 +735,7 @@ fn take(list: &mut Vec<(BarStyle, Slot)>, which: impl Fn(BarStyle) -> bool) -> V
 
 /// Whether pictures that were asked for are still being read.
 pub(crate) fn reading() -> bool {
-    PICTURES.lock().reading
+    PICTURES.lock().reading || bar_light::working()
 }
 
 fn ready(frames: Frames) -> Slot {
@@ -636,7 +798,7 @@ fn frame_at(durations: impl Iterator<Item = u32> + Clone, time: f64) -> usize {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::{BarStyle, DRAWINGS, STYLES, drawing, frame_at, has_figure, read_frames, read_memes, colors_of, theme};
+    use super::{BarStyle, DRAWINGS, MIXES, STYLES, THEMES, Shine, drawing, frame_at, has_figure, light_colors, read_frames, read_memes, colors_of, theme};
 
     /// A GIF of `n` frames of its own colour, 70 ms each.
     pub(crate) fn gif(n: u8, w: u32, h: u32) -> Vec<u8> {
@@ -677,7 +839,7 @@ pub(crate) mod tests {
     #[test]
     fn a_bar_takes_the_colours_of_its_meme_or_picture() {
         // the longer name first: a banana cat isn't the dancing banana
-        assert_eq!(theme("Banana Cat").unwrap().0, [0xFFF07A, 0xF5B400]);
+        assert_eq!(theme("Banana Cat").unwrap().colors, [0xFFF07A, 0xF5B400]);
         assert_ne!(theme("Dancing Banana"), theme("Banana Cat"));
         assert_ne!(theme("Dancing Doge"), theme("Doge"));
         assert!(theme("My cousin").is_none());
@@ -689,6 +851,23 @@ pub(crate) mod tests {
         }
         assert!(colors_of(&[120, 120, 120, 255].repeat(80)).is_none());
         assert!(colors_of(&[230, 90, 20, 0].repeat(80)).is_none());
+    }
+
+    #[test]
+    fn every_known_meme_has_a_scene_of_its_own() {
+        for (i, (name, theme)) in THEMES.iter().enumerate() {
+            assert!(THEMES[..i].iter().all(|(_, other)| other.scene != theme.scene), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_glowing_bar_takes_the_chosen_colours_or_the_accent() {
+        let red = gpui_kit::Hsla::from(gpui_kit::rgb(0xFF0033));
+        assert_eq!(light_colors(Shine::Trail, None, red), [0xFF0033; 3]);
+        assert_eq!(light_colors(Shine::Neon, Some(MIXES[0].2), red), MIXES[0].2);
+        let flow = light_colors(Shine::Flow, None, red);
+        assert!(flow[0] == 0xFF0033 && flow[1] != flow[0] && flow[2] != flow[1]);
+        assert_eq!(light_colors(Shine::Fire, None, red), [0xFFE680, 0xFF751A, 0xBF1703]);
     }
 
     #[test]
