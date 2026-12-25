@@ -256,6 +256,13 @@ pub struct Settings {
     pub normalize_volume: bool,
     /// keep the tab bar visible even when only one tab is open
     pub always_show_tab_bar: bool,
+    /// where the tabs are, their look, and what the column of them does while unused
+    /// (names in `ui::tab_look`)
+    pub tab_place: String,
+    pub tab_style: String,
+    pub tab_hide: String,
+    /// the hidden column opens when the pointer comes to it, not only with its button
+    pub tab_hover: bool,
     /// open the tabs of the last session again
     pub restore_tabs: bool,
     /// hide local playlists in the "Save to playlist" menu when signed in (#335)
@@ -395,6 +402,10 @@ impl Default for Settings {
             picture_button: false,
             normalize_volume: false,
             always_show_tab_bar: false,
+            tab_place: "top".into(),
+            tab_style: "chrome".into(),
+            tab_hide: "never".into(),
+            tab_hover: true,
             restore_tabs: true,
             only_youtube_playlists_in_save: false,
             delete_installer_after_update: true,

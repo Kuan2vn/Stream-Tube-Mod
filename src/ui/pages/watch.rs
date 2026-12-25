@@ -2454,7 +2454,8 @@ impl Render for WatchPage {
             return self.render_now_playing(cx);
         }
         let vp = ui.viewport;
-        let avail = vp.width - px(48.);
+        let page_w = vp.width - ui.side_tabs;
+        let avail = page_w - px(48.);
         let side_w = px(402.);
         let two_col = avail > px(1000.);
         self.narrow = !two_col;
@@ -2465,7 +2466,7 @@ impl Render for WatchPage {
         let primary_w = if two_col { (avail - side_w - px(24.)).min(max_primary) } else { avail };
         let full_height = theater && settings.theater_full_height;
         let player_h = if theater {
-            (vp.width * (9. / 16.)).min(vp.height - chrome - px(120.))
+            (page_w * (9. / 16.)).min(vp.height - chrome - px(120.))
         } else {
             primary_w * (9. / 16.)
         };

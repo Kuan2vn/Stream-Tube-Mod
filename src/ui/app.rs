@@ -1,6 +1,7 @@
 //! Application shell: routing, top bar, sidebar, overlays, keyboard shortcuts.
 use super::pages::*;
 use crate::i18n::{t, tf};
+use super::tab_look::{Hide, Place, Style, chrome_shape};
 use super::*;
 use crate::api::innertube;
 use crate::api::{auth, types::{PlaylistItem, VideoItem}};
@@ -62,6 +63,8 @@ pub struct UiState {
     pub drawer_open: bool,
     pub content_width: Pixels,
     pub viewport: Size<Pixels>,
+    /// what the column of tabs takes from the window's width
+    pub side_tabs: Pixels,
 }
 impl Global for UiState {}
 
@@ -84,14 +87,37 @@ const RAIL_BELOW: f32 = 1000.0;
 const NO_SIDEBAR_BELOW: f32 = 800.0;
 /// The window's own rows, in rem so they follow the Interface size: the tabs on top,
 /// where a flick of the mouse to the screen's edge reaches them, and the toolbar.
-const TAB_ROW: f32 = 2.5;
-const TOOLBAR: f32 = 3.0;
+/// Chrome's are 41 and about 46 px; these are 30 and 36 px at the normal size.
+const TAB_ROW: f32 = 1.875;
+const TOOLBAR: f32 = 2.25;
 /// The toolbar when it is the only row and holds the window's buttons too.
-const TOOLBAR_ALONE: f32 = 3.5;
+const TOOLBAR_ALONE: f32 = 2.375;
+/// The toolbar's buttons and search box.
+const TOOL: f32 = 1.875;
+/// The column of tabs, and what is left of it when only the icons show, in rem.
+const TAB_COLUMN: f32 = 12.5;
+const TAB_RAIL: f32 = 2.75;
 
 /// How much of the window the rows above the page take.
 pub fn chrome_height(tab_bar_open: bool) -> Pixels {
     ui_rem_size() * if tab_bar_open { TAB_ROW + TOOLBAR } else { TOOLBAR_ALONE }
+}
+
+/// Where the tabs are in the window as it is now.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TabsAt {
+    Nowhere,
+    Row,
+    Toolbar,
+    Side,
+}
+
+/// What a tab is drawn for: a row, the column beside the page, or its strip of icons.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TabSlot {
+    Row,
+    Column,
+    Rail,
 }
 
 pub struct AppHandle(pub WeakEntity<AppView>);
@@ -1395,6 +1421,157 @@ mod shots {
         });
     }
 
+    /// The tabs in every place and style, and the hidden column opened and closed the
+    /// ways it can be. `SHOTS_PART`: "row", "toolbar" or "side".
+    #[::core::prelude::v1::test]
+    #[ignore = "starts a native window, needs the network"]
+    fn tab_places() {
+        let light = std::env::var_os("SHOTS_LIGHT").is_some();
+        let w: f32 = std::env::var("SHOTS_W").ok().and_then(|v| v.parse().ok()).unwrap_or(1600.);
+        let part = std::env::var("SHOTS_PART").unwrap_or_default();
+        run_app(size(px(w), px(900.)), |s| {
+            s.independent_tab_playback = true;
+            s.theme = if light { "light" } else { "dark" }.into();
+            s.ui_scale = 1.25;
+            s.restore_tabs = false;
+            s.app_language = serde_json::from_str("\"vi\"").unwrap();
+        }, async move |window, app, cx| {
+            let wait = async |ms: u64, cx: &mut AsyncApp| cx.background_executor().timer(Duration::from_millis(ms)).await;
+            let shot = |name: &str, cx: &mut AsyncApp| { let _ = window.update(cx, |_, w, _| save(w, name)); };
+            let set = |f: fn(&mut store::Settings), cx: &mut AsyncApp| cx.update(|cx| { store::update_settings(f); cx.refresh_windows(); });
+            let hwnd = window.update(cx, |_, win, cx| { crate::ui::apply_theme(Some(win), cx); hwnd(win) })?;
+            resize(hwnd, w as i32, 900);
+            for r in [Route::Search("lofi".into()), Route::Watch { id: "aqz-KE-bpKQ".into(), playlist: None, start: Some(60.) }, Route::Downloads, Route::History, Route::Settings] {
+                window.update(cx, |_, w, cx| app.update(cx, |app, cx| app.new_tab(r, true, w, cx)))?;
+                wait(500, cx).await;
+            }
+            window.update(cx, |_, w, cx| app.update(cx, |app, cx| app.switch_tab(2, w, cx)))?;
+            wait(6000, cx).await;
+            if part != "side" {
+                let place = if part == "toolbar" { "toolbar" } else { "top" };
+                cx.update(|cx| { store::update_settings(|s| s.tab_place = place.into()); cx.refresh_windows(); });
+                for (name, ..) in super::super::tab_look::STYLES {
+                    cx.update(|cx| { store::update_settings(|s| s.tab_style = name.to_string()); cx.refresh_windows(); });
+                    wait(500, cx).await;
+                    shot(&format!("{place}-{name}"), cx);
+                }
+                let (row, strip) = window.update(cx, |_, w, cx| (chrome_height(app.read(cx).tabs_at(w) == TabsAt::Row), app.read(cx).tab_strip.get()))?;
+                println!("ROWS {place}: {row:?}, strip {strip:?}");
+                anyhow::ensure!((strip.size.width > px(100.)) == (place == "toolbar" && w >= 1200.), "strip {strip:?}");
+                // a tab is dragged past the next one; in the toolbar that must not move the window
+                cx.update(|cx| { store::update_settings(|s| s.tab_style = "chrome".into()); cx.refresh_windows(); });
+                wait(300, cx).await;
+                let ids = |cx: &mut AsyncApp| cx.update(|cx| app.read(cx).tabs.iter().map(|t| t.id).collect::<Vec<_>>());
+                let before = ids(cx);
+                let b = cx.update(|cx| app.read(cx).tab_scroll.bounds());
+                let tab = |i: f32| point(b.left() + b.size.width * ((i + 0.4) / 6.), b.center().y);
+                let held = Some(MouseButton::Left);
+                for (n, event) in [
+                    PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position: tab(3.), click_count: 1, ..Default::default() }),
+                    PlatformInput::MouseMove(MouseMoveEvent { position: tab(3.2), pressed_button: held, ..Default::default() }),
+                    PlatformInput::MouseMove(MouseMoveEvent { position: tab(4.), pressed_button: held, ..Default::default() }),
+                    PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position: tab(4.), click_count: 1, ..Default::default() }),
+                ].into_iter().enumerate() {
+                    window.update(cx, |_, w, cx| { w.dispatch_event(event, cx); })?;
+                    wait(120, cx).await;
+                    if n == 2 {
+                        anyhow::ensure!(cx.update(|cx| cx.has_active_drag()), "the tab was not picked up");
+                        shot("drag", cx);
+                    }
+                }
+                let after = ids(cx);
+                anyhow::ensure!(after[4] == before[3] && after[3] == before[4], "dragged: {before:?} -> {after:?}");
+                window.update(cx, |_, _, cx| app.update(cx, |app, cx| { app.dl_panel = true; cx.notify(); }))?;
+                wait(400, cx).await;
+                shot("downloads", cx);
+                return Ok(());
+            }
+            set(|s| s.tab_place = "side".into(), cx);
+            for (name, ..) in super::super::tab_look::STYLES {
+                cx.update(|cx| { store::update_settings(|s| s.tab_style = name.to_string()); cx.refresh_windows(); });
+                wait(400, cx).await;
+                shot(&format!("side-{name}"), cx);
+            }
+            set(|s| s.tab_style = "chrome".into(), cx);
+            let mouse = |x: f32, y: f32, click: bool, cx: &mut AsyncApp| {
+                let position = point(px(x), px(y));
+                let _ = window.update(cx, |_, w, cx| {
+                    w.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position, ..Default::default() }), cx);
+                    if click {
+                        w.dispatch_event(PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position, click_count: 1, ..Default::default() }), cx);
+                        w.dispatch_event(PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position, click_count: 1, ..Default::default() }), cx);
+                    }
+                });
+            };
+            let open = |cx: &mut AsyncApp| cx.update(|cx| app.read(cx).tab_panel.is_some());
+            let taken = |cx: &mut AsyncApp| cx.update(|cx| f32::from(cx.global::<UiState>().side_tabs));
+            anyhow::ensure!(taken(cx) == TAB_COLUMN * 20., "the column takes {}", taken(cx));
+            for (hide, width) in [("icons", TAB_RAIL * 20.), ("fully", 0.)] {
+                cx.update(|cx| { store::update_settings(|s| { s.tab_hide = hide.into(); s.tab_hover = true; }); cx.refresh_windows(); });
+                mouse(900., 500., false, cx);
+                wait(500, cx).await;
+                anyhow::ensure!(taken(cx) == width && !open(cx), "{hide}: takes {}, open {}", taken(cx), open(cx));
+                shot(&format!("{hide}-closed"), cx);
+                // passing by does nothing, staying opens it, leaving closes it
+                mouse(3., 400., false, cx);
+                wait(30, cx).await;
+                mouse(900., 500., false, cx);
+                wait(300, cx).await;
+                anyhow::ensure!(!open(cx), "{hide}: opened by a pointer that passed");
+                mouse(3., 400., false, cx);
+                wait(500, cx).await;
+                anyhow::ensure!(open(cx), "{hide}: not opened by hovering");
+                shot(&format!("{hide}-hovered"), cx);
+                mouse(200., 420., false, cx);
+                wait(150, cx).await;
+                anyhow::ensure!(open(cx), "{hide}: closed under the pointer");
+                mouse(900., 500., false, cx);
+                wait(150, cx).await;
+                anyhow::ensure!(!open(cx), "{hide}: still open");
+                // only by its button
+                set(|s| s.tab_hover = false, cx);
+                wait(200, cx).await;
+                mouse(3., 400., false, cx);
+                wait(400, cx).await;
+                anyhow::ensure!(!open(cx), "{hide}: opened by hovering, which is off");
+                mouse(26., 24., true, cx);
+                wait(400, cx).await;
+                anyhow::ensure!(open(cx), "{hide}: the button did not open it");
+                mouse(900., 500., false, cx);
+                wait(200, cx).await;
+                anyhow::ensure!(open(cx), "{hide}: closed without a click");
+                mouse(26., 24., true, cx);
+                wait(300, cx).await;
+                anyhow::ensure!(!open(cx), "{hide}: the button did not close it");
+                mouse(26., 24., true, cx);
+                wait(400, cx).await;
+                // the first tab, which also closes it
+                mouse(120., 70., true, cx);
+                wait(700, cx).await;
+                let (i, still) = cx.update(|cx| (app.read(cx).active_tab, app.read(cx).tab_panel.is_some()));
+                anyhow::ensure!(i == 0 && !still, "{hide}: tab {i}, open {still}");
+                window.update(cx, |_, w, cx| app.update(cx, |app, cx| app.switch_tab(2, w, cx)))?;
+                wait(500, cx).await;
+            }
+            // put away and back with the button
+            set(|s| s.tab_hide = "never".into(), cx);
+            wait(300, cx).await;
+            mouse(26., 24., true, cx);
+            wait(300, cx).await;
+            anyhow::ensure!(taken(cx) == 0., "not put away");
+            shot("side-away", cx);
+            mouse(26., 24., true, cx);
+            wait(300, cx).await;
+            anyhow::ensure!(taken(cx) > 0., "not brought back");
+            let page = window.update(cx, |_, w, cx| { app.update(cx, |app, cx| app.switch_tab(5, w, cx)); app.read(cx).page.clone().downcast::<crate::ui::pages::settings::SettingsPage>().unwrap() })?;
+            window.update(cx, |_, w, cx| page.update(cx, |p, cx| p.show_section("Appearance", "thanh the", w, cx)))?;
+            wait(700, cx).await;
+            shot("settings", cx);
+            println!("TAB PLACES OK");
+            Ok(())
+        });
+    }
+
     /// What the motion costs: CPU time (of one core) and private memory of this process
     /// in a few states, with animations and without.
     #[::core::prelude::v1::test]
@@ -2103,6 +2280,14 @@ pub struct AppView {
     /// Tabs closed this session, last one at the end, for Ctrl+Shift+T.
     closed_tabs: Vec<Route>,
     tab_scroll: ScrollHandle,
+    /// where the tabs are when they share the toolbar (empty otherwise)
+    tab_strip: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
+    /// the hidden column of tabs is open over the page: whether the pointer was on it
+    tab_panel: Option<bool>,
+    /// the pointer rests where the column opens
+    tab_edge: bool,
+    /// a column that doesn't hide by itself, put away with its button
+    tabs_away: bool,
     /// counts changes to the open tabs (see `save_tabs_soon`)
     tabs_changed: u64,
     tabs_shape: (EntityId, Vec<(u64, bool)>),
@@ -2500,6 +2685,10 @@ impl AppView {
             had_mini_video: false,
             closed_tabs: Vec::new(),
             tab_scroll: ScrollHandle::new(),
+            tab_strip: Default::default(),
+            tab_panel: None,
+            tab_edge: false,
+            tabs_away: store::kv_get("tabs_away").is_some_and(|v| v == "true"),
             tabs_changed: 0,
             tabs_shape: (cx.entity_id(), Vec::new()),
             // no page yet: the first render notes the start page
@@ -3135,8 +3324,8 @@ impl AppView {
                 .flex_none()
                 .items_center()
                 .justify_center()
-                .size_9()
-                .ml_2()
+                .size(rems(TOOL))
+                .ml_1()
                 .rounded_full()
                 .bg(p.chip)
                 .border_1()
@@ -3170,10 +3359,10 @@ impl AppView {
                 .items_center()
                 .justify_center()
                 .gap_2()
-                .h_9()
-                .when(compact, |d| d.w_9())
+                .h(rems(TOOL))
+                .when(compact, |d| d.w(rems(TOOL)))
                 .when(!compact, |d| d.px_3())
-                .ml_2()
+                .ml_1()
                 .rounded_full()
                 .border_1()
                 .border_color(p.border)
@@ -3209,12 +3398,12 @@ impl AppView {
             .flex_none()
             .items_center()
             .justify_center()
-            .size_10()
+            .size(rems(TOOL))
             .ml_1()
             .rounded_full()
             .cursor_pointer()
             .hover(move |s| s.bg(p.hover))
-            .child(crate::ui::avatar(acc.avatar.as_deref(), px(30.), &acc.name, cx))
+            .child(crate::ui::avatar(acc.avatar.as_deref(), ui_rem_size() * 1.5, &acc.name, cx))
             .on_click(move |ev, window, cx| open_account_menu(ev.position(), window, cx))
             .into_any_element()
     }
@@ -3675,31 +3864,76 @@ impl AppView {
         }
     }
 
-    fn tab_bar_visible(&self) -> bool {
-        self.tabs.len() >= 2 || store::settings_snapshot().always_show_tab_bar
+    fn tabs_at(&self, window: &Window) -> TabsAt {
+        let s = store::settings_snapshot();
+        if self.tabs.len() < 2 && !s.always_show_tab_bar {
+            return TabsAt::Nowhere;
+        }
+        match Place::named(&s.tab_place) {
+            Place::Side => TabsAt::Side,
+            // beside the buttons and the search box only when there is room for them all
+            Place::Toolbar if window.viewport_size().width >= ui_rem_size() * 60. => TabsAt::Toolbar,
+            _ => TabsAt::Row,
+        }
     }
 
-    /// The top row: the tabs, and the window's own buttons at its end.
-    fn render_tab_row(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.tab_bar_visible() {
-            return None;
+    /// The column of tabs hides while it isn't used.
+    fn tabs_hide(&self) -> Hide {
+        Hide::named(&store::settings_snapshot().tab_hide)
+    }
+
+    /// What the column of tabs takes from the page's width.
+    fn side_tabs_width(&self, window: &Window) -> Pixels {
+        let rem = ui_rem_size();
+        match self.tabs_hide() {
+            _ if self.tabs_at(window) != TabsAt::Side => px(0.),
+            Hide::Never if !self.tabs_away => rem * TAB_COLUMN,
+            Hide::Icons => rem * TAB_RAIL,
+            _ => px(0.),
         }
-        let p = pal(cx);
-        let mut strip = div()
+    }
+
+    /// The width left beside the column of tabs.
+    fn page_room(&self, window: &Window) -> Pixels {
+        window.viewport_size().width - self.side_tabs_width(window)
+    }
+
+    fn all_tabs(&self, slot: TabSlot, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let show_account_badges = crate::api::auth::saved_account_count() > 1
+            || self.tabs.first().is_some_and(|first| self.tabs.iter().any(|t| !t.profile.same_identity(first.profile)));
+        (0..self.tabs.len()).map(|i| self.render_tab(i, show_account_badges, slot, cx)).collect()
+    }
+
+    /// The tabs beside each other, and the button for a new one.
+    fn render_tab_strip(&mut self, cx: &mut Context<Self>) -> [AnyElement; 2] {
+        let look = Style::named(&store::settings_snapshot().tab_style);
+        let strip = div()
             .id("tabs")
             .flex()
             .h_full()
             .min_w_0()
-            .items_center()
-            .gap_1()
+            .when(look == Style::Fill, |d| d.flex_1())
+            .when(look.height().1, |d| d.items_end())
+            .when(!look.height().1, |d| d.items_center())
+            .when(matches!(look, Style::Pill | Style::Fill | Style::Icons), |d| d.gap_1())
+            // room for the open tab's feet
+            .when(look == Style::Chrome, |d| d.px(rems(0.5)))
             .track_scroll(&self.tab_scroll)
-            .overflow_x_scroll();
-        let saved_count = crate::api::auth::saved_account_count();
-        let show_account_badges = saved_count > 1
-            || self.tabs.first().is_some_and(|first| self.tabs.iter().any(|t| !t.profile.same_identity(first.profile)));
-        for i in 0..self.tabs.len() {
-            strip = strip.child(self.render_tab(i, show_account_badges, cx));
+            .overflow_x_scroll()
+            .children(self.all_tabs(TabSlot::Row, cx));
+        let new_tab = tool_button("tab-new", "plus", cx)
+            .size(rems(1.5))
+            .tooltip(tip("New tab", "Ctrl+T"))
+            .on_click(cx.listener(|this, _, window, cx| this.new_tab(Route::Home, true, window, cx)));
+        [strip.into_any_element(), new_tab.into_any_element()]
+    }
+
+    /// The top row: the tabs, and the window's own buttons at its end.
+    fn render_tab_row(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.tabs_at(window) != TabsAt::Row {
+            return None;
         }
+        let look = Style::named(&store::settings_snapshot().tab_style);
         Some(
             div()
                 .id("tab-row")
@@ -3707,26 +3941,180 @@ impl AppView {
                 .flex_none()
                 .items_center()
                 .h(rems(TAB_ROW))
-                .pl_2()
-                .bg(p.bg)
-                .child(strip)
-                .child(
-                    icon_button("tab-new", "plus", cx)
-                        .size_8()
-                        .ml_1()
-                        .rounded_lg()
-                        .tooltip(tip("New tab", "Ctrl+T"))
-                        .on_click(cx.listener(|this, _, window, cx| this.new_tab(Route::Home, true, window, cx))),
-                )
+                .when(!matches!(look, Style::Chrome | Style::Block), |d| d.pl_2())
+                .bg(look.strip(&pal(cx)))
+                .children(self.render_tab_strip(cx))
                 // always some room left to move the window by
-                .child(drag_gap("drag-t").flex_1().min_w(rems(2.5)))
+                .child(drag_gap("drag-t").min_w(rems(2.5)).when(look != Style::Fill, |d| d.flex_1()))
                 .child(window_controls(window.is_maximized(), cx))
                 .into_any_element(),
         )
     }
 
-    fn render_tab(&self, i: usize, show_account_badge: bool, cx: &mut Context<Self>) -> AnyElement {
+    /// The tabs below each other, with the button for a new one at the end.
+    fn tab_column(&mut self, slot: TabSlot, cx: &mut Context<Self>) -> Stateful<Div> {
+        let p = pal(cx);
+        let rail = slot == TabSlot::Rail;
+        div()
+            .id(if rail { "tab-rail" } else { "tab-column" })
+            .flex()
+            .flex_col()
+            .flex_none()
+            .h_full()
+            .w(rems(if rail { TAB_RAIL } else { TAB_COLUMN }))
+            .py_1()
+            .bg(p.bg)
+            .border_r_1()
+            .border_color(p.border)
+            .child(
+                div()
+                    .id("tabs")
+                    .flex()
+                    .flex_col()
+                    .min_h_0()
+                    .gap(px(2.))
+                    .px(rems(0.375))
+                    .when(!rail, |d| d.track_scroll(&self.tab_scroll))
+                    .overflow_y_scroll()
+                    .children(self.all_tabs(slot, cx)),
+            )
+            .child(
+                div()
+                    .id("tab-new")
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_2()
+                    .h(rems(TOOL))
+                    .mx(rems(0.375))
+                    .mt_1()
+                    .pl(rems(0.5))
+                    .rounded_lg()
+                    .cursor_pointer()
+                    .text_xs()
+                    .text_color(p.text2)
+                    .hover(move |d| d.bg(p.hover))
+                    .child(icon("plus").size(rems(if rail { 1. } else { 0.875 })).text_color(p.text2))
+                    .when(!rail, |d| d.child(t("New tab")))
+                    .tooltip(tip("New tab", "Ctrl+T"))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.close_clicked_tab_panel();
+                        this.new_tab(Route::Home, true, window, cx)
+                    })),
+            )
+    }
+
+    /// The pointer came to (or left) the place that opens the hidden tabs: they open when
+    /// it stays a moment, not when it only passes.
+    fn at_tab_edge(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.tab_edge = on;
+        if !on || self.tab_panel.is_some() || !store::settings_snapshot().tab_hover {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(120)).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.tab_edge && this.tab_panel.is_none() {
+                    this.tab_panel = Some(true);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Without opening by itself, the panel is a menu: it closes once something is chosen.
+    fn close_clicked_tab_panel(&mut self) {
+        if !store::settings_snapshot().tab_hover {
+            self.tab_panel = None;
+        }
+    }
+
+    fn toggle_side_tabs(&mut self, cx: &mut Context<Self>) {
+        if self.tabs_hide() == Hide::Never {
+            self.tabs_away ^= true;
+            store::kv_set("tabs_away", &self.tabs_away.to_string());
+        } else {
+            self.tab_panel = if self.tab_panel.is_some() { None } else { Some(false) };
+        }
+        cx.notify();
+    }
+
+    /// The column of tabs left of the page, or what stands in for it while it is hidden,
+    /// and the open panel over the page.
+    fn render_side_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let hide = self.tabs_hide();
+        if self.tabs_at(window) != TabsAt::Side || (hide == Hide::Never && self.tabs_away) {
+            self.tab_panel = None;
+            self.tab_edge = false;
+            return None;
+        }
+        if hide == Hide::Never {
+            self.tab_panel = None;
+            return Some(self.tab_column(TabSlot::Column, cx).into_any_element());
+        }
+        let edge = cx.listener(|this, on: &bool, _, cx| this.at_tab_edge(*on, cx));
+        let resting = if hide == Hide::Icons {
+            self.tab_column(TabSlot::Rail, cx).on_hover(edge).into_any_element()
+        } else {
+            // over the player too, which is drawn above this view
+            deferred(div().id("tab-edge").absolute().left_0().top_0().bottom_0().w(px(8.)).on_hover(edge)).into_any_element()
+        };
+        let panel = self.tab_panel.is_some().then(|| {
+            let width = window.rem_size() * TAB_COLUMN;
+            let app = cx.entity().downgrade();
+            let below = chrome_height(false);
+            deferred(
+                self.tab_column(TabSlot::Column, cx)
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .occlude()
+                    .shadow_2xl()
+                    .on_mouse_down_out(cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                        // its button in the toolbar closes it by itself
+                        if ev.position.y >= below && cx.global::<OpenMenu>().0.is_none() {
+                            this.tab_panel = None;
+                            cx.notify();
+                        }
+                    }))
+                    // closes once the pointer is clearly away from it
+                    .child(
+                        canvas(
+                            |_, _, _| (),
+                            move |b, _, window, _| {
+                                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+                                    if !phase.capture() || ev.pressed_button.is_some() || !store::settings_snapshot().tab_hover || cx.global::<OpenMenu>().0.is_some() {
+                                        return;
+                                    }
+                                    let on = b.contains(&ev.position);
+                                    let near = ev.position.x < b.right() + px(24.) && ev.position.y > b.top() - px(8.);
+                                    let _ = app.update(cx, |this, cx| match this.tab_panel {
+                                        Some(false) if on => this.tab_panel = Some(true),
+                                        Some(true) if !on && !near => {
+                                            this.tab_panel = None;
+                                            cx.notify();
+                                        }
+                                        _ => {}
+                                    });
+                                });
+                            },
+                        )
+                        .absolute()
+                        .size_full(),
+                    )
+                    .with_animation("tab-panel-in", Animation::new(std::time::Duration::from_millis(170)).with_easing(ease_out_quint()), move |d, t| {
+                        d.left(width * (t - 1.))
+                    }),
+            )
+            .with_priority(1)
+        });
+        Some(div().relative().flex().flex_none().h_full().child(resting).children(panel).into_any_element())
+    }
+
+    fn render_tab(&self, i: usize, show_account_badge: bool, slot: TabSlot, cx: &mut Context<Self>) -> AnyElement {
         const WIDTH: f32 = 12.;
+        let look = Style::named(&store::settings_snapshot().tab_style);
         let p = pal(cx);
         let tab = &self.tabs[i];
         let active = i == self.active_tab;
@@ -3734,6 +4122,13 @@ impl AppView {
         let route = if active { self.route.clone() } else { tab.route.clone() };
         let label: SharedString = Self::tab_label(&route, tab.player.as_ref(), cx).into();
         let colour = if active { p.text } else { p.text2 };
+        let row = slot == TabSlot::Row;
+        // one that shows its icon only
+        let small = slot == TabSlot::Rail || (row && look == Style::Icons && !active);
+        let height = if row { look.height().0 } else { TOOL };
+        let hover = if row && look == Style::Chrome && !p.dark { white().opacity(0.6) } else { p.hover.opacity(0.7) };
+        let next_active = i + 1 == self.active_tab;
+        let last = i + 1 == self.tabs.len();
         let profile_badge: Option<AnyElement> = if tab_profile.is_incognito() {
             Some(icon("incognito").size_3p5().text_color(colour).into_any_element())
         } else if show_account_badge {
@@ -3756,19 +4151,18 @@ impl AppView {
                 .flex_none()
                 .items_center()
                 .justify_center()
-                .size(rems(1.375))
-                .ml(rems(-0.1875))
-                .mr(rems(-0.1875))
+                .size(rems(1.25))
+                .m(rems(-0.1875))
                 .rounded_md()
                 .hover(move |d| d.bg(p.hover))
                 .tooltip(tip(if playing { "Pause" } else { "Play" }, ""))
-                .child(icon(if playing { "volume-2" } else { "play" }).size_4().text_color(if playing { p.accent } else { p.text2 }))
+                .child(icon(if playing { "volume-2" } else { "play" }).size_3p5().text_color(if playing { p.accent } else { p.text2 }))
                 .on_click(move |_, _, cx| {
                     cx.stop_propagation();
                     player.update(cx, |p, cx| p.toggle_pause(cx));
                 })
                 .into_any_element(),
-            _ => icon(Self::tab_icon(&route)).size_4().text_color(if active { p.accent } else { p.text2 }).into_any_element(),
+            _ => icon(Self::tab_icon(&route)).size(rems(if small { 1. } else { 0.875 })).text_color(if active { p.accent } else { p.text2 }).into_any_element(),
         };
         let close = div()
             .id(("tab-close", id))
@@ -3776,11 +4170,11 @@ impl AppView {
             .flex_none()
             .items_center()
             .justify_center()
-            .size(rems(1.375))
+            .size(rems(1.125))
             .rounded_md()
-            .hover(move |d| d.bg(p.hover))
+            .hover(move |d| d.bg(p.pressed()))
             // out of the way until the pointer is on the tab, then over the end of its name
-            .when(!active, |d| d.absolute().right_1().top(rems(0.25)).bg(p.chip).invisible().group_hover("tab", |s| s.visible()))
+            .when(!active, |d| d.absolute().right_1().top(rems((height - 1.125) / 2.)).bg(p.hover).invisible().group_hover("tab", |s| s.visible()))
             .child(icon("x").size_3p5().text_color(p.text2))
             .on_click(cx.listener(move |this, _, window, cx| {
                 cx.stop_propagation();
@@ -3794,18 +4188,44 @@ impl AppView {
             .group("tab")
             .flex()
             .flex_shrink(1.)
-            .min_w(rems(if pinned { 2.25 } else { 5.5 }))
+            .when(row, |d| d.min_w(rems(if pinned || small { 2. } else { 5. })))
+            .when(!row, |d| d.w_full().flex_none())
+            .when(row && look == Style::Fill, |d| d.flex_grow(1.))
             .items_center()
             .gap_2()
-            .h(rems(1.875))
+            .h(rems(height))
             .relative()
-            .pl_3()
-            .pr(if active || pinned { px(4.) } else { px(10.) })
-            .rounded_lg()
-            .overflow_hidden()
+            .pl(rems(if small || !row { 0.5 } else { 0.625 }))
+            .pr(if active || pinned { px(4.) } else { px(8.) })
             .cursor_pointer()
-            .when(active, |d| d.bg(p.chip))
-            .when(!active, |d| d.hover(move |d| d.bg(p.chip.opacity(0.6))))
+            .map(|d| match look {
+                Style::Pill => d.rounded_full(),
+                Style::Line | Style::Block => d,
+                _ => d.rounded(rems(0.5)),
+            })
+            .when(row && look == Style::Fill && !active, |d| d.bg(p.chip.opacity(0.6)))
+            .when(!active, |d| d.hover(move |d| d.bg(hover)))
+            .when(active, |d| match look {
+                // its feet reach under the tabs beside it
+                Style::Chrome if row => d.child(chrome_shape(p.bg, 0.5)),
+                Style::Line => d,
+                Style::Fill => d.bg(p.hover),
+                _ => d.bg(p.chip),
+            })
+            // the line that marks the open tab: below it, above a block, left of one in the column
+            .when(active && matches!(look, Style::Line | Style::Block), |d| {
+                let line = div().absolute().bg(p.accent);
+                d.child(match (row, look) {
+                    (false, _) => line.left_0().top_0().bottom_0().w(px(2.)),
+                    (true, Style::Line) => line.left_0().right_0().bottom_0().h(px(2.)),
+                    _ => line.left_0().right_0().top_0().h(px(2.)),
+                })
+            })
+            // between two tabs that are not open
+            .when(row && !active && !next_active && !last && look == Style::Chrome, |d| {
+                d.child(div().absolute().right_0().top(rems(0.4375)).h(rems(0.75)).w(px(1.)).bg(p.text3.opacity(0.5)))
+            })
+            .when(row && look == Style::Block, |d| d.border_r_1().border_color(p.border))
             .tooltip(move |window, cx| component::tooltip::Tooltip::new(full_label.clone()).max_w(px(420.)).build(window, cx))
             .on_drag(TabDrag { id, label: label.clone() }, |drag, _, _, cx| cx.new(|_| drag.clone()))
             .drag_over::<TabDrag>(move |s, _, _, _| s.bg(p.hover))
@@ -3817,6 +4237,7 @@ impl AppView {
                 }
             }))
             .on_click(cx.listener(move |this, _, window, cx| {
+                this.close_clicked_tab_panel();
                 if let Some(i) = this.tabs.iter().position(|t| t.id == id) {
                     this.switch_tab(i, window, cx);
                 }
@@ -3866,25 +4287,25 @@ impl AppView {
                 }),
             )
             .child(lead)
-            .children(profile_badge)
-            .child(div().flex_1().min_w_0().truncate().text_sm().text_color(colour).child(label))
-            .child(if pinned {
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .justify_center()
-                    .size(rems(1.375))
-                    .child(icon("pin").size_3p5().text_color(p.accent))
-                    .into_any_element()
-            } else {
-                close.into_any_element()
+            .when(!small, |d| {
+                d.children(profile_badge).child(div().flex_1().min_w_0().truncate().text_xs().text_color(colour).child(label)).child(if pinned {
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .size(rems(1.125))
+                        .child(icon("pin").size_3().text_color(p.accent))
+                        .into_any_element()
+                } else {
+                    close.into_any_element()
+                })
             })
             // a new tab grows into the row
             .with_animation(
                 ("tab-in", id),
                 Animation::new(std::time::Duration::from_millis(180)).with_easing(ease_out_quint()),
-                |d, t| d.w(rems(WIDTH * (0.4 + 0.6 * t))).opacity(t),
+                move |d, t| d.when(row, |d| d.w(rems(if small { 2. } else { WIDTH * (0.4 + 0.6 * t) }))).opacity(t),
             )
             .into_any_element()
     }
@@ -4064,7 +4485,7 @@ impl AppView {
             .flex_none()
             .items_center()
             .justify_center()
-            .size_10()
+            .size(rems(TOOL))
             .rounded_full()
             .cursor_pointer()
             .when(open, |d| d.bg(p.hover))
@@ -4076,7 +4497,7 @@ impl AppView {
         if active > 0 {
             btn = btn
                 .child(
-                    icon("arrow-down-to-line").size_5().text_color(p.accent).with_animation(
+                    icon("arrow-down-to-line").size(rems(1.0625)).text_color(p.accent).with_animation(
                         "dl-bob",
                         Animation::new(std::time::Duration::from_millis(1100)).repeat().with_easing(pulsating_between(0.35, 1.0)),
                         |svg, d| svg.opacity(d),
@@ -4086,9 +4507,9 @@ impl AppView {
                 .child(
                     div()
                         .absolute()
-                        .left(px(9.))
-                        .right(px(9.))
-                        .bottom(px(5.))
+                        .left(px(8.))
+                        .right(px(8.))
+                        .bottom(px(3.))
                         .h(px(3.))
                         .rounded_full()
                         .bg(p.border)
@@ -4118,7 +4539,7 @@ impl AppView {
                         ),
                 );
         } else {
-            btn = btn.child(icon("download").text_color(p.text));
+            btn = btn.child(icon("download").size(rems(1.0625)).text_color(p.text));
         }
         btn.into_any_element()
     }
@@ -4278,7 +4699,7 @@ impl AppView {
                             .id("dlp")
                             .occlude()
                             .absolute()
-                            .top(px(52.))
+                            .top(chrome_height(cx.global::<UiState>().tab_bar_open) + px(4.))
                             .right(px(150.))
                             .w(px(400.))
                             .rounded_xl()
@@ -4427,6 +4848,10 @@ impl AppView {
                 }
                 _ => {}
             }
+        }
+        if k == "escape" && self.tab_panel.take().is_some() {
+            cx.notify();
+            return;
         }
         if k == "escape" && self.dl_panel {
             self.dl_panel = false;
@@ -4703,11 +5128,18 @@ impl AppView {
         let roomy = width >= rem * 62.5;
         let wide = width >= rem * 56.;
         // the tabs above hold the window's buttons and the new-tab one
-        let alone = !self.tab_bar_visible();
+        let at = self.tabs_at(window);
+        let alone = at != TabsAt::Row;
+        let with_tabs = at == TabsAt::Toolbar;
+        let ground = if with_tabs { Style::named(&store::settings_snapshot().tab_style).strip(&p) } else { p.bg };
+        if !with_tabs {
+            self.tab_strip.set(Bounds::default());
+        }
+        let fill = Style::named(&store::settings_snapshot().tab_style) == Style::Fill;
         let searching = self.search.read(cx).focus_handle(cx).is_focused(window);
         let empty = self.search.read(cx).value().is_empty();
         let nav = |id: &'static str, icon_name: &str, name: &'static str, keys: &'static str, cx: &App| {
-            icon_button(id, icon_name, cx).when(!alone, |d| d.size_9()).tooltip(tip(name, keys))
+            tool_button(id, icon_name, cx).tooltip(tip(name, keys))
         };
         // the same width on both sides keeps the search box in the middle of the window
         let left = div()
@@ -4715,7 +5147,15 @@ impl AppView {
             .flex_1()
             .h_full()
             .items_center()
-            .gap_1()
+            .gap_0p5()
+            .when(at == TabsAt::Side, |d| {
+                let open = self.tab_panel.is_some() || (self.tabs_hide() == Hide::Never && !self.tabs_away);
+                d.child(
+                    nav("tabs-toggle", "panel-left", "Show or hide the tabs", "", cx)
+                        .when(open, |d| d.bg(p.chip))
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_side_tabs(cx))),
+                )
+            })
             .child(nav("menu", "menu", "Menu", "", cx).on_click(cx.listener(|this, _, window, cx| {
                 if this.menu_is_drawer(window) {
                     this.drawer_open ^= true;
@@ -4743,17 +5183,24 @@ impl AppView {
                     .on_click(Self::open_route_click(Route::Home, cx))
                     .on_aux_click(Self::middle_click_new_tab(Route::Home, cx)),
             )
-            .when(roomy && alone, |d| {
+            .when(roomy && alone && !with_tabs, |d| {
                 d.child(nav("new-tab", "plus", "New tab", "Ctrl+T", cx).on_click(cx.listener(|this, _, window, cx| this.new_tab(Route::Home, true, window, cx))))
             })
             // Native caption hit testing must leave the controls clickable.
-            .child(drag_gap("drag-l").flex_1().min_w(px(8.)));
+            .when(with_tabs, |d| {
+                let place = self.tab_strip.clone();
+                let [tabs, new_tab] = self.render_tab_strip(cx);
+                d.min_w_0()
+                    .child(div().relative().flex().h_full().min_w_0().ml_1().when(fill, |d| d.flex_1()).child(canvas(move |b, _, _| place.set(b), |_, _, _, _| {}).absolute().size_full()).child(tabs))
+                    .child(new_tab)
+            })
+            .child(drag_gap("drag-l").when(!(with_tabs && fill), |d| d.flex_1()).min_w(px(if with_tabs { 32. } else { 8. })));
         let right = div()
             .flex()
-            .flex_1()
+            .when(!with_tabs, |d| d.flex_1())
             .h_full()
             .items_center()
-            .gap_1()
+            .gap_0p5()
             .child(drag_gap("drag-r").flex_1().min_w(px(8.)))
             .child(self.render_dl_button(cx))
             .child(nav("settings", "settings", "Settings", "", cx).on_click(cx.listener(|this, _, window, cx| this.go(Route::Settings, window, cx))))
@@ -4765,9 +5212,9 @@ impl AppView {
             .flex_none()
             .items_center()
             .h(rems(if alone { TOOLBAR_ALONE } else { TOOLBAR }))
-            .pl_3()
-            .when(!alone, |d| d.pr_3())
-            .bg(p.bg)
+            .pl_1p5()
+            .when(!alone, |d| d.pr_2())
+            .bg(ground)
             .child(left)
             .child(
                 div()
@@ -4777,19 +5224,22 @@ impl AppView {
                     // gives way on narrow windows
                     .flex_shrink(1.)
                     .min_w(px(160.))
-                    .w(rems(34.))
+                    // beside the tabs it is small until it is used
+                    .w(rems(if !with_tabs { 34. } else if searching { 24. } else { 14. }))
+                    .when(with_tabs, |d| d.flex_none())
                     .child(
                         div()
                             .flex()
                             .flex_1()
-                            .h_9()
+                            .h(rems(TOOL))
                             .items_center()
-                            .pl_1()
-                            .pr_2()
+                            .text_sm()
+                            .pl_0p5()
+                            .pr_1()
                             .rounded_full()
                             .border_1()
                             .border_color(if searching { p.accent.opacity(0.7) } else { p.bg.opacity(0.) })
-                            .bg(if searching { p.bg } else if p.dark { rgb(0x1f1f1f).into() } else { p.surface })
+                            .bg(if searching { p.bg } else if ground != p.bg { p.bg } else if p.dark { rgb(0x1f1f1f).into() } else { p.surface })
                             .when(!searching, move |d| d.hover(move |s| s.bg(p.chip)))
                             // a long query scrolls inside the box instead of widening it (#574)
                             .min_w_0()
@@ -4801,7 +5251,7 @@ impl AppView {
                                     .flex_none()
                                     .items_center()
                                     .justify_center()
-                                    .size_7()
+                                    .size_6()
                                     .ml_1()
                                     .rounded_full()
                                     .cursor_pointer()
@@ -4844,7 +5294,7 @@ impl AppView {
                                     .id("suggestions")
                                     .when(cfg!(target_os = "linux"), |d| d.occlude())
                                     .absolute()
-                                    .top(rems(2.75))
+                                    .top(rems(TOOL + 0.375))
                                     .left_0()
                                     .right_0()
                                     .py_2()
@@ -4904,7 +5354,7 @@ impl AppView {
         // On narrow windows the drag gaps shrink to a few pixels, so the controls
         // and search field move the window too.
         #[cfg(any(target_os = "linux", target_os = "windows"))]
-        let bar = super::topbar_drag::wrap(bar, self.search.clone(), window, cx);
+        let bar = super::topbar_drag::wrap(bar, self.search.clone(), self.tab_strip.clone(), window, cx);
         bar
     }
 
@@ -5072,7 +5522,7 @@ impl AppView {
     /// The menu slides over the page, instead of sitting beside it, on watch pages and
     /// in narrow windows.
     fn menu_is_drawer(&self, window: &Window) -> bool {
-        matches!(self.route, Route::Watch { .. }) || window.viewport_size().width < px(RAIL_BELOW)
+        matches!(self.route, Route::Watch { .. }) || self.page_room(window) < px(RAIL_BELOW)
     }
 
     /// The full menu, or the compact rail of the main destinations.
@@ -5298,7 +5748,7 @@ impl AppView {
                 d.opacity(0.25 + 0.75 * t)
             });
         // a window too narrow for the full menu always shows the rail
-        if window.viewport_size().width < px(RAIL_BELOW) {
+        if self.page_room(window) < px(RAIL_BELOW) {
             return sidebar.into_any_element();
         }
         let accent = pal(cx).accent;
@@ -5410,7 +5860,7 @@ impl AppView {
                 .left_0()
                 .right_0()
                 .bottom_0()
-                .top(chrome_height(self.tab_bar_visible()))
+                .top(chrome_height(self.tabs_at(window) == TabsAt::Row))
                 // like youtube.com, the menu slides in over a fading scrim (the animations
                 // run once per opening: a closed drawer drops their state)
                 .child(
@@ -6173,19 +6623,22 @@ impl Render for AppView {
         let is_shorts = matches!(self.route, Route::Shorts(_));
         // only on a change: writing a global notifies its observers, this view among them
         let vp = window.viewport_size();
-        let tab_bar_open = self.tab_bar_visible();
+        let tab_bar_open = self.tabs_at(window) == TabsAt::Row;
+        let side_tabs = self.side_tabs_width(window);
+        let room = vp.width - side_tabs;
         if !self.menu_is_drawer(window) {
             // widened past the breakpoint: the menu sits beside the page again
             self.drawer_open = false;
         }
         let drawer_open = self.drawer_open;
         let ui = *cx.global::<UiState>();
-        if ui.viewport != vp || ui.shorts != is_shorts || ui.tab_bar_open != tab_bar_open || ui.drawer_open != drawer_open {
+        if ui.viewport != vp || ui.shorts != is_shorts || ui.tab_bar_open != tab_bar_open || ui.drawer_open != drawer_open || ui.side_tabs != side_tabs {
             let ui = cx.global_mut::<UiState>();
             ui.viewport = vp;
             ui.shorts = is_shorts;
             ui.tab_bar_open = tab_bar_open;
             ui.drawer_open = drawer_open;
+            ui.side_tabs = side_tabs;
         }
         let app_font = store::settings_snapshot().app_font.clone();
         let root_font: SharedString = if app_font.trim().is_empty() {
@@ -6302,11 +6755,11 @@ impl Render for AppView {
         if fullscreen {
             root = root.child(page_area.size_full());
         } else {
-            let sidebar = if is_watch || vp.width < px(NO_SIDEBAR_BELOW) {
+            let sidebar = if is_watch || room < px(NO_SIDEBAR_BELOW) {
                 // on watch pages and very narrow windows the menu is only the drawer (like YouTube)
                 None
             } else {
-                Some(self.render_sized_sidebar(ui.sidebar_open && vp.width >= px(RAIL_BELOW), window, cx))
+                Some(self.render_sized_sidebar(ui.sidebar_open && room >= px(RAIL_BELOW), window, cx))
             };
             let incognito_banner = crate::incognito::active().then(|| {
                 div()
@@ -6339,11 +6792,13 @@ impl Render for AppView {
                             .on_click(|_, _, cx| set_incognito(false, cx)),
                     )
             });
+            let side_tabs = self.render_side_tabs(window, cx);
             root = root.children(self.render_tab_row(window, cx)).child(self.render_topbar(window, cx)).children(incognito_banner).child(
                 div()
                     .flex()
                     .flex_1()
                     .min_h_0()
+                    .children(side_tabs)
                     .children(sidebar)
                     .child(page_area.flex_1().min_w_0().h_full()),
             );
@@ -6468,6 +6923,23 @@ fn tip(name: &'static str, keys: &'static str) -> impl Fn(&mut Window, &mut App)
     }
 }
 
+/// `icon_button` in the toolbar's size.
+fn tool_button(id: &'static str, name: &str, cx: &App) -> Stateful<Div> {
+    let p = pal(cx);
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(rems(TOOL))
+        .rounded_full()
+        .cursor_pointer()
+        .hover(move |s| s.bg(p.hover))
+        .active(move |s| s.bg(p.pressed()))
+        .child(icon(name).size(rems(1.0625)).text_color(p.text))
+}
+
 /// Empty top-bar space that moves the window (with snap and double-click maximize).
 fn drag_gap(id: &'static str) -> Stateful<Div> {
     let gap = div()
@@ -6497,7 +6969,7 @@ fn window_controls(maximized: bool, cx: &App) -> impl IntoElement {
             .flex_none()
             .items_center()
             .justify_center()
-            .w(rems(2.875))
+            .w(rems(2.5))
             .h_full()
             .relative()
             .text_color(p.text)
@@ -6505,7 +6977,7 @@ fn window_controls(maximized: bool, cx: &App) -> impl IntoElement {
             .child(control_rect(area))
             .when(close, |d| d.hover(|s| s.bg(rgb(0xc42b1c)).text_color(white())))
             .when(!close, move |d| d.hover(move |s| s.bg(p.hover)))
-            .child(icon(icon_name).size_4().text_color(p.text))
+            .child(icon(icon_name).size_3p5().text_color(p.text))
             // Handle the click ourselves too: Windows only routes it to the caption button
             // when its hit test caught up with the cursor, which isn't always the case.
             // Stopping propagation keeps Windows from acting on it a second time.

@@ -277,6 +277,34 @@ fn card(cx: &App) -> Div {
     div().flex().flex_col().rounded_xl().bg(p.surface).px_5().py_2()
 }
 
+/// The tabs' styles as small drawings of a window's top.
+fn tab_styles(current: &str, cx: &App) -> Div {
+    use crate::ui::tab_look::{STYLES, Style, preview};
+    let p = pal(cx);
+    let current = Style::named(current);
+    div().flex().flex_wrap().gap_2().children(STYLES.iter().map(|&(name, style, label)| {
+        let active = style == current;
+        div()
+            .id(SharedString::from(format!("tab-style-{name}")))
+            .w(px(180.))
+            .p(px(4.))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .rounded_lg()
+            .border_2()
+            .border_color(if active { p.accent } else { p.border })
+            .cursor_pointer()
+            .hover(move |s| s.bg(p.hover))
+            .child(preview(style, &p))
+            .child(div().px_1().text_xs().text_center().truncate().text_color(p.text).when(active, |d| d.font_weight(FontWeight::SEMIBOLD)).child(t(label)))
+            .on_click(move |_, window, cx| {
+                store::update_settings(|s| s.tab_style = name.into());
+                after_change("tab-style", window, cx);
+            })
+    }))
+}
+
 /// The groups of a section, below each other.
 fn sections() -> Div {
     div().flex().flex_col().gap_6()
@@ -1369,12 +1397,6 @@ impl SettingsPage {
                 ))))
             .child(Self::group("Tabs", cx, |c, cx| c
                 .child(row(
-                    "Always show tab bar",
-                    "Keep the tab bar visible even when only one tab is open",
-                    switch("tbar", s.always_show_tab_bar, |s, v| s.always_show_tab_bar = v, cx),
-                    cx,
-                ))
-                .child(row(
                     "Reopen last session's tabs",
                     "Bring back the tabs that were open when Stream Tube closed. Each one loads when you go to it",
                     switch("restore-tabs", s.restore_tabs, |s, v| s.restore_tabs = v, cx),
@@ -1454,6 +1476,34 @@ impl SettingsPage {
                 ))
                 .child(row("Interface size", "", self.choice("scale", &scale_refs, s.ui_scale, |s, v| s.ui_scale = v, cx), cx))
                 .child(row("Density", "", self.choice("density", &[("compact".to_string(), "Compact"), ("default".to_string(), "Default"), ("comfortable".to_string(), "Comfortable")], s.density.clone(), |s, v| s.density = v, cx), cx))))
+            .child(Self::group("Tab bar", cx, |c, cx| c
+                .child(row(
+                    "Where the tabs are",
+                    "In the toolbar they share one row with the buttons and the search box, in a window wide enough for it",
+                    segmented("tab-place", &[("top".to_string(), "On top"), ("toolbar".to_string(), "In the toolbar"), ("side".to_string(), "On the left")], s.tab_place.clone(), |s, v| s.tab_place = v, cx),
+                    cx,
+                ))
+                // the rest of the column's settings, while it is there or searched for
+                .when(s.tab_place == "side" || QUERY.with(|q| !q.borrow().is_empty()), |c| c
+                    .child(row(
+                        "Hide the tab column",
+                        "While you don't use it. The button at the left of the toolbar opens it",
+                        segmented("tab-hide", &[("never".to_string(), "Never"), ("icons".to_string(), "Leave the icons"), ("fully".to_string(), "Hide it all")], s.tab_hide.clone(), |s, v| s.tab_hide = v, cx),
+                        cx,
+                    ))
+                    .child(row(
+                        "Open the hidden tabs by hovering",
+                        "Rest the pointer on the window's left edge or on the icons. When off, only the button opens them",
+                        switch("tab-hover", s.tab_hover, |s, v| s.tab_hover = v, cx),
+                        cx,
+                    )))
+                .child(stacked_row("Tab style", "", tab_styles(&s.tab_style, cx), cx))
+                .child(row(
+                    "Always show tab bar",
+                    "Keep the tab bar visible even when only one tab is open",
+                    switch("tbar", s.always_show_tab_bar, |s, v| s.always_show_tab_bar = v, cx),
+                    cx,
+                ))))
             .child(Self::group("Thumbnails", cx, |c, cx| c
                 .child(row("Grid columns", "", self.choice("cols", &[(0u32, "Auto"), (3, "3"), (4, "4"), (5, "5"), (6, "6")], s.grid_columns, |s, v| s.grid_columns = v, cx), cx))
                 .child(row("Thumbnail corners", "", self.choice("radius", &[(0.0f32, "Square"), (6.0, "Small"), (12.0, "Rounded"), (18.0, "Large")], s.thumb_radius, |s, v| s.thumb_radius = v, cx), cx))

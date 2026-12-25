@@ -7,6 +7,7 @@ pub mod music;
 pub mod pages;
 pub mod pip;
 pub mod slot;
+pub mod tab_look;
 pub mod transcript_menu;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod topbar_drag;

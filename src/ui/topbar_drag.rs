@@ -18,6 +18,8 @@ enum Gesture {
 pub(super) fn wrap(
     bar: Stateful<Div>,
     search: Entity<InputState>,
+    // tabs in the bar are dragged on their own
+    tabs: Rc<Cell<Bounds<Pixels>>>,
     window: &mut Window,
     cx: &mut App,
 ) -> Div {
@@ -71,6 +73,7 @@ pub(super) fn wrap(
                     && event.button == MouseButton::Left
                     && event.click_count == 1
                     && !event.modifiers.modified()
+                    && !tabs.get().contains(&event.position)
                 {
                     let input = search.read(cx);
                     let mut ready_at = Instant::now();
