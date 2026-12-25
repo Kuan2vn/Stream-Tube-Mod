@@ -2332,7 +2332,7 @@ impl PlayerView {
         let base_h = (bar_style::thickness(style, thick * 100.) - if active { 0. } else { 2. * thick.min(1.) }).max(1.);
         let sb_spans = visible_sb_spans(&segments, duration, sb_show, &sb_actions);
         // the chosen look of the played part; the plain one is drawn below as before
-        let mut styled = bar_style::played(style, bar_style::Bar { w: bar_w, h: base_h, frac, time, held: self.drag_seek.is_some(), accent, k: figure_k, tinted: st.progress_tinted, effects: st.progress_effects && st.animations });
+        let mut styled = bar_style::played(style, bar_style::Bar { w: bar_w, h: base_h, frac, time, accent, k: figure_k, tinted: st.progress_tinted, effects: st.progress_effects && st.animations });
         let mut bar = div()
             .id("seekbar")
             .relative()

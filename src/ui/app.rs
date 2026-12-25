@@ -1143,9 +1143,12 @@ mod tab_return_live {
             let r = routes(cx);
             anyhow::ensure!(r[1] == Route::Downloads && matches!(r[2], Route::Watch { .. }), "moved: {r:?}");
             anyhow::ensure!(cx.update(|cx| app.read(cx).active_tab) == 1, "the shown tab changed");
-            wait(2500, cx).await;
-            let saved: Vec<(Route, String)> = serde_json::from_str(&store::kv_get("open_tabs").unwrap_or_default())?;
-            println!("SAVED {saved:?}");
+            let (from, mut saved) = (std::time::Instant::now(), Vec::<(Route, String)>::new());
+            while saved.len() != 3 && from.elapsed().as_secs() < 12 {
+                wait(250, cx).await;
+                saved = serde_json::from_str(&store::kv_get("open_tabs").unwrap_or_default())?;
+            }
+            println!("SAVED after {:?}, {} changes: {saved:?}", from.elapsed(), cx.update(|cx| app.read(cx).tabs_changed));
             anyhow::ensure!(saved.len() == 3 && saved[2].1.contains("Bunny"), "saved: {saved:?}");
             // close the video's tab and bring it back where it was
             let at = cx.update(|cx| p.read(cx).time);

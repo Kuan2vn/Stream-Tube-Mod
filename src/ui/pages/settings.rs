@@ -699,7 +699,7 @@ impl SettingsPage {
         let accent = p.accent;
         let (tinted, effects) = { let s = store::settings_snapshot(); (s.progress_tinted, s.progress_effects && s.animations) };
         let bar_at = move |style: BarStyle, time: f64, frac: f32| {
-            let bar = bar_style::Bar { w: W, h: 4.0, frac, time, held: false, accent, k: 1.0, tinted, effects };
+            let bar = bar_style::Bar { w: W, h: 4.0, frac, time, accent, k: 1.0, tinted, effects };
             let track = div().absolute().left(px(14.)).top(px(30.)).w(px(W)).h(px(4.)).bg(hsla(0., 0., 1., 0.25));
             match bar_style::played(style, bar) {
                 Some(played) => track.children(played.trail).children(played.figure),
@@ -810,7 +810,7 @@ impl SettingsPage {
         let (tinted, effects) = (s.progress_tinted, s.progress_effects && s.animations);
         let draw = move |time: f64, frac: f32| {
             let track = div().absolute().left(px(20.)).bottom(px(26. - h / 2.)).w(px(W)).h(px(h)).bg(hsla(0., 0., 1., 0.25));
-            match bar_style::played(style, bar_style::Bar { w: W, h, frac, time, held: false, accent, k, tinted, effects }) {
+            match bar_style::played(style, bar_style::Bar { w: W, h, frac, time, accent, k, tinted, effects }) {
                 Some(played) => track.children(played.trail).children(played.figure),
                 None => {
                     let r = 6.5 * k.max(h / 10.0);

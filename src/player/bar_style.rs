@@ -129,8 +129,6 @@ pub(crate) struct Bar {
     pub frac: f32,
     /// position in the video in seconds, which moves the figure
     pub time: f64,
-    /// the handle is dragged
-    pub held: bool,
     pub accent: Hsla,
     /// how large the figure is, 1 for normal
     pub k: f32,
