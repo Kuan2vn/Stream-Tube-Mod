@@ -5,6 +5,8 @@ use super::app::{MenuContent, MenuWindow, OpenMenu};
 use super::*;
 use crate::i18n::t;
 use crate::store::{self, Settings};
+use gpui_kit::component::Sizable as _;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -44,14 +46,23 @@ impl Panel {
 
     /// Makes what is in the panel larger or smaller by `steps` of 10 %; 0 is back to normal.
     pub fn change_scale(self, steps: i32) {
-        store::update_settings(|s| {
-            let value = match self {
-                Panel::Chat => &mut s.chat_scale,
-                Panel::Queue => &mut s.queue_scale,
-            };
-            let next = if steps == 0 { 100 } else { (*value as i32 / 10 + steps) * 10 };
-            *value = (next.max(0) as u32).clamp(*SCALES.start(), *SCALES.end());
+        let now = self.percent(&store::settings_snapshot()) as i32;
+        // from 115 % the next ones are 110 and 120
+        let next = if steps == 0 { 100 } else { (if steps < 0 { (now + 9) / 10 } else { now / 10 } + steps) * 10 };
+        self.set_scale(next.max(0) as u32);
+    }
+
+    /// The size in percent, to the nearest one offered.
+    pub fn set_scale(self, percent: u32) {
+        let percent = percent.clamp(*SCALES.start(), *SCALES.end());
+        store::update_settings(|s| match self {
+            Panel::Chat => s.chat_scale = percent,
+            Panel::Queue => s.queue_scale = percent,
         });
+    }
+
+    fn percent(self, s: &Settings) -> u32 {
+        (self.scale(s) * 100.).round() as u32
     }
 
     pub fn floats(self, s: &Settings) -> bool {
@@ -258,7 +269,10 @@ pub fn scale_by_wheel(panel: Panel) -> impl IntoElement {
             });
             window.on_mouse_event(move |ev: &PinchEvent, phase, window, cx| {
                 if phase.capture() && hitbox.should_handle_scroll(window) {
-                    step(ev.delta / 0.1, cx);
+                    // the whole page, as anywhere else on it
+                    let at = window.on_screen(ev.position);
+                    page_zoom::closer(page_zoom::pinch_step(ev), at, true, window, cx);
+                    cx.stop_propagation();
                 }
             });
         },
@@ -288,14 +302,51 @@ pub struct Offer {
 }
 
 pub fn open_panel_menu(offer: Offer, pos: Point<Pixels>, window: &mut Window, cx: &mut App) {
-    let menu = cx.new(|_| PanelMenu { offer });
+    let menu = cx.new(|cx| {
+        let percent = cx.new(|cx| InputState::new(window, cx));
+        let typed = cx.subscribe_in(&percent, window, |this: &mut PanelMenu, input, ev: &InputEvent, window, cx| {
+            let value = typed_percent(&input.read(cx).value());
+            match ev {
+                // at once when it is one offered ("1" on the way to "150" isn't)
+                InputEvent::Change if value.is_some_and(|v| SCALES.contains(&v)) => this.offer.panel.set_scale(value.unwrap_or(100)),
+                InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                    if let Some(v) = value {
+                        this.offer.panel.set_scale(v);
+                    }
+                    this.show_percent(window, cx);
+                }
+                _ => return,
+            }
+            cx.refresh_windows();
+        });
+        PanelMenu { offer, percent, fresh: false, _typed: typed }
+    });
     cx.set_global(MenuWindow(Some(window.window_handle())));
-    cx.set_global(OpenMenu(Some((pos, MenuContent::View(menu.into())))));
+    cx.set_global(OpenMenu(Some((window.on_screen(pos), MenuContent::View(menu.into())))));
     cx.refresh_windows();
 }
 
 struct PanelMenu {
     offer: Offer,
+    /// the size in percent, to be typed
+    percent: Entity<InputState>,
+    /// it was just clicked into
+    fresh: bool,
+    _typed: Subscription,
+}
+
+impl PanelMenu {
+    fn show_percent(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let now = self.offer.panel.percent(&store::settings_snapshot()).to_string();
+        if self.percent.read(cx).value().as_ref() != now {
+            self.percent.update(cx, |input, cx| input.set_value(now, window, cx));
+        }
+    }
+}
+
+/// "115", "115 %".
+fn typed_percent(text: &str) -> Option<u32> {
+    text.trim().trim_end_matches('%').trim().parse().ok()
 }
 
 /// Changes the settings and draws everything with them.
@@ -307,7 +358,11 @@ fn choose(change: impl Fn(&mut Settings) + 'static) -> impl Fn(&ClickEvent, &mut
 }
 
 impl Render for PanelMenu {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // changed with the buttons, or with the wheel over the panel
+        if !self.percent.read(cx).focus_handle(cx).is_focused(window) {
+            self.show_percent(window, cx);
+        }
         let p = pal(cx);
         let s = store::settings_snapshot();
         let panel = self.offer.panel;
@@ -362,12 +417,13 @@ impl Render for PanelMenu {
             );
         }
         let step = |by: i32| {
-            move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+            cx.listener(move |this, _: &ClickEvent, window, cx| {
                 panel.change_scale(by);
+                this.show_percent(window, cx);
                 cx.refresh_windows();
-            }
+            })
         };
-        let percent = (panel.scale(&s) * 100.).round() as u32;
+        let percent = panel.percent(&s);
         menu = menu.child(title("Text and picture size")).child(
             div()
                 .mx_4()
@@ -376,7 +432,30 @@ impl Render for PanelMenu {
                 .items_center()
                 .gap_2()
                 .child(round("sp-minus", "minus").on_click(step(-1)))
-                .child(div().w(rems(3.)).flex().justify_center().child(format!("{percent}%")))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .w(rems(4.))
+                        .pl_1()
+                        .pr_2()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(p.border)
+                        .hover(move |d| d.border_color(p.text2))
+                        // a click on the number is there to type another: all of it is
+                        // selected, once the press has put the caret somewhere in it
+                        .capture_any_mouse_down(cx.listener(|this, _, window, cx| {
+                            this.fresh = !this.percent.read(cx).focus_handle(cx).is_focused(window);
+                        }))
+                        .capture_any_mouse_up(cx.listener(|this, _, window, cx| {
+                            if std::mem::take(&mut this.fresh) {
+                                cx.defer_in(window, |this, window, cx| this.percent.update(cx, |input, cx| input.select_all(window, cx)));
+                            }
+                        }))
+                        .child(div().flex_1().min_w_0().child(Input::new(&self.percent).xsmall().appearance(false).text_align(TextAlign::Right)))
+                        .child(div().flex_none().child("%")),
+                )
                 .child(round("sp-plus", "plus").on_click(step(1)))
                 .child(div().flex_1())
                 .when(percent != 100, |d| {
@@ -453,6 +532,11 @@ mod tests {
         // as small as it gets, the left edge still where it was
         let least = at.dragged(Grip::Edges { left: false, right: true, bottom: true }, -900., -900., PAGE);
         assert_eq!((least.right + least.w, least.w, least.h), (500., SMALLEST.0, SMALLEST.1));
+    }
+
+    #[::core::prelude::v1::test]
+    fn a_typed_percent() {
+        assert_eq!(["115", " 115 % ", "80%", "", "abc", "-5", "1.5"].map(typed_percent), [Some(115), Some(115), Some(80), None, None, None, None]);
     }
 
     #[::core::prelude::v1::test]

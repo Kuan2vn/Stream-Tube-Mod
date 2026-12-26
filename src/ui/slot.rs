@@ -65,7 +65,12 @@ pub fn dismiss_scroll_mini(cx: &mut App) -> bool {
 pub fn scroll_probe() -> impl IntoElement {
     canvas(
         |b, window, cx| {
-            let away = b.bottom() <= window.content_mask().bounds.top();
+            // (looking closer at the comments doesn't scroll the video away)
+            let top = match (window.magnify(), cx.global::<PageClip>().0.get()) {
+                (Some(_), Some(page)) => page.top(),
+                _ => window.content_mask().bounds.top(),
+            };
+            let away = b.bottom() <= top;
             if cx.try_global::<ScrollMini>().is_some_and(|m| m.away) != away {
                 cx.set_global(ScrollMini { away, dismissed: false });
                 // `Shell` already drew this frame with the old value
@@ -125,7 +130,7 @@ impl IntoElement for SlotFollower {
 
 impl Element for SlotFollower {
     type RequestLayoutState = ();
-    type PrepaintState = bool;
+    type PrepaintState = (bool, Option<Magnify>);
 
     fn id(&self) -> Option<ElementId> {
         None
@@ -157,18 +162,22 @@ impl Element for SlotFollower {
         _: &mut (),
         window: &mut Window,
         cx: &mut App,
-    ) -> bool {
+    ) -> (bool, Option<Magnify>) {
         let Some(slot) = self.slot.get() else {
             window.request_animation_frame();
-            return false;
+            return (false, None);
         };
         // The page records the slot during prepaint, so lay out the player
         // against that size in the same frame.
         let mask = self.mask();
-        window.with_content_mask(mask, |window| {
-            self.child.prepaint_as_root(slot.origin, slot.size.map(AvailableSpace::Definite), window, cx);
+        // what is drawn over the page is enlarged with it
+        let magnify = self.clip.as_ref().and_then(|_| crate::ui::page_zoom::magnify(window, cx));
+        window.with_magnify(magnify, |window| {
+            window.with_content_mask(mask, |window| {
+                self.child.prepaint_as_root(slot.origin, slot.size.map(AvailableSpace::Definite), window, cx);
+            })
         });
-        true
+        (true, magnify)
     }
 
     fn paint(
@@ -177,13 +186,13 @@ impl Element for SlotFollower {
         _inspector_id: Option<&InspectorElementId>,
         _bounds: Bounds<Pixels>,
         _: &mut (),
-        ready: &mut bool,
+        (ready, magnify): &mut (bool, Option<Magnify>),
         window: &mut Window,
         cx: &mut App,
     ) {
         if *ready {
             let mask = self.mask();
-            window.with_content_mask(mask, |window| self.child.paint(window, cx));
+            window.with_magnify(*magnify, |window| window.with_content_mask(mask, |window| self.child.paint(window, cx)));
         }
     }
 }

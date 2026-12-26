@@ -4,6 +4,7 @@ pub mod cards;
 pub(crate) mod history;
 pub mod image_cache;
 pub mod music;
+pub mod page_zoom;
 pub mod pages;
 pub mod pip;
 pub mod side_panel;

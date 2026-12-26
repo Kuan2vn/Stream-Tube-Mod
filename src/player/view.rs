@@ -662,6 +662,11 @@ impl PlayerView {
         shown.then_some(((area.width.into(), area.height.into()), picture))
     }
 
+    /// For the page around it: None when the picture can't be zoomed, else whether it is.
+    pub(crate) fn zoom_offered(&self, cx: &App) -> Option<bool> {
+        self.zoomable(cx).map(|_| self.zoom_to.on())
+    }
+
     /// `times` as close to what is under the pointer. `at_once` for fingers, which are
     /// smooth by themselves.
     fn zoom_by(&mut self, times: f32, at: Point<Pixels>, at_once: bool, cx: &mut Context<Self>) {
@@ -691,11 +696,8 @@ impl PlayerView {
         let Some((area, picture)) = self.zoomable(cx) else { return false };
         match ev.delta {
             _ if ev.modifiers.control => {
-                let (by, at_once) = match ev.delta {
-                    ScrollDelta::Lines(d) => (d.y.clamp(-6.0, 6.0) * 0.075, false),
-                    ScrollDelta::Pixels(d) => (f32::from(d.y) * 0.005, true),
-                };
-                self.zoom_by(by.exp(), ev.position, at_once, cx);
+                let (times, at_once) = crate::ui::page_zoom::wheel_step(ev.delta);
+                self.zoom_by(times, ev.position, at_once, cx);
             }
             ScrollDelta::Pixels(d) if self.zoom_to.on() => {
                 self.zoom_to = self.zoom_to.moved((d.x.into(), d.y.into()), area, picture);
@@ -872,6 +874,11 @@ impl Render for PlayerView {
         let ui = *cx.global::<UiState>();
         let scale = window.scale_factor();
         let zoom = self.ease_zoom(video.as_ref().map(|v| v.id.as_str()), window, cx);
+        // drawn as sharp as it shows, also on an enlarged page
+        let detail = {
+            let page = if mini || self.pip { 1.0 } else { crate::ui::page_zoom::now() };
+            aspect::Zoom { by: zoom.by * page, ..zoom }.detail()
+        };
         let fitted = self.picture.clone();
         let pl = self.player.read(cx);
         let view = cx.entity().downgrade();
@@ -922,8 +929,8 @@ impl Render for PlayerView {
                             // renders above 1080p when the player is that large (#370).
                             let (vw, vh) = (vsize.0 as f32, vsize.1 as f32);
                             if vw > 0.0 && vh > 0.0 {
-                                let aw = f32::from(bounds.size.width) * scale * zoom.detail();
-                                let ah = f32::from(bounds.size.height) * scale * zoom.detail();
+                                let aw = f32::from(bounds.size.width) * scale * detail;
+                                let ah = f32::from(bounds.size.height) * scale * detail;
                                 // cropping modes enlarge a part of the frame
                                 let crops = matches!(aspect, aspect::Mode::Auto | aspect::Mode::Ratio(_));
                                 // Mini-player and PiP are too small for native-size frames to
@@ -1056,7 +1063,7 @@ impl Render for PlayerView {
                     this.zoom_wheel(ev, cx);
                 }))
                 .on_pinch(cx.listener(|this, ev: &PinchEvent, _, cx| {
-                    this.zoom_by(1.0 + ev.delta.max(-0.9), ev.position, true, cx);
+                    this.zoom_by(crate::ui::page_zoom::pinch_step(ev), ev.position, true, cx);
                     cx.stop_propagation();
                 }))
             })

@@ -152,7 +152,7 @@ fn vi_custom_extra(source: &str) -> Option<&'static str> {
         "Text and picture size" => "Cỡ chữ và ảnh",
         "Clear the list" => "Xoá danh sách phát này",
         "Show the whole picture" => "Xem lại toàn bộ hình",
-        "The wheel with Ctrl, or a pinch on the touchpad, always zooms the picture" => "Ctrl + lăn chuột, hoặc chụm hai ngón trên touchpad, luôn dùng để phóng to hình",
+        "The wheel with Ctrl, or a pinch on the touchpad, always zooms: the picture over the video, the page elsewhere" => "Ctrl + lăn chuột, hoặc chụm hai ngón trên touchpad, luôn dùng để phóng to: hình nếu ở trên video, cả trang nếu ở chỗ khác",
         "End of video" => "Hết video này",
         "{0} min" => "{0} phút",
         "Sleep timer: playback paused" => "Hẹn giờ tắt: đã tạm dừng phát",

@@ -1750,7 +1750,7 @@ impl SettingsPage {
                 .child(row("Speed button on the player", "Shows the speed on the player bar; scroll over it to change, click for normal", switch("speed-btn", s.speed_button, |s, v| s.speed_button = v, cx), cx))
                 .child(row("Picture button on the player", "Brightness and tint, with preset effects", switch("picture-btn", s.picture_button, |s, v| s.picture_button = v, cx), cx))
                 .child(row("Double-click for fullscreen", "", switch("dcf", s.double_click_fullscreen, |s, v| s.double_click_fullscreen = v, cx), cx))
-                .child(row("Scroll over video to change volume", "The wheel with Ctrl, or a pinch on the touchpad, always zooms the picture", switch("video-wheel-volume", s.video_wheel_volume, |s, v| s.video_wheel_volume = v, cx), cx))))
+                .child(row("Scroll over video to change volume", "The wheel with Ctrl, or a pinch on the touchpad, always zooms: the picture over the video, the page elsewhere", switch("video-wheel-volume", s.video_wheel_volume, |s, v| s.video_wheel_volume = v, cx), cx))))
             .child(Self::group("Layout", cx, |c, cx| c
                 .child(row("Theater mode", "Use the wider player layout when opening a video", switch("theater-mode", s.theater_mode, |s, v| s.theater_mode = v, cx), cx))
                 .child(row("Smaller player", "The video takes less of the page and Up next gets larger pictures, as on youtube.com. Not in theater mode", switch("compact-player", s.compact_player, |s, v| s.compact_player = v, cx), cx))

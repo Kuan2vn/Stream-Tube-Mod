@@ -2038,6 +2038,7 @@ pub struct PlatformInputHandler {
     cx: AsyncWindowContext,
     handler: Box<dyn InputHandler>,
     focus_id: Option<crate::FocusId>,
+    magnify: Option<crate::Magnify>,
 }
 
 #[expect(missing_docs)]
@@ -2054,7 +2055,14 @@ impl PlatformInputHandler {
             cx,
             handler,
             focus_id: None,
+            magnify: None,
         }
+    }
+
+    /// Stream Tube patch: the text is in a magnified part of the window.
+    pub(crate) fn with_magnify(mut self, magnify: Option<crate::Magnify>) -> Self {
+        self.magnify = magnify;
+        self
     }
 
     pub(crate) fn with_focus(mut self, focus_id: crate::FocusId) -> Self {
@@ -2152,6 +2160,10 @@ impl PlatformInputHandler {
             .update(|window, cx| self.handler.bounds_for_range(range_utf16, window, cx))
             .ok()
             .flatten()
+            .map(|b| match self.magnify {
+                Some(m) => Bounds::from_corners(m.to_screen(b.origin), m.to_screen(b.bottom_right())),
+                None => b,
+            })
     }
 
     pub fn selection_bounds_for_range(&mut self, range_utf16: Range<usize>) -> Vec<Bounds<Pixels>> {

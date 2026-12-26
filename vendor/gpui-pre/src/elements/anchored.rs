@@ -111,7 +111,8 @@ impl ParentElement for Anchored {
 
 impl Element for Anchored {
     type RequestLayoutState = AnchoredState;
-    type PrepaintState = ();
+    /// Stream Tube patch: in a magnified part of the window, how it keeps its usual size
+    type PrepaintState = Option<crate::Magnify>;
 
     fn id(&self) -> Option<crate::ElementId> {
         None
@@ -153,9 +154,9 @@ impl Element for Anchored {
         request_layout: &mut Self::RequestLayoutState,
         window: &mut Window,
         cx: &mut App,
-    ) {
+    ) -> Option<crate::Magnify> {
         if request_layout.child_layout_ids.is_empty() {
-            return;
+            return None;
         }
 
         let children_bounds = request_layout
@@ -178,9 +179,20 @@ impl Element for Anchored {
             self.offset,
         );
 
-        let limits = Bounds {
-            origin: Point::default(),
-            size: window.viewport_size(),
+        // Stream Tube patch: a menu at the pointer has its usual size where the window is
+        // magnified, a list below its button is as large as that one.
+        let magnify = match self.placement {
+            Placement::InPlace => None,
+            _ => window.unmagnified(origin, window.on_screen(origin)),
+        };
+        let limits = {
+            let window_bounds = Bounds {
+                origin: Point::default(),
+                size: window.viewport_size(),
+            };
+            magnify
+                .or(window.magnify())
+                .map_or(window_bounds, |m| m.bounds_from_screen(window_bounds))
         };
 
         if let Placement::Attached { target, mut corner } = self.placement {
@@ -284,11 +296,14 @@ impl Element for Anchored {
         let offset = desired.origin - bounds.origin;
         let offset = point(offset.x.round(), offset.y.round());
 
-        window.with_element_offset(offset, |window| {
-            for child in &mut self.children {
-                child.prepaint(window, cx);
-            }
-        })
+        window.with_magnify(magnify, |window| {
+            window.with_element_offset(offset, |window| {
+                for child in &mut self.children {
+                    child.prepaint(window, cx);
+                }
+            })
+        });
+        magnify
     }
 
     fn paint(
@@ -297,13 +312,15 @@ impl Element for Anchored {
         _inspector_id: Option<&InspectorElementId>,
         _bounds: crate::Bounds<crate::Pixels>,
         _request_layout: &mut Self::RequestLayoutState,
-        _prepaint: &mut Self::PrepaintState,
+        magnify: &mut Self::PrepaintState,
         window: &mut Window,
         cx: &mut App,
     ) {
-        for child in &mut self.children {
-            child.paint(window, cx);
-        }
+        window.with_magnify(*magnify, |window| {
+            for child in &mut self.children {
+                child.paint(window, cx);
+            }
+        })
     }
 }
 

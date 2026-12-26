@@ -68,6 +68,7 @@ use std::{
 use uuid::Uuid;
 
 pub(crate) mod a11y;
+mod magnify;
 mod prompts;
 
 pub use a11y::A11ySubtreeBuilder;
@@ -79,6 +80,7 @@ use crate::util::{
     atomic_incr_if_not_zero, ceil_to_device_pixel, floor_to_device_pixel, round_half_toward_zero,
     round_half_toward_zero_f64, round_stroke_to_device_pixel, round_to_device_pixel,
 };
+pub use magnify::Magnify;
 pub use prompts::*;
 
 /// Default window size used when no explicit size is provided.
@@ -279,6 +281,10 @@ impl WindowInvalidator {
             matches!(self.inner.borrow().draw_phase, DrawPhase::Paint),
             "this method can only be called during paint"
         );
+    }
+
+    pub fn painting(&self) -> bool {
+        matches!(self.inner.borrow().draw_phase, DrawPhase::Paint)
     }
 
     #[track_caller]
@@ -828,6 +834,19 @@ impl HitboxId {
     }
 }
 
+/// Stream Tube patch: where a letter made for another size goes.
+fn stretched(
+    origin: Point<ScaledPixels>,
+    raster: Point<DevicePixels>,
+    tile: Size<DevicePixels>,
+    by: f32,
+) -> Bounds<ScaledPixels> {
+    Bounds {
+        origin: origin + raster.map(|v| ScaledPixels(v.0 as f32 * by)),
+        size: tile.map(|v| ScaledPixels(v.0 as f32 * by)),
+    }
+}
+
 /// A rectangular region that potentially blocks hitboxes inserted prior.
 /// See [Window::insert_hitbox] for more details.
 #[derive(Clone, Debug, Deref)]
@@ -841,6 +860,8 @@ pub struct Hitbox {
     pub content_mask: ContentMask<Pixels>,
     /// Flags that specify hitbox behavior.
     pub behavior: HitboxBehavior,
+    /// Stream Tube patch: how the part of the window it is in is magnified.
+    pub magnify: Option<Magnify>,
 }
 
 impl Hitbox {
@@ -1031,6 +1052,7 @@ pub(crate) struct DeferredDraw {
     rem_size: Pixels,
     element: Option<AnyElement>,
     absolute_offset: Point<Pixels>,
+    magnify: Option<Magnify>,
     prepaint_range: Range<PrepaintStateIndex>,
     paint_range: Range<PaintIndex>,
     /// The entities the deferred element accessed while it was last drawn, in
@@ -1043,7 +1065,7 @@ pub(crate) struct Frame {
     pub(crate) window_active: bool,
     pub(crate) element_states: FxHashMap<(GlobalElementId, TypeId), ElementStateBox>,
     accessed_element_states: Vec<(GlobalElementId, TypeId)>,
-    pub(crate) mouse_listeners: Vec<Option<AnyMouseListener>>,
+    pub(crate) mouse_listeners: Vec<Option<(Option<Magnify>, AnyMouseListener)>>,
     pub(crate) dispatch_tree: DispatchTree,
     pub(crate) scene: Scene,
     pub(crate) hitboxes: Vec<Hitbox>,
@@ -1171,7 +1193,7 @@ impl Frame {
         let mut hit_test = HitTest::default();
         for hitbox in self.hitboxes.iter().rev() {
             let bounds = hitbox.bounds.intersect(&hitbox.content_mask.bounds);
-            if bounds.contains(&position) {
+            if bounds.contains(&hitbox.magnify.map_or(position, |m| m.from_screen(position))) {
                 hit_test.ids.push(hitbox.id);
                 if !set_hover_hitbox_count
                     && hitbox.behavior == HitboxBehavior::BlockMouseExceptScroll
@@ -1288,6 +1310,10 @@ pub struct Window {
     long_press_timer: Option<Task<()>>,
     long_press_capture: Option<EntityId>,
     pub(crate) refreshing: bool,
+    /// Stream Tube patch: see `magnify.rs`
+    magnify: Option<Magnify>,
+    magnified_tiles: FxHashSet<crate::AtlasKey>,
+    magnified_stale: Vec<crate::AtlasKey>,
     pub(crate) activation_observers: SingleSubscriberSet<AnyObserver>,
     pub(crate) focus: Option<FocusId>,
     focus_enabled: bool,
@@ -2412,6 +2438,9 @@ impl Window {
             long_press_timer: None,
             long_press_capture: None,
             refreshing: false,
+            magnify: None,
+            magnified_tiles: FxHashSet::default(),
+            magnified_stale: Vec::new(),
             activation_observers: SingleSubscriberSet::new(),
             focus: None,
             focus_enabled: true,
@@ -3325,7 +3354,11 @@ impl Window {
     /// return 2.0 for a "retina" display, indicating that each logical pixel should actually
     /// be rendered as two pixels on screen.
     pub fn scale_factor(&self) -> f32 {
-        self.scale_factor
+        // Stream Tube patch: what is magnified is painted larger (it is laid out as usual)
+        match self.magnify {
+            Some(m) if self.invalidator.painting() => self.scale_factor * m.by,
+            _ => self.scale_factor,
+        }
     }
 
     /// Overrides the display scale factor for tests.
@@ -3460,7 +3493,7 @@ impl Window {
         self.invalidator.debug_assert_paint();
         let underline = self.underline(origin, width, style);
         if exclusions.is_empty() {
-            self.next_frame.scene.insert_primitive(underline);
+            self.insert_primitive(underline);
             return;
         }
 
@@ -3478,13 +3511,13 @@ impl Window {
             })
             .collect::<SmallVec<[_; 4]>>();
         if exclusions.is_empty() {
-            self.next_frame.scene.insert_primitive(underline);
+            self.insert_primitive(underline);
             return;
         }
         exclusions.sort_unstable_by_key(|span| span.start);
 
         let mut paint_span = |start, end| {
-            self.next_frame.scene.insert_primitive(Underline {
+            self.insert_primitive(Underline {
                 content_mask: ContentMask {
                     bounds: Bounds::from_corners(
                         point(start, bounds.top()),
@@ -3596,7 +3629,7 @@ impl Window {
 
     /// The position of the mouse relative to the window.
     pub fn mouse_position(&self) -> Point<Pixels> {
-        self.mouse_position
+        self.magnify.map_or(self.mouse_position, |m| m.from_screen(self.mouse_position))
     }
 
     /// Captures the pointer for the given hitbox. While captured, all mouse move and mouse up
@@ -3672,6 +3705,7 @@ impl Window {
         if self.platform_window.prepare_frame() {
             self.refresh();
         }
+        self.drop_stale_text();
         self.invalidate_entities();
         cx.entities.clear_accessed();
         debug_assert!(self.rendered_entity_stack.is_empty());
@@ -4146,6 +4180,7 @@ impl Window {
                     )
                 };
                 self.next_frame.dispatch_tree.set_active_node(parent_node);
+                self.magnify = self.next_frame.deferred_draws[deferred_draw_ix].magnify;
 
                 let prepaint_start = self.prepaint_index();
                 if let Some(mut element) = element {
@@ -4175,6 +4210,7 @@ impl Window {
                     prepaint_start..prepaint_end;
             }
 
+            self.magnify = None;
             self.element_id_stack.clear();
             self.text_style_stack.clear();
             round_start = round_end;
@@ -4199,6 +4235,7 @@ impl Window {
             self.next_frame
                 .dispatch_tree
                 .set_active_node(deferred_draw.parent_node);
+            self.magnify = deferred_draw.magnify;
 
             let paint_start = self.paint_index();
             let content_mask = deferred_draw.content_mask;
@@ -4219,6 +4256,7 @@ impl Window {
             let paint_end = self.paint_index();
             deferred_draw.paint_range = paint_start..paint_end;
         }
+        self.magnify = None;
         self.next_frame.deferred_draws = deferred_draws;
         self.element_id_stack.clear();
     }
@@ -4286,6 +4324,7 @@ impl Window {
                     priority: deferred_draw.priority,
                     element: None,
                     absolute_offset: deferred_draw.absolute_offset,
+                    magnify: deferred_draw.magnify,
                     prepaint_range: deferred_draw.prepaint_range.clone(),
                     paint_range: deferred_draw.paint_range.clone(),
                     accessed_entities: deferred_draw.accessed_entities.clone(),
@@ -4563,10 +4602,7 @@ impl Window {
             .last()
             .cloned()
             .unwrap_or_else(|| ContentMask {
-                bounds: Bounds {
-                    origin: Point::default(),
-                    size: self.viewport_size,
-                },
+                bounds: self.outer_mask(),
             })
     }
 
@@ -4769,6 +4805,7 @@ impl Window {
             priority,
             element: Some(element),
             absolute_offset,
+            magnify: self.magnify,
             prepaint_range: PrepaintStateIndex::default()..PrepaintStateIndex::default(),
             paint_range: PaintIndex::default()..PaintIndex::default(),
             accessed_entities: FxHashSet::default(),
@@ -4786,9 +4823,10 @@ impl Window {
         let content_mask = self.content_mask();
         let clipped_bounds = bounds.intersect(&content_mask.bounds);
         if !clipped_bounds.is_empty() {
+            let layer = self.shifted(self.cover_bounds(clipped_bounds));
             self.next_frame
                 .scene
-                .push_layer(self.cover_bounds(clipped_bounds));
+                .push_layer(layer);
         }
 
         let result = f(self);
@@ -4823,7 +4861,7 @@ impl Window {
                 continue;
             }
             let shadow_bounds = (bounds + shadow.offset).dilate(shadow.spread_radius);
-            self.next_frame.scene.insert_primitive(Shadow {
+            self.insert_primitive(Shadow {
                 order: 0,
                 blur_radius: shadow.blur_radius.scale(scale_factor),
                 bounds: self.cover_bounds(shadow_bounds),
@@ -4868,7 +4906,7 @@ impl Window {
                 bottom_right: (corner_radii.bottom_right - shadow.spread_radius).max(zero),
                 bottom_left: (corner_radii.bottom_left - shadow.spread_radius).max(zero),
             };
-            self.next_frame.scene.insert_primitive(Shadow {
+            self.insert_primitive(Shadow {
                 order: 0,
                 blur_radius: shadow.blur_radius.scale(scale_factor),
                 bounds: self.cover_bounds(hole),
@@ -4949,7 +4987,7 @@ impl Window {
         };
 
         if !quad.background.is_transparent() {
-            self.next_frame.scene.insert_primitive(quad);
+            self.insert_primitive(quad);
             return;
         }
 
@@ -4959,7 +4997,7 @@ impl Window {
         let inner_bounds = Self::largest_border_interior(&quad);
 
         if inner_bounds.is_empty() {
-            self.next_frame.scene.insert_primitive(quad);
+            self.insert_primitive(quad);
             return;
         }
 
@@ -4989,7 +5027,7 @@ impl Window {
         for strip in strips {
             let content_mask_bounds = quad.content_mask.bounds.intersect(&strip);
             if !content_mask_bounds.is_empty() {
-                self.next_frame.scene.insert_primitive(Quad {
+                self.insert_primitive(Quad {
                     content_mask: ContentMask {
                         bounds: content_mask_bounds,
                     },
@@ -5011,9 +5049,7 @@ impl Window {
         path.content_mask = content_mask;
         let color: Background = color.into();
         path.color = color.opacity(opacity);
-        self.next_frame
-            .scene
-            .insert_primitive(path.scale(scale_factor));
+        self.insert_primitive(path.scale(scale_factor));
     }
 
     /// Paint an underline into the scene for the next frame at the current z-index.
@@ -5027,7 +5063,7 @@ impl Window {
     ) {
         self.invalidator.debug_assert_paint();
         let underline = self.underline(origin, width, style);
-        self.next_frame.scene.insert_primitive(underline);
+        self.insert_primitive(underline);
     }
 
     /// Paint a strikethrough into the scene for the next frame at the current z-index.
@@ -5049,7 +5085,7 @@ impl Window {
         };
         let opacity = self.element_opacity();
 
-        self.next_frame.scene.insert_primitive(Underline {
+        self.insert_primitive(Underline {
             order: 0,
             pad: 0,
             bounds,
@@ -5088,10 +5124,12 @@ impl Window {
             round_half_toward_zero(glyph_origin.y.0 * SUBPIXEL_VARIANTS_Y as f32)
                 / SUBPIXEL_VARIANTS_Y as f32,
         );
-        let subpixel_variant = Point::new(
+        // Stream Tube patch: while a magnification changes, letters are stretched
+        let (text_scale, stretch) = self.text_scale();
+        let subpixel_variant = if stretch != 1. { Point::default() } else { Point::new(
             (quantized_origin.x.fract() * SUBPIXEL_VARIANTS_X as f32) as u8,
             (quantized_origin.y.fract() * SUBPIXEL_VARIANTS_Y as f32) as u8,
-        );
+        ) };
         let integer_origin = quantized_origin.map(|c| ScaledPixels(c.trunc()));
         let subpixel_rendering = self.should_use_subpixel_rendering(font_id, font_size);
         let dilation = self.text_system().glyph_dilation_for_color(color);
@@ -5100,7 +5138,7 @@ impl Window {
             glyph_id,
             font_size,
             subpixel_variant,
-            scale_factor,
+            scale_factor: text_scale,
             is_emoji: false,
             subpixel_rendering,
             dilation,
@@ -5115,14 +5153,19 @@ impl Window {
                     Ok(Some((size, Cow::Owned(bytes))))
                 })?
                 .expect("Callback above only errors or returns Some");
-            let bounds = Bounds {
-                origin: integer_origin + raster_bounds.origin.map(Into::into),
-                size: tile.bounds.size.map(Into::into),
+            self.note_magnified(params.clone());
+            let bounds = if stretch != 1. {
+                stretched(glyph_origin, raster_bounds.origin, tile.bounds.size, stretch)
+            } else {
+                Bounds {
+                    origin: integer_origin + raster_bounds.origin.map(Into::into),
+                    size: tile.bounds.size.map(Into::into),
+                }
             };
             let content_mask = self.snapped_content_mask();
 
             if subpixel_rendering {
-                self.next_frame.scene.insert_primitive(SubpixelSprite {
+                self.insert_primitive(SubpixelSprite {
                     order: 0,
                     pad: 0,
                     bounds,
@@ -5132,7 +5175,7 @@ impl Window {
                     transformation: TransformationMatrix::unit(),
                 });
             } else {
-                self.next_frame.scene.insert_primitive(MonochromeSprite {
+                self.insert_primitive(MonochromeSprite {
                     order: 0,
                     pad: 0,
                     bounds,
@@ -5185,12 +5228,13 @@ impl Window {
         let scale_factor = self.scale_factor();
         let glyph_origin = origin.scale(scale_factor);
         let integer_origin = glyph_origin.map(|c| ScaledPixels(round_half_toward_zero(c.0)));
+        let (text_scale, stretch) = self.text_scale();
         let params = RenderGlyphParams {
             font_id,
             glyph_id,
             font_size,
             subpixel_variant: Default::default(),
-            scale_factor,
+            scale_factor: text_scale,
             is_emoji: true,
             subpixel_rendering: false,
             dilation: 0,
@@ -5206,14 +5250,19 @@ impl Window {
                 })?
                 .expect("Callback above only errors or returns Some");
 
-            let bounds = Bounds {
-                origin: integer_origin + raster_bounds.origin.map(Into::into),
-                size: tile.bounds.size.map(Into::into),
+            self.note_magnified(params.clone());
+            let bounds = if stretch != 1. {
+                stretched(glyph_origin, raster_bounds.origin, tile.bounds.size, stretch)
+            } else {
+                Bounds {
+                    origin: integer_origin + raster_bounds.origin.map(Into::into),
+                    size: tile.bounds.size.map(Into::into),
+                }
             };
             let content_mask = self.snapped_content_mask();
             let opacity = self.element_opacity();
 
-            self.next_frame.scene.insert_primitive(PolychromeSprite {
+            self.insert_primitive(PolychromeSprite {
                 order: 0,
                 pad: 0,
                 grayscale: false.into(),
@@ -5244,10 +5293,11 @@ impl Window {
         let element_opacity = self.element_opacity();
         let bounds = self.snap_bounds(bounds);
 
+        let (_, stretch) = self.text_scale();
         let params = RenderSvgParams {
             path,
             size: bounds.size.map(|pixels| {
-                DevicePixels::from((pixels.0 * SMOOTH_SVG_SCALE_FACTOR).ceil() as i32)
+                DevicePixels::from((pixels.0 / stretch * SMOOTH_SVG_SCALE_FACTOR).ceil() as i32)
             }),
         };
 
@@ -5263,23 +5313,24 @@ impl Window {
         else {
             return Ok(());
         };
+        self.note_magnified(params.clone());
         let content_mask = self.snapped_content_mask();
         let svg_bounds = Bounds {
             origin: bounds.center()
                 - Point::new(
-                    ScaledPixels(tile.bounds.size.width.0 as f32 / SMOOTH_SVG_SCALE_FACTOR / 2.),
-                    ScaledPixels(tile.bounds.size.height.0 as f32 / SMOOTH_SVG_SCALE_FACTOR / 2.),
+                    ScaledPixels(tile.bounds.size.width.0 as f32 / SMOOTH_SVG_SCALE_FACTOR / 2. * stretch),
+                    ScaledPixels(tile.bounds.size.height.0 as f32 / SMOOTH_SVG_SCALE_FACTOR / 2. * stretch),
                 ),
             size: tile
                 .bounds
                 .size
-                .map(|value| ScaledPixels(value.0 as f32 / SMOOTH_SVG_SCALE_FACTOR)),
+                .map(|value| ScaledPixels(value.0 as f32 / SMOOTH_SVG_SCALE_FACTOR * stretch)),
         };
         let final_bounds = svg_bounds
             .map_origin(|value| ScaledPixels(round_half_toward_zero(value.0)))
             .map_size(|size| size.ceil());
 
-        self.next_frame.scene.insert_primitive(MonochromeSprite {
+        self.insert_primitive(MonochromeSprite {
             order: 0,
             pad: 0,
             bounds: final_bounds,
@@ -5410,7 +5461,7 @@ impl Window {
             .scale(self.scale_factor());
         let opacity = self.element_opacity();
 
-        self.next_frame.scene.insert_primitive(PolychromeSprite {
+        self.insert_primitive(PolychromeSprite {
             order: 0,
             pad: light,
             grayscale: grayscale.into(),
@@ -5438,7 +5489,7 @@ impl Window {
 
         let bounds = self.snap_bounds(bounds);
         let content_mask = self.snapped_content_mask();
-        self.next_frame.scene.insert_primitive(PaintSurface {
+        self.insert_primitive(PaintSurface {
             order: 0,
             bounds,
             content_mask,
@@ -5578,6 +5629,7 @@ impl Window {
             bounds,
             content_mask,
             behavior,
+            magnify: self.magnify,
         };
         self.next_frame.hitboxes.push(hitbox.clone());
         hitbox
@@ -5674,7 +5726,9 @@ impl Window {
         if focus_handle.is_focused(self) {
             let cx = self.to_async(cx);
             self.next_frame.input_handlers.push(Some(
-                PlatformInputHandler::new(cx, Box::new(input_handler)).with_focus(focus_handle.id),
+                PlatformInputHandler::new(cx, Box::new(input_handler))
+                    .with_focus(focus_handle.id)
+                    .with_magnify(self.magnify),
             ));
         }
     }
@@ -5732,13 +5786,16 @@ impl Window {
     ) {
         self.invalidator.debug_assert_paint();
 
-        self.next_frame.mouse_listeners.push(Some(Box::new(
+        let listener: AnyMouseListener = Box::new(
             move |event: &dyn Any, phase: DispatchPhase, window: &mut Window, cx: &mut App| {
                 if let Some(event) = event.downcast_ref() {
                     listener(event, phase, window, cx)
                 }
             },
-        )));
+        );
+        self.next_frame
+            .mouse_listeners
+            .push(Some((self.magnify, listener)));
     }
 
     /// Register a key event listener on this node for the next frame. The type of event
@@ -6248,11 +6305,29 @@ impl Window {
 
         let mut mouse_listeners = mem::take(&mut self.rendered_frame.mouse_listeners);
 
+        // Stream Tube patch: listeners in a magnified part get the event as it is there.
+        let mut magnified: SmallVec<[(Magnify, Option<Box<dyn Any>>); 2]> = SmallVec::new();
+        let mut call = |(magnify, listener): &mut (Option<Magnify>, AnyMouseListener),
+                        phase: DispatchPhase,
+                        window: &mut Window,
+                        cx: &mut App| {
+            let Some(m) = *magnify else {
+                return listener(event, phase, window, cx);
+            };
+            let ix = magnified.iter().position(|(known, _)| *known == m).unwrap_or_else(|| {
+                magnified.push((m, m.event(event)));
+                magnified.len() - 1
+            });
+            window.magnify = Some(m);
+            listener(magnified[ix].1.as_deref().unwrap_or(event), phase, window, cx);
+            window.magnify = None;
+        };
+
         // Capture phase, events bubble from back to front. Handlers for this phase are used for
         // special purposes, such as detecting events outside of a given Bounds.
         for listener in &mut mouse_listeners {
             let listener = listener.as_mut().unwrap();
-            listener(event, DispatchPhase::Capture, self, cx);
+            call(listener, DispatchPhase::Capture, self, cx);
             if !cx.propagate_event {
                 break;
             }
@@ -6262,7 +6337,7 @@ impl Window {
         if cx.propagate_event {
             for listener in mouse_listeners.iter_mut().rev() {
                 let listener = listener.as_mut().unwrap();
-                listener(event, DispatchPhase::Bubble, self, cx);
+                call(listener, DispatchPhase::Bubble, self, cx);
                 if !cx.propagate_event {
                     break;
                 }

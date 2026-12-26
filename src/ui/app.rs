@@ -651,14 +651,14 @@ impl Global for MenuWindow {}
 
 pub fn open_menu(pos: Point<Pixels>, items: Vec<MenuItem>, window: &mut Window, cx: &mut App) {
     cx.set_global(MenuWindow(Some(window.window_handle())));
-    cx.set_global(OpenMenu(Some((pos, MenuContent::Items(items)))));
+    cx.set_global(OpenMenu(Some((window.on_screen(pos), MenuContent::Items(items)))));
     cx.refresh_windows();
 }
 
 /// Opens the video's right-click menu, styled like youtube.com's player menu.
 pub fn open_player_menu(pos: Point<Pixels>, items: Vec<MenuItem>, window: &mut Window, cx: &mut App) {
     cx.set_global(MenuWindow(Some(window.window_handle())));
-    cx.set_global(OpenMenu(Some((pos, MenuContent::Player(items)))));
+    cx.set_global(OpenMenu(Some((window.on_screen(pos), MenuContent::Player(items)))));
     cx.refresh_windows();
 }
 
@@ -1693,6 +1693,19 @@ mod shots {
             // a few styles only: "light,meme:Sonic"
             if let Ok(keys) = std::env::var("COST_KEYS") {
                 for key in keys.split(',') {
+                    // "page": the page enlarged and whole again many times, then left enlarged
+                    if key == "page" {
+                        let at = cx.update(|cx| cx.global::<crate::ui::slot::PageClip>().0.get()).unwrap().origin + point(px(6.), px(6.));
+                        for i in 0..12 {
+                            let times = if i % 2 == 0 { 1.5 + i as f32 * 0.1 } else { 0.1 };
+                            let _ = window.update(cx, |_, w, cx| crate::ui::page_zoom::closer(times, at, false, w, cx));
+                            wait(500, cx).await;
+                        }
+                        println!("COST page back at {:.2}, {:.0} MB", crate::ui::page_zoom::now(), memory());
+                        let _ = window.update(cx, |_, w, cx| crate::ui::page_zoom::closer(1.5, at, false, w, cx));
+                        wait(2000, cx).await;
+                        continue;
+                    }
                     // "zoom": a closer look at the picture, from there on
                     if key == "zoom" {
                         let at = cx.update(|cx| cx.global::<crate::ui::slot::PlayerSlot>().0.get()).unwrap().center();
@@ -1974,6 +1987,24 @@ mod shots {
             wait(500, cx).await;
             shot("theater-small-menu", cx);
             anyhow::ensure!(cx.update(|cx| cx.global::<OpenMenu>().0.is_some()), "the menu is not open");
+            if chat {
+                // a size typed in place of the one there
+                let number = point(px(1272.), px(342.));
+                for ev in [PlatformInput::MouseMove(MouseMoveEvent { position: number, ..Default::default() }),
+                    PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position: number, click_count: 1, ..Default::default() }),
+                    PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position: number, click_count: 1, ..Default::default() })] {
+                    send(ev, cx);
+                    wait(120, cx).await;
+                }
+                for key in ["1", "3", "5"] {
+                    window.update(cx, |_, w, cx| w.dispatch_keystroke(Keystroke::parse(key).unwrap(), cx))?;
+                    wait(100, cx).await;
+                }
+                wait(300, cx).await;
+                shot("theater-typed", cx);
+                anyhow::ensure!(store::settings_snapshot().chat_scale == 135, "typed 135, it is {}", store::settings_snapshot().chat_scale);
+                set(&|s| s.chat_scale = 100, cx);
+            }
             cx.update(|cx| { cx.set_global(OpenMenu(None)); cx.refresh_windows(); });
             // Ctrl and the wheel over the list
             set(&|s| s.panel_width = 0, cx);
@@ -2082,6 +2113,136 @@ mod shots {
             for _ in 0..12 { send(wheel(-3., ctrl), cx); wait(40, cx).await; }
             wait(500, cx).await;
             anyhow::ensure!(zoom(cx) == Default::default(), "back: {:?}", zoom(cx));
+            Ok(())
+        });
+    }
+
+    /// Ctrl and the wheel, or a pinch, over the page enlarge it where the pointer is; what
+    /// is on it is pressed where it shows, and menus keep their size.
+    #[::core::prelude::v1::test]
+    #[ignore = "starts a native window and plays a public YouTube video"]
+    fn a_closer_look_at_the_page() {
+        run_app(size(px(1536.), px(900.)), |s| {
+            s.theme = "dark".into();
+            s.ui_scale = 1.25;
+            s.restore_tabs = false;
+            s.theater_mode = false;
+            s.default_quality = 720;
+            s.app_language = serde_json::from_str("\"vi\"").unwrap();
+        }, async move |window, app, cx| {
+            use crate::ui::page_zoom;
+            let wait = async |ms: u64, cx: &mut AsyncApp| cx.background_executor().timer(Duration::from_millis(ms)).await;
+            let send = |event: PlatformInput, cx: &mut AsyncApp| { let _ = window.update(cx, |_, w, cx| { w.dispatch_event(event, cx); }); };
+            let shot = |name: &str, cx: &mut AsyncApp| { let _ = window.update(cx, |_, w, _| save(w, name)); };
+            window.update(cx, |_, w, cx| { crate::ui::apply_theme(Some(w), cx); app.update(cx, |app, cx| app.go(Route::Watch { id: "aqz-KE-bpKQ".into(), playlist: None, start: Some(150.) }, w, cx)) })?;
+            wait(8000, cx).await;
+            let slot = |cx: &mut AsyncApp| cx.update(|cx| cx.global::<crate::ui::slot::PlayerSlot>().0.get()).unwrap();
+            let page = cx.update(|cx| cx.global::<crate::ui::slot::PageClip>().0.get()).unwrap();
+            let map = |cx: &mut AsyncApp| window.update(cx, |_, w, cx| page_zoom::magnify(w, cx)).unwrap();
+            let paused = |cx: &mut AsyncApp| cx.update(|cx| player(cx).read(cx).paused);
+            let ctrl = Modifiers { control: true, ..Default::default() };
+            let wheel = |at: Point<Pixels>, lines: f32, modifiers: Modifiers| PlatformInput::Scroll(ScrollEvent { position: at, delta: ScrollDelta::Lines(point(0., lines)), modifiers, ..Default::default() });
+            let fingers = |at: Point<Pixels>, x: f32, y: f32| PlatformInput::Scroll(ScrollEvent { position: at, delta: ScrollDelta::Pixels(point(px(x), px(y))), ..Default::default() });
+            let press = async |at: Point<Pixels>, button: MouseButton, cx: &mut AsyncApp| {
+                send(PlatformInput::MouseMove(MouseMoveEvent { position: at, ..Default::default() }), cx);
+                wait(150, cx).await;
+                send(PlatformInput::MouseDown(MouseDownEvent { button, position: at, click_count: 1, ..Default::default() }), cx);
+                wait(60, cx).await;
+                send(PlatformInput::MouseUp(MouseUpEvent { button, position: at, click_count: 1, ..Default::default() }), cx);
+                wait(700, cx).await;
+            };
+            shot("page-whole", cx);
+            // on the title
+            let whole = slot(cx);
+            let title = point(whole.left() + px(120.), whole.bottom() + px(30.));
+            send(PlatformInput::MouseMove(MouseMoveEvent { position: title, ..Default::default() }), cx);
+            for _ in 0..4 { send(wheel(title, 3., ctrl), cx); wait(60, cx).await; }
+            wait(90, cx).await;
+            shot("page-moving", cx);
+            wait(700, cx).await;
+            let m = map(cx).ok_or_else(|| anyhow::anyhow!("the page is not enlarged"))?;
+            println!("PAGE {m:?}");
+            let still = (m.to_screen(title) - title).magnitude();
+            anyhow::ensure!((m.by - 2.45).abs() < 0.06 && m.text == m.by && still < 8., "the wheel: {m:?}, moved {still}");
+            anyhow::ensure!(slot(cx) == whole && cx.update(|cx| !app.read(cx).main_view.read(cx).zoom_now().on()), "the layout or the picture changed");
+            shot("page-title", cx);
+            // two fingers move it, then scroll
+            send(fingers(title, -300., -100.), cx);
+            wait(100, cx).await;
+            let moved = map(cx).unwrap();
+            anyhow::ensure!((f32::from(moved.shift.x - m.shift.x) + 300.).abs() < 2. && slot(cx) == whole, "two fingers: {moved:?}");
+            for _ in 0..30 { send(fingers(title, 0., -120.), cx); wait(16, cx).await; }
+            wait(300, cx).await;
+            anyhow::ensure!(slot(cx).top() < whole.top(), "at its edge the page does not scroll");
+            wait(1500, cx).await;
+            shot("page-comments", cx);
+            // back up, and from its corner: the video reaches over what is beside it
+            for _ in 0..40 { send(fingers(title, 300., 160.), cx); wait(16, cx).await; }
+            window.update(cx, |_, w, cx| page_zoom::show_all(w, cx))?;
+            wait(500, cx).await;
+            anyhow::ensure!(map(cx).is_none() && slot(cx) == whole, "not back: {:?}", map(cx));
+            let corner = page.origin + point(px(4.), px(4.));
+            for _ in 0..10 { send(PlatformInput::Pinch(PinchEvent { position: corner, delta: 0.05, modifiers: Default::default(), phase: TouchPhase::Moved }), cx); wait(16, cx).await; }
+            wait(500, cx).await;
+            let m = map(cx).ok_or_else(|| anyhow::anyhow!("the pinch"))?;
+            anyhow::ensure!((m.by - 1.65).abs() < 0.03, "a pinch: {m:?}");
+            let beside = point(whole.right() + px(60.), whole.center().y);
+            anyhow::ensure!(!whole.contains(&beside) && whole.contains(&m.from_screen(beside)));
+            let was = paused(cx);
+            press(beside, MouseButton::Left, cx).await;
+            anyhow::ensure!(paused(cx) != was, "a press on the enlarged video did not reach it");
+            press(beside, MouseButton::Right, cx).await;
+            shot("page-menu", cx);
+            anyhow::ensure!(cx.update(|cx| cx.global::<OpenMenu>().0.as_ref().map(|m| m.0)).is_some_and(|at| (at - beside).magnitude() < 2.), "the menu is elsewhere");
+            cx.update(|cx| { cx.set_global(OpenMenu(None)); cx.refresh_windows(); });
+            // the bar above stays, and another page is whole
+            window.update(cx, |_, w, cx| app.update(cx, |app, cx| app.go(Route::Search("lofi".into()), w, cx)))?;
+            wait(2500, cx).await;
+            anyhow::ensure!(map(cx).is_none(), "another page is enlarged too");
+            let at = point(page.left() + px(500.), page.top() + px(300.));
+            for _ in 0..3 { send(wheel(at, 3., ctrl), cx); wait(60, cx).await; }
+            wait(900, cx).await;
+            shot("page-search", cx);
+            window.update(cx, |_, w, cx| page_zoom::show_all(w, cx))?;
+            wait(900, cx).await;
+            anyhow::ensure!(map(cx).is_none(), "not whole again");
+            shot("page-search-back", cx);
+            Ok(())
+        });
+    }
+
+    /// A list that opens on the enlarged page (`CLICK` "x,y" on the settings page as a whole).
+    #[::core::prelude::v1::test]
+    #[ignore = "starts a native window"]
+    fn a_list_on_the_enlarged_page() {
+        run_app(size(px(1536.), px(900.)), |s| {
+            s.theme = "dark".into();
+            s.ui_scale = 1.25;
+            s.restore_tabs = false;
+        }, async move |window, app, cx| {
+            let wait = async |ms: u64, cx: &mut AsyncApp| cx.background_executor().timer(Duration::from_millis(ms)).await;
+            let send = |event: PlatformInput, cx: &mut AsyncApp| { let _ = window.update(cx, |_, w, cx| { w.dispatch_event(event, cx); }); };
+            let shot = |name: &str, cx: &mut AsyncApp| { let _ = window.update(cx, |_, w, _| save(w, name)); };
+            window.update(cx, |_, w, cx| { crate::ui::apply_theme(Some(w), cx); app.update(cx, |app, cx| app.go(Route::Settings, w, cx)) })?;
+            wait(1500, cx).await;
+            shot("settings", cx);
+            let click = std::env::var("CLICK").unwrap_or_else(|_| "1200,300".into());
+            let (x, y) = click.split_once(',').and_then(|(x, y)| Some((x.parse::<f32>().ok()?, y.parse::<f32>().ok()?))).unwrap();
+            let at = point(px(x), px(y));
+            window.update(cx, |_, w, cx| crate::ui::page_zoom::closer(1.6, at, false, w, cx))?;
+            wait(800, cx).await;
+            for ev in [PlatformInput::MouseMove(MouseMoveEvent { position: at, ..Default::default() }),
+                PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position: at, click_count: 1, ..Default::default() }),
+                PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position: at, click_count: 1, ..Default::default() })] {
+                send(ev, cx);
+                wait(120, cx).await;
+            }
+            wait(600, cx).await;
+            shot("settings-list", cx);
+            // a tooltip or a hover near the list's first rows
+            send(PlatformInput::MouseMove(MouseMoveEvent { position: at + point(px(0.), px(90.)), ..Default::default() }), cx);
+            wait(900, cx).await;
+            shot("settings-hover", cx);
             Ok(())
         });
     }
@@ -2444,7 +2605,7 @@ mod watch_page_live {
                 cx.background_executor().timer(Duration::from_millis(150)).await;
                 if cx.update(|cx| p.read(cx).has_frame() && p.read(cx).time > 6.) { frames = true; break; }
             }
-            anyhow::ensure!(frames, "no picture before minimizing");
+            anyhow::ensure!(frames, "no picture before minimizing: {}", cx.update(|cx| { let p = p.read(cx); format!("frame {}, at {}, loading {}, paused {}, error {:?}, vid {:?}", p.has_frame(), p.time, p.loading, p.paused, p.error, p.mpv().and_then(|m| m.get_string("vid"))) }));
             cx.update(|cx| p.update(cx, |p, cx| p.hide_window_now(true, cx)));
             cx.background_executor().timer(Duration::from_millis(1500)).await;
             let (vid, kept, t0) = cx.update(|cx| (p.read(cx).mpv().and_then(|m| m.get_string("vid")), p.read(cx).has_frame(), p.read(cx).time));
@@ -2894,12 +3055,7 @@ impl Render for Shell {
         let music = super::music::state(cx);
         // music mode's "Now playing" shows the cover art unless the video is asked
         // for (fullscreen always shows the video)
-        let has_slot = match a.route {
-            Route::Watch { .. } => !music.on || music.video || cx.global::<UiState>().fullscreen,
-            Route::Shorts(_) => true,
-            _ => false,
-        };
-        let has_slot = has_slot && !crate::ui::slot::scroll_mini(cx);
+        let has_slot = a.player_on_page(cx);
         let clip = cx.global::<crate::ui::slot::PageClip>().0.clone();
         let main = has_slot.then(|| crate::ui::pip::main_surface(&a.main_view, cx).clip(clip.clone()));
         // only over a thumbnail drawn on this page (the slot is cleared when a
@@ -3023,6 +3179,17 @@ pub struct AppView {
 }
 
 impl AppView {
+    /// Whether the main player shows on the page.
+    fn player_on_page(&self, cx: &App) -> bool {
+        let music = super::music::state(cx);
+        let has_slot = match self.route {
+            Route::Watch { .. } => !music.on || music.video || cx.global::<UiState>().fullscreen,
+            Route::Shorts(_) => true,
+            _ => false,
+        };
+        has_slot && !crate::ui::slot::scroll_mini(cx)
+    }
+
     /// Leaves the watch page for the page before it, the video playing on in the
     /// mini player. Earlier watch pages (videos picked from "Up next") are
     /// skipped: going back to one would load that video instead (#321).
@@ -5563,6 +5730,11 @@ impl AppView {
                     return;
                 }
                 if k == "0" && !m.shift {
+                    // first the page as a whole again
+                    if crate::ui::page_zoom::on() {
+                        crate::ui::page_zoom::show_all(window, cx);
+                        return;
+                    }
                     self.reset_ui_scale(window, cx);
                     return;
                 }
@@ -7430,6 +7602,7 @@ impl Render for AppView {
             self.save_tabs_soon(cx);
         }
         if self.page_shown.0 != page_id {
+            crate::ui::page_zoom::reset(window);
             let first = !self.pages_seen.contains(&page_id);
             self.page_shown = (page_id, first);
             if first {
@@ -7439,6 +7612,9 @@ impl Render for AppView {
                     self.pages_seen.pop_front();
                 }
             }
+        }
+        if fullscreen {
+            crate::ui::page_zoom::reset(window);
         }
         let first_show = self.page_shown.1;
         // A page that is already there comes back at once: a fade and a loading bar make
@@ -7481,7 +7657,9 @@ impl Render for AppView {
                 .top_0()
                 .h_0(),
             )
-            .child(page_view)
+            .child(div().size_full().child(crate::ui::page_zoom::magnified(page_view)))
+            .children((!fullscreen).then(|| crate::ui::page_zoom::gestures(self.player_on_page(cx).then(|| self.main_view.clone()))))
+            .children(crate::ui::page_zoom::note())
             // youtube.com's thin bar across the top while a page opens: it runs to the
             // end and fades, once for each page
             .when(first_show, |d| d.child({

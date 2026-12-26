@@ -245,6 +245,61 @@ impl Primitive {
         }
     }
 
+    /// Stream Tube patch: moves it, for a magnified part of the window.
+    pub(crate) fn shift(&mut self, by: Point<ScaledPixels>) {
+        let turned = |t: &mut TransformationMatrix| {
+            // it turns around a point that moves along
+            let [[a, b], [c, d]] = t.rotation_scale;
+            t.translation[0] += by.x.0 - (a * by.x.0 + b * by.y.0);
+            t.translation[1] += by.y.0 - (c * by.x.0 + d * by.y.0);
+        };
+        match self {
+            Primitive::Shadow(shadow) => {
+                shadow.bounds.origin += by;
+                shadow.element_bounds.origin += by;
+            }
+            Primitive::Quad(quad) => quad.bounds.origin += by,
+            Primitive::Path(path) => {
+                path.bounds.origin += by;
+                for vertex in &mut path.vertices {
+                    vertex.xy_position += by;
+                    vertex.content_mask.bounds.origin += by;
+                }
+            }
+            Primitive::Underline(underline) => underline.bounds.origin += by,
+            Primitive::MonochromeSprite(sprite) => {
+                sprite.bounds.origin += by;
+                turned(&mut sprite.transformation);
+            }
+            Primitive::SubpixelSprite(sprite) => {
+                sprite.bounds.origin += by;
+                turned(&mut sprite.transformation);
+            }
+            Primitive::PolychromeSprite(sprite) => sprite.bounds.origin += by,
+            Primitive::Surface(surface) => surface.bounds.origin += by,
+        }
+        self.content_mask_mut().bounds.origin += by;
+    }
+
+    /// Stream Tube patch: hides what is outside of `to`.
+    pub(crate) fn clip(&mut self, to: Bounds<ScaledPixels>) {
+        let mask = self.content_mask_mut();
+        mask.bounds = mask.bounds.intersect(&to);
+    }
+
+    fn content_mask_mut(&mut self) -> &mut ContentMask<ScaledPixels> {
+        match self {
+            Primitive::Shadow(shadow) => &mut shadow.content_mask,
+            Primitive::Quad(quad) => &mut quad.content_mask,
+            Primitive::Path(path) => &mut path.content_mask,
+            Primitive::Underline(underline) => &mut underline.content_mask,
+            Primitive::MonochromeSprite(sprite) => &mut sprite.content_mask,
+            Primitive::SubpixelSprite(sprite) => &mut sprite.content_mask,
+            Primitive::PolychromeSprite(sprite) => &mut sprite.content_mask,
+            Primitive::Surface(surface) => &mut surface.content_mask,
+        }
+    }
+
     pub fn content_mask(&self) -> &ContentMask<ScaledPixels> {
         match self {
             Primitive::Shadow(shadow) => &shadow.content_mask,
