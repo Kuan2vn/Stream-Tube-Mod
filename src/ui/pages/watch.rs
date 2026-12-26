@@ -7,6 +7,7 @@ use crate::player::controller::{Player, PlayerEvent, player};
 use crate::store;
 use crate::ui::app::{Route, UiState, navigate, open_in_new_tab, open_menu};
 use crate::ui::cards::*;
+use crate::ui::side_panel::{self, Grip, Panel, Place};
 use crate::ui::widgets::*;
 use crate::ui::*;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -87,14 +88,34 @@ pub struct WatchPage {
     queue_scrolled_to: Option<usize>,
     queue_scroll_pending: bool,
     chat: Option<LiveChat>,
-    fullscreen_chat: bool,
     /// drawing the column beside the page (theater mode), where a panel takes all the height
     aside: bool,
+    /// a panel's edge or a floating panel held by the pointer
+    panel_drag: Option<PanelDrag>,
+    /// how wide the live chat and the playlist are drawn
+    panel_w: Pixels,
+    /// the width of the column whose edge can be dragged
+    column_w: Pixels,
     /// repaints the chapters panel when playback moves into another chapter
     chapters_ticker: Option<Task<()>>,
     chapters_shown: Option<usize>,
     _sub: Subscription,
     _music: Subscription,
+}
+
+/// A panel being moved or resized: what the settings get once it is let go.
+#[derive(Clone, Copy)]
+struct PanelDrag {
+    panel: Panel,
+    grip: Grip,
+    from: Point<Pixels>,
+    /// the width it had, and for a floating one its place
+    width: f32,
+    start: Place,
+    /// width and place now
+    now: (f32, Place),
+    /// the size of the page
+    page: (f32, f32),
 }
 
 /// The chapters panel beside the player is open (toggled from the player's
@@ -179,6 +200,12 @@ impl WatchPage {
     pub(crate) fn scroll_to_bottom(&self) {
         let max = self.scroll.max_offset();
         self.scroll.set_offset(point(px(0.), -max.y));
+    }
+
+    /// Live tests: where the playlist's rows are.
+    #[cfg(test)]
+    pub(crate) fn queue_bounds(&self) -> Bounds<Pixels> {
+        self.queue_scroll.bounds()
     }
 
     /// Live tests: the chat list's viewport and how far it can scroll, once it has messages.
@@ -297,8 +324,10 @@ impl WatchPage {
             queue_scrolled_to,
             queue_scroll_pending: false,
             chat: None,
-            fullscreen_chat: false,
             aside: false,
+            panel_drag: None,
+            panel_w: px(SIDE_COLUMN),
+            column_w: px(SIDE_COLUMN),
             chapters_ticker: None,
             chapters_shown: None,
             _sub: sub,
@@ -461,23 +490,7 @@ impl WatchPage {
             .border_b_1()
             .border_color(p.border)
             // a long title gives way, so the buttons stay in the panel
-            .child(div().flex_1().min_w_0().truncate().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(translate("Live chat")))
-            .child(chip("chat-top", translate("Top"), chat.top, cx).flex_none().px_2p5().py_1().text_sm().on_click(cx.listener(|this, _, _, cx| {
-                if let Some(c) = &mut this.chat {
-                    if !c.top {
-                        c.top = true;
-                        this.start_chat(cx);
-                    }
-                }
-            })))
-            .child(chip("chat-all", translate("All"), !chat.top, cx).flex_none().px_2p5().py_1().text_sm().on_click(cx.listener(|this, _, _, cx| {
-                if let Some(c) = &mut this.chat {
-                    if c.top {
-                        c.top = false;
-                        this.start_chat(cx);
-                    }
-                }
-            })))
+            .child(self.panel_title(Panel::Chat, div().truncate().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(translate("Live chat")), cx))
             .child(
                 icon_button("chat-hide", if chat.hidden { "chevron-down" } else { "chevron-up" }, cx)
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -486,16 +499,22 @@ impl WatchPage {
                         }
                         cx.notify();
                     })),
-            );
+            )
+            .child(self.panel_menu_button(Panel::Chat, Vec::new(), Some(chat.top), cx));
+        let settings = store::settings_snapshot();
+        let scale = Panel::Chat.scale(&settings);
+        let floats = Panel::Chat.floats(&settings);
         let mut panel = div()
+            .relative()
             .flex()
             .flex_col()
-            .when(!self.aside, |d| d.mb_4())
+            .when(!self.aside && !floats, |d| d.mb_4())
             .rounded_xl()
             .border_1()
             .border_color(p.border)
             .overflow_hidden()
             .when(!chat.hidden, |d| d.when_some(height, |d, h| d.flex_none().h(h)))
+            .child(side_panel::scale_by_wheel(Panel::Chat))
             .child(header);
         if chat.hidden {
             return Some(panel.into_any_element());
@@ -528,7 +547,7 @@ impl WatchPage {
                 .items_start()
                 .gap_2()
                 .py_1()
-                .child(avatar(m.author_photo.as_deref(), px(24.), &m.author, cx))
+                .child(avatar(m.author_photo.as_deref(), px(24. * scale), &m.author, cx))
                 .child(
                     div()
                         .flex_1()
@@ -584,8 +603,8 @@ impl WatchPage {
         // Beside the player the panel is as tall as it, so the wrapper must take the room
         // left between the header and the input (flex, shrinkable): as a plain block it
         // grew to every message, the list never scrolled and pushed the input away (#529).
-        let wrap = nested_scroll("chat-wrap", list).when(height.is_some(), |d| d.flex().flex_col().flex_1().min_h_0());
-        panel = panel.child(wrap).child(input_row);
+        let wrap = nested_scroll("chat-wrap", side_panel::scaled(scale, list)).when(height.is_some(), |d| d.flex().flex_col().flex_1().min_h_0());
+        panel = panel.child(wrap).child(side_panel::scaled(scale, input_row));
         Some(panel.into_any_element())
     }
 
@@ -1891,6 +1910,185 @@ impl WatchPage {
         )
     }
 
+    /// The title of a panel: a floating one is moved by it.
+    fn panel_title(&self, panel: Panel, title: Div, cx: &mut Context<Self>) -> Div {
+        let floats = panel.floats(&store::settings_snapshot());
+        div().flex_1().min_w_0().child(title).when(floats, |d| {
+            d.py_1().cursor(CursorStyle::OpenHand).on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.hold_panel(panel, Grip::Move, ev, cx)))
+        })
+    }
+
+    /// The chat's messages: YouTube's choice of them, or all.
+    fn show_top_chat(&mut self, top: bool, cx: &mut Context<Self>) {
+        if let Some(c) = self.chat.as_mut().filter(|c| c.top != top) {
+            c.top = top;
+            self.start_chat(cx);
+            cx.notify();
+        }
+    }
+
+    /// "⋮": how the panel is shown, `rows` of what else can be done with it, and for the
+    /// chat whether it shows only the top messages.
+    fn panel_menu_button(&self, panel: Panel, rows: Vec<side_panel::Row>, top_chat: Option<bool>, cx: &mut Context<Self>) -> AnyElement {
+        let page = cx.entity().downgrade();
+        let set_top: Arc<dyn Fn(bool, &mut App)> = Arc::new(move |top, cx| {
+            let _ = page.update(cx, |this, cx| this.show_top_chat(top, cx));
+        });
+        let fullscreen = cx.global::<UiState>().fullscreen;
+        let sizable = fullscreen || !self.narrow || self.aside;
+        let below = panel == Panel::Queue && !fullscreen && store::settings_snapshot().theater_mode;
+        icon_button(if panel == Panel::Chat { "chat-more" } else { "q-more" }, "ellipsis-vertical", cx)
+            // not over its own menu
+            .when(cx.global::<crate::ui::app::OpenMenu>().0.is_none(), |b| b.tooltip(|window, cx| Tooltip::new(translate("Size and position")).build(window, cx)))
+            .on_click(move |ev, window, cx| {
+                side_panel::open_panel_menu(side_panel::Offer { panel, sizable, below, rows: rows.clone(), top_chat: top_chat.map(|top| (top, set_top.clone())) }, ev.position(), window, cx);
+            })
+            .into_any_element()
+    }
+
+    fn hold_panel(&mut self, panel: Panel, grip: Grip, ev: &MouseDownEvent, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        let page = panel_area(cx.global::<UiState>());
+        if grip == Grip::Width && ev.click_count == 2 {
+            store::update_settings(|s| s.panel_width = 0);
+            cx.refresh_windows();
+            return;
+        }
+        let start = panel.place(&store::settings_snapshot()).inside(page);
+        let width = f32::from(self.column_w);
+        self.panel_drag = Some(PanelDrag { panel, grip, from: ev.position, width, start, now: (width, start), page });
+        cx.notify();
+    }
+
+    /// While a panel is held: takes the pointer everywhere, over the player too.
+    fn render_panel_drag(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let drag = self.panel_drag?;
+        let end = |this: &mut Self, cx: &mut Context<Self>| {
+            if let Some(d) = this.panel_drag.take().filter(|d| d.now != (d.width, d.start)) {
+                match d.grip {
+                    Grip::Width => store::update_settings(|s| s.panel_width = d.now.0.round() as u32),
+                    _ => d.panel.set_place(d.now.1),
+                }
+            }
+            cx.refresh_windows();
+        };
+        Some(
+            deferred(
+                div()
+                    .id("panel-drag")
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .cursor(drag.grip.cursor())
+                    .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+                        if ev.pressed_button != Some(MouseButton::Left) {
+                            end(this, cx);
+                            return;
+                        }
+                        let Some(d) = &mut this.panel_drag else { return };
+                        let by = ev.position - d.from;
+                        let (dx, dy) = (f32::from(by.x), f32::from(by.y));
+                        d.now = match d.grip {
+                            Grip::Width => (side_panel::fitting_width(d.width - dx, d.page.0), d.start),
+                            _ => (d.width, d.start.dragged(d.grip, dx, dy, d.page)),
+                        };
+                        cx.notify();
+                    }))
+                    .on_mouse_up(MouseButton::Left, cx.listener(move |this, _, _, cx| end(this, cx)))
+                    .on_mouse_up_out(MouseButton::Left, cx.listener(move |this, _, _, cx| end(this, cx))),
+            )
+            .with_priority(2)
+            .into_any_element(),
+        )
+    }
+
+    /// The width the live chat and the playlist were given, while it is dragged too.
+    fn chosen_panel_width(&self, page: Pixels, settings: &store::Settings) -> Option<Pixels> {
+        let dragged = self.panel_drag.filter(|d| d.grip == Grip::Width).map(|d| d.now.0);
+        dragged.or(side_panel::chosen_width(settings)).map(|w| px(side_panel::fitting_width(w, page.into())))
+    }
+
+    /// The left edge of a panel beside the video, to drag it wider or narrower.
+    /// `at` is where that is drawn, and how wide: in the gap between the two.
+    fn panel_edge(&self, id: &'static str, at: (f32, f32), cx: &mut Context<Self>) -> AnyElement {
+        let accent = pal(cx).accent;
+        let held = self.panel_drag.is_some_and(|d| d.grip == Grip::Width);
+        div()
+            .id(id)
+            .group("panel-edge")
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left(px(at.0))
+            .w(px(at.1))
+            .flex()
+            .justify_center()
+            .occlude()
+            .cursor(CursorStyle::ResizeLeftRight)
+            .tooltip(|window, cx| Tooltip::new(translate("Drag to resize, double-click to reset")).build(window, cx))
+            .child(div().w(px(2.)).h_full().rounded_full().when(held, |d| d.bg(accent)).when(!held, |d| d.group_hover("panel-edge", move |s| s.bg(accent.opacity(0.7)))))
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &MouseDownEvent, _, cx| this.hold_panel(Panel::Chat, Grip::Width, ev, cx)))
+            .into_any_element()
+    }
+
+    /// The panels that float over the video, above everything else on the page.
+    fn render_floating(&mut self, chat: bool, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let settings = store::settings_snapshot();
+        let page = panel_area(cx.global::<UiState>());
+        let p = pal(cx);
+        let mut out = Vec::new();
+        for panel in [Panel::Queue, Panel::Chat] {
+            if !panel.floats(&settings) || panel == Panel::Chat && !chat || panel == Panel::Queue && cx.global::<UiState>().fullscreen {
+                continue;
+            }
+            let held = self.panel_drag.filter(|d| d.panel == panel && d.grip != Grip::Width);
+            let at = held.map_or_else(|| panel.place(&settings).inside(page), |d| d.now.1);
+            let usual = std::mem::replace(&mut self.panel_w, px(at.w));
+            let folded = panel == Panel::Chat && self.chat.as_ref().is_some_and(|c| c.hidden);
+            let content = match panel {
+                Panel::Chat => self.render_chat(Some(px(at.h)), window, cx),
+                Panel::Queue => self.render_queue_panel(window, cx),
+            };
+            self.panel_w = usual;
+            let Some(content) = content else { continue };
+            let name = if panel == Panel::Chat { "chat" } else { "queue" };
+            let edge = |id: &str, left: bool, right: bool, bottom: bool, cx: &mut Context<Self>| {
+                let grip = Grip::Edges { left, right, bottom };
+                div()
+                    .id(SharedString::from(format!("float-{name}-{id}")))
+                    .absolute()
+                    .cursor(grip.cursor())
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.hold_panel(panel, grip, ev, cx)))
+            };
+            let mut frame = div()
+                // drawn after the window, outside of what holds its pictures
+                .image_cache(cx.global::<crate::ui::image_cache::Images>().0.clone())
+                .id(SharedString::from(format!("float-{name}")))
+                .absolute()
+                .right(px(at.right))
+                .top(px(at.top))
+                .w(px(at.w))
+                .when(!folded, |d| d.h(px(at.h)))
+                .flex()
+                .flex_col()
+                .occlude()
+                .rounded_xl()
+                .bg(p.bg.opacity(0.94))
+                .shadow_xl()
+                .child(content)
+                .child(edge("l", true, false, false, cx).left(px(-4.)).top_2().bottom_2().w(px(8.)))
+                .child(edge("r", false, true, false, cx).right(px(-4.)).top_2().bottom_2().w(px(8.)));
+            if !folded {
+                frame = frame
+                    .child(edge("b", false, false, true, cx).bottom(px(-4.)).left_3().right_3().h(px(8.)))
+                    .child(edge("bl", true, false, true, cx).bottom(px(-4.)).left(px(-4.)).size(px(16.)))
+                    .child(edge("br", false, true, true, cx).bottom(px(-4.)).right(px(-4.)).size(px(16.)));
+            }
+            out.push(deferred(frame).into_any_element());
+        }
+        out
+    }
+
     fn render_queue_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let p = pal(cx);
         let pl = player(cx);
@@ -1907,7 +2105,14 @@ impl WatchPage {
             .and_then(|w| w.playlist.as_ref().map(|p| p.title.clone()))
             .or(self.local_playlist.as_ref().map(|l| l.1.clone()))
             .unwrap_or_else(|| translate("Queue").into());
-        let tall = self.aside;
+        let settings = store::settings_snapshot();
+        let scale = Panel::Queue.scale(&settings);
+        let floats = Panel::Queue.floats(&settings);
+        let tall = self.aside || floats;
+        // in a narrow panel the titles keep room beside the pictures
+        let around = f32::from(window.rem_size()) * 5.5 * scale;
+        let thumb_w = (168. * scale).min((f32::from(self.panel_w) - around) * 0.56).max(72.);
+        let thumb = size(px(thumb_w), px(thumb_w * 94. / 168.));
         let mut list = div()
             .id("queue-list")
             .flex()
@@ -1974,8 +2179,9 @@ impl WatchPage {
                     .gap_1()
                     .px_2()
                     .child(div().w_5().text_xs().text_color(p.text2).text_center().child(if pos == Some(i) { "▶".to_string() } else { (i + 1).to_string() }))
-                    .child(div().flex_1().min_w_0().child(compact_row_with(
+                    .child(div().flex_1().min_w_0().child(compact_row(
                         v,
+                        thumb,
                         pos == Some(i),
                         Some(Arc::new(move |_, cx: &mut App| {
                             let y = page.upgrade().map(|e| e.read(cx).queue_scroll.offset().y);
@@ -1996,8 +2202,39 @@ impl WatchPage {
         let plc4 = pl.clone();
         let plc5 = pl.clone();
         let loop_queue = pl.read(cx).loop_queue;
+        let rows = vec![
+            side_panel::Row {
+                icon: "list-x",
+                label: "Remove watched",
+                act: Arc::new(move |_, cx| {
+                    // the history table can be large: read it off the UI thread
+                    let plc = plc4.clone();
+                    cx.spawn(async move |cx| {
+                        let watched = crate::ui::blocking(move || store::watched_ids()).await;
+                        let _ = cx.update(|cx| {
+                            let n = plc.update(cx, |p, cx| p.remove_watched(&watched, cx));
+                            if n == 0 {
+                                toast(cx, translate("No watched videos in the queue"));
+                            } else {
+                                toast(cx, tf!("Removed {0} watched videos", n));
+                            }
+                        });
+                    })
+                    .detach();
+                }),
+            },
+            side_panel::Row { icon: "x", label: "Clear the list", act: Arc::new(move |_, cx| plc3.update(cx, |p, cx| p.clear_queue(cx))) },
+        ];
+        // a title that is held to move the panel can't be selected
+        let title = if floats {
+            div().text_base().font_weight(FontWeight::BOLD).text_color(p.text).truncate().child(title).into_any_element()
+        } else {
+            selectable_text("queue-title", title).text_base().font_weight(FontWeight::BOLD).text_color(p.text).truncate().into_any_element()
+        };
         Some(
             div()
+                .relative()
+                .child(side_panel::scale_by_wheel(Panel::Queue))
                 .flex()
                 .flex_col()
                 .rounded_xl()
@@ -2018,29 +2255,20 @@ impl WatchPage {
                         .gap_2()
                         .child(
                             // a long title is cut short so the buttons stay in the panel
-                            div()
-                                .flex()
-                                .flex_col()
-                                .flex_1()
-                                .min_w_0()
-                                .child(selectable_text("queue-title", title).text_base().font_weight(FontWeight::BOLD).text_color(p.text).truncate())
-                                .child(div().text_xs().text_color(p.text2).child(format!("{} / {}", pos.map(|p| p + 1).unwrap_or(0), queue.len()))),
+                            self.panel_title(
+                                Panel::Queue,
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .child(title)
+                                    .child(div().text_xs().text_color(p.text2).child(format!("{} / {}", pos.map(|p| p + 1).unwrap_or(0), queue.len()))),
+                                cx,
+                            ),
                         )
                         .child(
                             div()
                                 .flex()
                                 .flex_none()
-                                .when(tall || store::settings_snapshot().theater_mode && !self.narrow, |d| {
-                                    d.child(
-                                        icon_button("q-aside", "panel-right", cx)
-                                            .when(tall, |b| b.text_color(p.accent))
-                                            .tooltip(move |window, cx| Tooltip::new(translate(if tall { "Move below the video" } else { "Show beside the video" })).build(window, cx))
-                                            .on_click(|_, _, cx| {
-                                                store::update_settings(|s| s.theater_playlist_aside = !s.theater_playlist_aside);
-                                                cx.refresh_windows();
-                                            }),
-                                    )
-                                })
                                 .child(
                                     icon_button("q-loop", "repeat", cx)
                                         .when(loop_queue, |b| b.text_color(p.accent))
@@ -2052,32 +2280,10 @@ impl WatchPage {
                                 .child(icon_button("q-shuffle", "shuffle", cx).on_click(move |_, _, cx| {
                                     plc2.update(cx, |p, cx| p.shuffle_queue(cx));
                                 }))
-                                .child(
-                                    icon_button("q-rm-watched", "list-x", cx)
-                                        .tooltip(|window, cx| Tooltip::new(translate("Remove watched")).build(window, cx))
-                                        .on_click(move |_, _, cx| {
-                                            // the history table can be large: read it off the UI thread
-                                            let plc = plc4.clone();
-                                            cx.spawn(async move |cx| {
-                                                let watched = crate::ui::blocking(move || store::watched_ids()).await;
-                                                let _ = cx.update(|cx| {
-                                                    let n = plc.update(cx, |p, cx| p.remove_watched(&watched, cx));
-                                                    if n == 0 {
-                                                        toast(cx, translate("No watched videos in the queue"));
-                                                    } else {
-                                                        toast(cx, tf!("Removed {0} watched videos", n));
-                                                    }
-                                                });
-                                            })
-                                            .detach();
-                                        }),
-                                )
-                                .child(icon_button("q-clear", "x", cx).on_click(move |_, _, cx| {
-                                    plc3.update(cx, |p, cx| p.clear_queue(cx));
-                                })),
+                                .child(self.panel_menu_button(Panel::Queue, rows, None, cx)),
                         ),
                 )
-                .child(nested_scroll("queue-wrap", list).when(tall, |d| d.flex().flex_col().flex_1().min_h_0()))
+                .child(nested_scroll("queue-wrap", side_panel::scaled(scale, list)).when(tall, |d| d.flex().flex_col().flex_1().min_h_0()))
                 .into_any_element(),
         )
     }
@@ -2388,7 +2594,16 @@ impl WatchPage {
 }
 
 /// The width of "Up next" beside the video.
-const SIDE_COLUMN: f32 = 402.;
+const SIDE_COLUMN: f32 = side_panel::NORMAL;
+
+/// The part of the window the page has, where panels can float.
+fn panel_area(ui: &UiState) -> (f32, f32) {
+    let vp = ui.viewport;
+    if ui.fullscreen {
+        return (vp.width.into(), vp.height.into());
+    }
+    ((vp.width - ui.side_tabs).into(), (vp.height - crate::ui::app::chrome_height(ui.tab_bar_open)).into())
+}
 
 /// Whether the window has room for "Up next" beside the video.
 pub(crate) fn side_by_side(ui: &UiState) -> bool {
@@ -2430,11 +2645,19 @@ impl Render for WatchPage {
         }
         if ui.fullscreen {
             let has_chat = self.chat.is_some() && self.info.ready().is_some_and(|w| w.live_chat.is_some());
+            // the player has the button for it
+            side_panel::offer_fullscreen_chat(has_chat, cx);
             if !has_chat {
                 return div().size_full().bg(black()).child(crate::ui::slot::player_slot(cx)).into_any_element();
             }
-            let chat_open = self.fullscreen_chat;
-            let chat_panel = if chat_open {
+            let chat_open = side_panel::fullscreen_chat(cx).1;
+            let floats = Panel::Chat.floats(&settings);
+            self.panel_w = self.chosen_panel_width(ui.viewport.width, &settings).unwrap_or(px(340.));
+            self.column_w = self.panel_w;
+            let floating = if chat_open { self.render_floating(true, window, cx) } else { Vec::new() };
+            let edge = self.panel_edge("fs-chat-edge", (0., 8.), cx);
+            let drag = self.render_panel_drag(cx);
+            let chat_panel = if chat_open && !floats {
                 if let Some(c) = &mut self.chat {
                     c.hidden = false;
                 }
@@ -2452,37 +2675,13 @@ impl Render for WatchPage {
                         .min_w_0()
                         .h_full()
                         .relative()
-                        .child(crate::ui::slot::player_slot(cx))
-                        .child(
-                            div()
-                                .id("fs-chat-toggle")
-                                .absolute()
-                                .top_3()
-                                .right_3()
-                                .flex()
-                                .items_center()
-                                .gap_1p5()
-                                .px_3()
-                                .py_1p5()
-                                .rounded_full()
-                                .bg(hsla(0., 0., 0., 0.55))
-                                .border_1()
-                                .border_color(hsla(0., 0., 1., 0.2))
-                                .text_xs()
-                                .text_color(white())
-                                .cursor_pointer()
-                                .hover(|s| s.bg(hsla(0., 0., 0., 0.8)))
-                                .child(icon("message-square").size_3p5().text_color(white()))
-                                .child(translate(if chat_open { "Hide chat" } else { "Live chat" }))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.fullscreen_chat = !this.fullscreen_chat;
-                                    cx.notify();
-                                })),
-                        ),
+                        .child(crate::ui::slot::player_slot(cx)),
                 )
                 .when_some(chat_panel, |d, panel| {
-                    d.child(div().w(px(340.)).h_full().flex_none().bg(p.bg).p_2().child(panel))
+                    d.child(div().relative().w(self.panel_w).h_full().flex_none().bg(p.bg).p_2().child(panel).child(edge))
                 })
+                .children(floating)
+                .children(drag)
                 .into_any_element();
         }
         if crate::ui::music::on(cx) {
@@ -2495,18 +2694,25 @@ impl Render for WatchPage {
         // Theater mode keeps the live chat (as youtube.com does) or the playlist beside
         // the page, over its whole height, and the video takes the rest.
         let room = theater && page_w > px(1048.);
-        let chat_aside = room && self.chat.as_ref().is_some_and(|c| !c.hidden) && self.info.ready().is_some_and(|w| w.live_chat.is_some());
-        let queue_aside = room && settings.theater_playlist_aside && player(cx).read(cx).queue.len() > 1;
+        let (chat_floats, queue_floats) = (Panel::Chat.floats(&settings), Panel::Queue.floats(&settings));
+        let has_chat = self.chat.is_some() && self.info.ready().is_some_and(|w| w.live_chat.is_some());
+        let has_queue = player(cx).read(cx).queue.len() > 1;
+        let chat_aside = room && has_chat && !chat_floats && self.chat.as_ref().is_some_and(|c| !c.hidden);
+        let queue_aside = room && has_queue && !queue_floats && settings.theater_playlist_aside;
+        // as wide as in the normal view, or as chosen
+        let chosen = self.chosen_panel_width(page_w, &settings);
+        let aside_w = chosen.unwrap_or(side_w);
+        self.panel_w = aside_w;
+        let floating = self.render_floating(true, window, cx);
         self.aside = chat_aside || queue_aside;
-        // wider with a larger interface, as long as the video keeps most of the room
-        let aside_w = (window.rem_size() * 25.125).min(page_w * 0.28).max(side_w);
         let aside = self.aside.then(|| {
             let gap = px(12.);
             let height = vp.height - chrome - gap * 2.;
             // both share the column
             let chat = if chat_aside { self.render_chat(Some(if queue_aside { (height - gap) * 0.6 } else { height }), window, cx) } else { None };
             let queue = if queue_aside { self.render_queue_panel(window, cx) } else { None };
-            div().id("theater-aside").w(aside_w).h_full().flex_none().flex().flex_col().gap(gap).p(gap).bg(p.bg).children(chat).children(queue).into_any_element()
+            let edge = self.panel_edge("aside-edge", (0., 12.), cx);
+            div().id("theater-aside").relative().w(aside_w).h_full().flex_none().flex().flex_col().gap(gap).p(gap).bg(p.bg).children(chat).children(queue).child(edge).into_any_element()
         });
         // what stays below the video looks as usual
         let beside = std::mem::take(&mut self.aside);
@@ -2522,13 +2728,21 @@ impl Render for WatchPage {
             // about the share it has on youtube.com, and room for the text's size
             side_w = (page_w * 0.29).max(window.rem_size() * 25.).min(page_w * 0.4).max(side_w);
         }
+        // the live chat or the playlist in the column beside the video sets its width
+        let docked = two_col && !theater && (has_chat && !chat_floats || has_queue && !queue_floats);
+        if let (true, Some(w)) = (docked, chosen) {
+            side_w = w.min(avail - px(24.) - px(480.));
+        }
+        self.panel_w = if two_col { side_w } else { avail };
+        self.column_w = if beside { aside_w } else { side_w };
         // the main column grows with the window, as long as the player still fits
         // below the top bar with the start of the title showing (#230)
         let max_primary = ((vp.height - chrome - px(120.)) * (16. / 9.)).max(px(1280.));
         let primary_w = if two_col { (avail - side_w - px(24.)).min(max_primary) } else { avail };
         let full_height = theater && settings.theater_full_height;
         let player_h = if theater {
-            (page_w * (9. / 16.)).min(vp.height - chrome - px(120.))
+            // with a panel beside it the video keeps the height it has without one
+            ((page_w + if beside { aside_w } else { px(0.) }) * (9. / 16.)).min(vp.height - chrome - px(120.))
         } else {
             primary_w * (9. / 16.)
         };
@@ -2546,8 +2760,8 @@ impl Render for WatchPage {
             _ => spinner(cx).into_any_element(),
         };
         let chapters_panel = self.render_chapters_panel(cx);
-        let queue_panel = if queue_aside { None } else { self.render_queue_panel(window, cx) };
-        let chat_panel = if chat_aside { None } else { self.render_chat((two_col && !theater).then_some(player_h), window, cx) };
+        let queue_panel = if queue_aside || queue_floats { None } else { self.render_queue_panel(window, cx) };
+        let chat_panel = if chat_aside || chat_floats { None } else { self.render_chat((two_col && !theater).then_some(player_h), window, cx) };
         let related = info.as_ref().map(|w| self.render_related(w, compact.then_some(side_w), cx));
         let secondary = div()
             .flex()
@@ -2555,9 +2769,9 @@ impl Render for WatchPage {
             .w(if two_col { side_w } else { avail })
             .flex_none()
             .children(chapters_panel)
-            .children(chat_panel)
-            .children(queue_panel)
+            .child(div().relative().children(chat_panel).children(queue_panel).when(docked, |d| d.child(self.panel_edge("column-edge", (-16., 12.), cx))))
             .children(related);
+        let drag = self.render_panel_drag(cx);
         // ambient mode: a soft glow in the picture's colours around the player
         let glow = (!theater && settings.ambient_mode)
             .then(|| crate::player::controller::player(cx).read(cx).ambient)
@@ -2596,10 +2810,11 @@ impl Render for WatchPage {
                         .child(div().w(primary_w).flex_none().child(primary_info))
                         .child(div().pt_3().child(secondary)),
                 );
-            return match aside {
+            let page = match aside {
                 Some(aside) => div().size_full().flex().child(div().relative().flex_1().min_w_0().h_full().child(page)).child(aside).into_any_element(),
                 None => page.into_any_element(),
             };
+            return div().size_full().relative().child(page).children(floating).children(drag).into_any_element();
         } else {
             div()
                 .flex()
@@ -2613,7 +2828,7 @@ impl Render for WatchPage {
                 .child(div().flex().flex_col().w(primary_w).flex_none().child(player_box).child(primary_info))
                 .child(secondary)
         };
-        page_scroll("watch-scroll", &self.scroll).child(body).into_any_element()
+        div().size_full().relative().child(page_scroll("watch-scroll", &self.scroll).child(body)).children(floating).children(drag).into_any_element()
     }
 }
 

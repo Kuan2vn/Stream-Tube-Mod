@@ -1693,6 +1693,17 @@ mod shots {
             // a few styles only: "light,meme:Sonic"
             if let Ok(keys) = std::env::var("COST_KEYS") {
                 for key in keys.split(',') {
+                    // "zoom": a closer look at the picture, from there on
+                    if key == "zoom" {
+                        let at = cx.update(|cx| cx.global::<crate::ui::slot::PlayerSlot>().0.get()).unwrap().center();
+                        for _ in 0..4 {
+                            let ev = ScrollEvent { position: at, delta: ScrollDelta::Lines(point(0., 3.)), modifiers: Modifiers { control: true, ..Default::default() }, ..Default::default() };
+                            let _ = window.update(cx, |_, w, cx| { w.dispatch_event(PlatformInput::Scroll(ev), cx); });
+                        }
+                        wait(1000, cx).await;
+                        println!("COST zoomed {:.1} times", cx.update(|cx| app.read(cx).main_view.read(cx).zoom_now().by));
+                        continue;
+                    }
                     cx.update(|_| store::update_settings(|s| s.progress_style = key.into()));
                     measure(&format!("controls on, {key}"), 1, cx).await;
                 }
@@ -1886,6 +1897,191 @@ mod shots {
                 let _ = window.update(cx, |_, w, _| save(w, &format!("mini-away-{i}")));
             }
             println!("MINI {slot:?}");
+            Ok(())
+        });
+    }
+
+    /// The live chat (`PANEL=chat`) or a playlist beside the video in the normal view and
+    /// in theater mode: as wide in both, wider and narrower, larger text, floating.
+    #[::core::prelude::v1::test]
+    #[ignore = "starts a native window and opens public YouTube videos"]
+    fn panels_beside_and_over_the_video() {
+        use crate::ui::side_panel::Panel;
+        let chat = std::env::var("PANEL").is_ok_and(|v| v == "chat");
+        let panel = if chat { Panel::Chat } else { Panel::Queue };
+        let live = std::env::var("STREAMTUBE_TEST_LIVE").unwrap_or_else(|_| "jfKfPfyJRdk".into());
+        run_app(size(px(1536.), px(900.)), |s| {
+            s.theme = "dark".into();
+            s.ui_scale = 1.25;
+            s.restore_tabs = false;
+            s.theater_mode = false;
+            s.theater_full_height = std::env::var_os("FULL_HEIGHT").is_some();
+            s.app_language = serde_json::from_str("\"vi\"").unwrap();
+            (s.panel_width, s.chat_scale, s.queue_scale, s.chat_float, s.queue_float) = (0, 100, 100, false, false);
+            (s.chat_box, s.queue_box) = (store::Settings::default().chat_box, store::Settings::default().queue_box);
+        }, async move |window, app, cx| {
+            let wait = async |ms: u64, cx: &mut AsyncApp| cx.background_executor().timer(Duration::from_millis(ms)).await;
+            let send = |event: PlatformInput, cx: &mut AsyncApp| { let _ = window.update(cx, |_, w, cx| { w.dispatch_event(event, cx); }); };
+            let shot = |name: &str, cx: &mut AsyncApp| { let _ = window.update(cx, |_, w, _| save(w, name)); };
+            let set = |f: &dyn Fn(&mut store::Settings), cx: &mut AsyncApp| cx.update(|cx| { store::update_settings(f); cx.refresh_windows(); });
+            let slot = |cx: &mut AsyncApp| cx.update(|cx| cx.global::<crate::ui::slot::PlayerSlot>().0.get()).unwrap();
+            let list = |cx: &mut AsyncApp| cx.update(|cx| {
+                let page = app.read(cx).page.clone().downcast::<crate::ui::pages::watch::WatchPage>().ok()?;
+                let page = page.read(cx);
+                if chat { page.chat_layout().map(|l| l.0) } else { Some(page.queue_bounds()) }
+            }).filter(|b| b.size.width > px(0.));
+            let drag = async |from: Point<Pixels>, by: Point<Pixels>, cx: &mut AsyncApp| {
+                send(PlatformInput::MouseMove(MouseMoveEvent { position: from, ..Default::default() }), cx);
+                wait(80, cx).await;
+                send(PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position: from, click_count: 1, ..Default::default() }), cx);
+                for i in 1..=4 {
+                    wait(60, cx).await;
+                    send(PlatformInput::MouseMove(MouseMoveEvent { position: from + by * (i as f32 / 4.), pressed_button: Some(MouseButton::Left), ..Default::default() }), cx);
+                }
+                wait(60, cx).await;
+                send(PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position: from + by, click_count: 1, ..Default::default() }), cx);
+                wait(400, cx).await;
+            };
+            let route = if chat { Route::Watch { id: live, playlist: None, start: None } } else { Route::Watch { id: "dQw4w9WgXcQ".into(), playlist: Some("PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI".into()), start: None } };
+            window.update(cx, |_, w, cx| { crate::ui::apply_theme(Some(w), cx); app.update(cx, |app, cx| app.go(route, w, cx)) })?;
+            for _ in 0..130 { if list(cx).is_some() { break; } wait(150, cx).await; }
+            wait(1500, cx).await;
+            let normal = list(cx).ok_or_else(|| anyhow::anyhow!("no panel"))?;
+            shot("normal", cx);
+            set(&|s| s.theater_mode = true, cx);
+            wait(700, cx).await;
+            let theater = list(cx).unwrap();
+            shot("theater", cx);
+            println!("PANEL normal {normal:?}, theater {theater:?}, video {:?}", slot(cx));
+            // the column has a margin of its own in theater mode
+            anyhow::ensure!((normal.size.width - theater.size.width).abs() <= px(26.) && theater.size.width <= normal.size.width, "as wide as in the normal view");
+            // its edge
+            let video = slot(cx);
+            drag(point(video.right() + px(5.), video.center().y), point(px(-150.), px(0.)), cx).await;
+            anyhow::ensure!((store::settings_snapshot().panel_width as i32 - 552).abs() <= 2, "dragged to {}", store::settings_snapshot().panel_width);
+            anyhow::ensure!((list(cx).unwrap().size.width - theater.size.width - px(150.)).abs() < px(3.), "wider");
+            shot("theater-dragged", cx);
+            // the menu
+            set(&|s| s.panel_width = 300, cx);
+            wait(500, cx).await;
+            let more = point(window.update(cx, |_, w, _| w.viewport_size())?.width - px(38.), chrome_height(false) + px(40.));
+            for ev in [PlatformInput::MouseMove(MouseMoveEvent { position: more, ..Default::default() }),
+                PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position: more, click_count: 1, ..Default::default() }),
+                PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position: more, click_count: 1, ..Default::default() })] {
+                send(ev, cx);
+                wait(80, cx).await;
+            }
+            wait(500, cx).await;
+            shot("theater-small-menu", cx);
+            anyhow::ensure!(cx.update(|cx| cx.global::<OpenMenu>().0.is_some()), "the menu is not open");
+            cx.update(|cx| { cx.set_global(OpenMenu(None)); cx.refresh_windows(); });
+            // Ctrl and the wheel over the list
+            set(&|s| s.panel_width = 0, cx);
+            wait(400, cx).await;
+            let at = list(cx).unwrap().center();
+            for _ in 0..3 {
+                send(PlatformInput::Scroll(ScrollEvent { position: at, delta: ScrollDelta::Lines(point(0., 3.)), modifiers: Modifiers { control: true, ..Default::default() }, ..Default::default() }), cx);
+                wait(80, cx).await;
+            }
+            wait(400, cx).await;
+            anyhow::ensure!((panel.scale(&store::settings_snapshot()) - 1.3).abs() < 0.01, "scale {}", panel.scale(&store::settings_snapshot()));
+            shot("theater-larger-text", cx);
+            // floating: moved by its title, sized by its corner
+            set(&|s| if chat { s.chat_float = true; s.chat_scale = 100 } else { s.queue_float = true; s.queue_scale = 100 }, cx);
+            wait(700, cx).await;
+            anyhow::ensure!(slot(cx).size.width > px(1500.), "the video has the whole width: {:?}", slot(cx));
+            shot("floating", cx);
+            let page = window.update(cx, |_, w, _| w.viewport_size())?;
+            let corner = |cx: &mut AsyncApp| { let at = panel.place(&store::settings_snapshot()); let _ = cx; point(page.width - px(at.right + at.w), chrome_height(false) + px(at.top)) };
+            let before = panel.place(&store::settings_snapshot());
+            let c = corner(cx);
+            drag(c + point(px(40.), px(28.)), point(px(-300.), px(60.)), cx).await;
+            let moved = panel.place(&store::settings_snapshot());
+            anyhow::ensure!((moved.right - before.right - 300.).abs() < 2. && (moved.top - before.top - 60.).abs() < 2., "moved {before:?} to {moved:?}");
+            let c = corner(cx);
+            drag(c + point(px(2.), px(moved.h - 2.)), point(px(-60.), px(40.)), cx).await;
+            let sized = panel.place(&store::settings_snapshot());
+            anyhow::ensure!((sized.w - moved.w - 60.).abs() < 2. && (sized.h - moved.h - 40.).abs() < 2. && sized.right == moved.right, "sized {moved:?} to {sized:?}");
+            shot("floating-moved", cx);
+            if chat {
+                window.update(cx, |_, w, cx| toggle_windowed_fullscreen(w, cx))?;
+                wait(1000, cx).await;
+                shot("fullscreen", cx);
+                anyhow::ensure!(cx.update(|cx| crate::ui::side_panel::fullscreen_chat(cx)) == (true, true), "a floating chat stays in fullscreen");
+                set(&|s| s.chat_float = false, cx);
+                cx.update(|cx| crate::ui::side_panel::toggle_fullscreen_chat(cx));
+                wait(400, cx).await;
+                send(PlatformInput::MouseMove(MouseMoveEvent { position: point(px(700.), px(500.)), ..Default::default() }), cx);
+                wait(700, cx).await;
+                shot("fullscreen-docked", cx);
+            }
+            Ok(())
+        });
+    }
+
+    /// Ctrl and the wheel, a pinch, and a drag over the video: closer to what is under the
+    /// pointer, and back; a drag doesn't pause it.
+    #[::core::prelude::v1::test]
+    #[ignore = "starts a native window and plays a public YouTube video"]
+    fn a_closer_look_at_the_picture() {
+        run_app(size(px(1536.), px(900.)), |s| {
+            s.theme = "dark".into();
+            s.ui_scale = 1.25;
+            s.restore_tabs = false;
+            s.default_quality = 1080;
+        }, async move |window, app, cx| {
+            let wait = async |ms: u64, cx: &mut AsyncApp| cx.background_executor().timer(Duration::from_millis(ms)).await;
+            let send = |event: PlatformInput, cx: &mut AsyncApp| { let _ = window.update(cx, |_, w, cx| { w.dispatch_event(event, cx); }); };
+            let shot = |name: &str, cx: &mut AsyncApp| { let _ = window.update(cx, |_, w, _| save(w, name)); };
+            window.update(cx, |_, w, cx| { crate::ui::apply_theme(Some(w), cx); app.update(cx, |app, cx| app.go(Route::Watch { id: "aqz-KE-bpKQ".into(), playlist: None, start: Some(150.) }, w, cx)) })?;
+            wait(8000, cx).await;
+            let slot = cx.update(|cx| cx.global::<crate::ui::slot::PlayerSlot>().0.get()).ok_or_else(|| anyhow::anyhow!("no player"))?;
+            let zoom = |cx: &mut AsyncApp| cx.update(|cx| app.read(cx).main_view.read(cx).zoom_now());
+            let scrolled = |cx: &mut AsyncApp| cx.update(|cx| cx.global::<crate::ui::slot::PlayerSlot>().0.get().map(|b| b.top()));
+            let paused = |cx: &mut AsyncApp| cx.update(|cx| player(cx).read(cx).paused);
+            let ctrl = Modifiers { control: true, ..Default::default() };
+            let at = slot.origin + point(slot.size.width * 0.25, slot.size.height * 0.6);
+            let wheel = |lines: f32, modifiers: Modifiers| PlatformInput::Scroll(ScrollEvent { position: at, delta: ScrollDelta::Lines(point(0., lines)), modifiers, ..Default::default() });
+            send(PlatformInput::MouseMove(MouseMoveEvent { position: at, ..Default::default() }), cx);
+            wait(300, cx).await;
+            shot("whole", cx);
+            for _ in 0..4 { send(wheel(3., ctrl), cx); wait(120, cx).await; }
+            wait(500, cx).await;
+            let near = zoom(cx);
+            println!("ZOOM {near:?}");
+            shot("wheel", cx);
+            anyhow::ensure!(near.by > 2.3 && near.by < 2.6 && near.x > 0. && scrolled(cx) == Some(slot.top()), "the wheel: {near:?}");
+            // fingers
+            for _ in 0..10 { send(PlatformInput::Pinch(PinchEvent { position: at, delta: 0.04, modifiers: Default::default(), phase: TouchPhase::Moved }), cx); wait(16, cx).await; }
+            wait(200, cx).await;
+            let nearer = zoom(cx);
+            anyhow::ensure!((nearer.by / near.by - 1.04f32.powi(10)).abs() < 0.02, "a pinch: {nearer:?}");
+            // two fingers move it, and don't scroll the page
+            send(PlatformInput::Scroll(ScrollEvent { position: at, delta: ScrollDelta::Pixels(point(px(-120.), px(-40.))), ..Default::default() }), cx);
+            wait(200, cx).await;
+            anyhow::ensure!(zoom(cx).x < nearer.x && scrolled(cx) == Some(slot.top()), "two fingers: {:?}", zoom(cx));
+            // held by the button
+            let was = (zoom(cx), paused(cx));
+            send(PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position: at, click_count: 1, ..Default::default() }), cx);
+            for i in 1..=5 {
+                wait(120, cx).await;
+                send(PlatformInput::MouseMove(MouseMoveEvent { position: at + point(px(20. * i as f32), px(8. * i as f32)), pressed_button: Some(MouseButton::Left), ..Default::default() }), cx);
+            }
+            let to = at + point(px(100.), px(40.));
+            send(PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position: to, click_count: 1, ..Default::default() }), cx);
+            wait(500, cx).await;
+            let moved = (zoom(cx).x - was.0.x) * f32::from(slot.size.width);
+            anyhow::ensure!((moved - 100.).abs() < 1. && paused(cx) == was.1, "moved by {moved}, paused {}", paused(cx));
+            shot("moved", cx);
+            // the wheel alone still scrolls the page
+            send(wheel(-3., Default::default()), cx);
+            wait(500, cx).await;
+            anyhow::ensure!(scrolled(cx) < Some(slot.top()), "the page does not scroll");
+            send(wheel(3., Default::default()), cx);
+            wait(500, cx).await;
+            for _ in 0..12 { send(wheel(-3., ctrl), cx); wait(40, cx).await; }
+            wait(500, cx).await;
+            anyhow::ensure!(zoom(cx) == Default::default(), "back: {:?}", zoom(cx));
             Ok(())
         });
     }
@@ -2553,9 +2749,12 @@ mod watch_page_live {
             for _ in 0..200 {
                 wait(150, cx).await;
                 let layout = cx.update(|cx| app.read(cx).page.clone().downcast::<crate::ui::pages::watch::WatchPage>().ok()?.read(cx).chat_layout());
-                let Some((list, max, n, _)) = layout else { continue };
+                let Some((list, _, n, _)) = layout else { continue };
                 if n < 20 || list.size.height <= px(0.) { continue }
                 wait(1200, cx).await;
+                // measured with the messages in it
+                let (_, max, n, at) = cx.update(|cx| app.read(cx).page.clone().downcast::<crate::ui::pages::watch::WatchPage>().ok()?.read(cx).chat_layout()).unwrap();
+                println!("CHAT {n} messages, scrolls {max:?}, at {at:?}");
                 shot("theater-chat", cx);
                 let (video, view) = (slot(cx).unwrap(), window.update(cx, |_, w, _| w.viewport_size())?);
                 println!("THEATER video {video:?}, chat {list:?}, window {view:?}");

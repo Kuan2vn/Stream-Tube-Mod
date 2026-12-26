@@ -71,6 +71,16 @@ pub struct Settings {
     pub theater_full_height: bool,
     /// the playlist beside the video in theater mode, not below it
     pub theater_playlist_aside: bool,
+    /// width of the live chat and the playlist beside the video, in px; 0 is the normal one
+    pub panel_width: u32,
+    /// size of the text and pictures in them, in percent
+    pub chat_scale: u32,
+    pub queue_scale: u32,
+    /// they float over the video: whether, and where (from the right, from the top, width, height)
+    pub chat_float: bool,
+    pub queue_float: bool,
+    pub chat_box: [f32; 4],
+    pub queue_box: [f32; 4],
     pub pip_always_on_top: bool,
     /// open picture-in-picture when the main window loses focus while a video plays,
     /// and close it again when the window gets it back (like Chrome)
@@ -354,6 +364,13 @@ impl Default for Settings {
             compact_player: false,
             theater_full_height: false,
             theater_playlist_aside: true,
+            panel_width: 0,
+            chat_scale: 100,
+            queue_scale: 100,
+            chat_float: false,
+            queue_float: false,
+            chat_box: [24., 24., 360., 520.],
+            queue_box: [24., 64., 400., 480.],
             pip_always_on_top: false,
             auto_pip: false,
             scroll_mini_player: true,

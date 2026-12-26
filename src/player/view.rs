@@ -417,6 +417,20 @@ pub struct PlayerView {
     area: Rc<Cell<Bounds<Pixels>>>,
     /// the annotation under the pointer (shows a highlight's rollover text)
     hover_annotation: Option<String>,
+    /// how far the picture is zoomed in, as drawn and where that is going, for which
+    /// video, and when it last changed
+    zoom: aspect::Zoom,
+    zoom_to: aspect::Zoom,
+    zoom_video: Option<String>,
+    zoom_at: Instant,
+    zoom_drawn: Instant,
+    /// the size of the picture as it is fitted, without that zoom
+    picture: Rc<Cell<(f32, f32)>>,
+    /// a zoomed picture held by the left button: where the pointer was last, and whether
+    /// it has moved
+    pan: Option<(Point<Pixels>, bool)>,
+    /// the last press moved the picture, so its release is not a click
+    panned: bool,
     /// whether the controls were showing at the last render (see `render`)
     controls_shown: bool,
     /// how far the controls are faded in (0 to 1), and when that was last moved
@@ -466,6 +480,14 @@ impl PlayerView {
             pip_moved: false,
             pip_move_echo: false,
             area: Rc::new(Cell::new(Bounds::default())),
+            zoom: Default::default(),
+            zoom_to: Default::default(),
+            zoom_video: None,
+            zoom_at: Instant::now() - Duration::from_secs(5),
+            zoom_drawn: Instant::now(),
+            picture: Rc::new(Cell::new((0.0, 0.0))),
+            pan: None,
+            panned: false,
             hover_annotation: None,
             controls_shown: true,
             controls_alpha: 1.0,
@@ -632,7 +654,90 @@ impl PlayerView {
         true
     }
 
+    /// The player's size and the picture's in it, when it can be zoomed.
+    fn zoomable(&self, cx: &App) -> Option<((f32, f32), (f32, f32))> {
+        let area = self.root_bounds.get().size;
+        let picture = self.picture.get();
+        let shown = !self.mini && !self.pip && picture.0 > 0.0 && !self.player.read(cx).audio_only;
+        shown.then_some(((area.width.into(), area.height.into()), picture))
+    }
+
+    /// `times` as close to what is under the pointer. `at_once` for fingers, which are
+    /// smooth by themselves.
+    fn zoom_by(&mut self, times: f32, at: Point<Pixels>, at_once: bool, cx: &mut Context<Self>) {
+        let Some((area, picture)) = self.zoomable(cx) else { return };
+        let at = at - self.root_bounds.get().origin;
+        self.zoom_to = self.zoom_to.closer(times, (at.x.into(), at.y.into()), area, picture);
+        self.zoomed(at_once, cx);
+    }
+
+    fn zoomed(&mut self, at_once: bool, cx: &mut Context<Self>) {
+        if at_once {
+            self.zoom = self.zoom_to;
+        }
+        self.zoom_at = Instant::now();
+        cx.notify();
+        // its note goes away again
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(ZOOM_NOTE + Duration::from_millis(50)).await;
+            let _ = this.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+    }
+
+    /// The wheel over the video: with Ctrl it zooms, and two fingers on a touchpad move
+    /// a zoomed picture. True when it did either.
+    fn zoom_wheel(&mut self, ev: &ScrollEvent, cx: &mut Context<Self>) -> bool {
+        let Some((area, picture)) = self.zoomable(cx) else { return false };
+        match ev.delta {
+            _ if ev.modifiers.control => {
+                let (by, at_once) = match ev.delta {
+                    ScrollDelta::Lines(d) => (d.y.clamp(-6.0, 6.0) * 0.075, false),
+                    ScrollDelta::Pixels(d) => (f32::from(d.y) * 0.005, true),
+                };
+                self.zoom_by(by.exp(), ev.position, at_once, cx);
+            }
+            ScrollDelta::Pixels(d) if self.zoom_to.on() => {
+                self.zoom_to = self.zoom_to.moved((d.x.into(), d.y.into()), area, picture);
+                self.zoomed(true, cx);
+            }
+            _ => return false,
+        }
+        cx.stop_propagation();
+        true
+    }
+
+    /// The zoom for this frame, on its way to where it was set.
+    fn ease_zoom(&mut self, video: Option<&str>, window: &mut Window, cx: &App) -> aspect::Zoom {
+        let passed = std::mem::replace(&mut self.zoom_drawn, Instant::now()).elapsed().as_secs_f32().min(0.05);
+        if self.zoom_video.as_deref() != video {
+            self.zoom_video = video.map(String::from);
+            (self.zoom, self.zoom_to, self.pan) = Default::default();
+        }
+        // the player may have another size now
+        match self.zoomable(cx) {
+            Some((area, picture)) => self.zoom_to = self.zoom_to.kept(area, picture),
+            None => return aspect::Zoom::default(),
+        }
+        if self.zoom != self.zoom_to {
+            let still = cx.reduce_motion() || !store::settings_snapshot().animations;
+            let part = if still { 1.0 } else { 1.0 - (-passed / 0.05).exp() };
+            self.zoom = self.zoom.toward(self.zoom_to, part);
+            window.request_animation_frame();
+        }
+        self.zoom
+    }
+
+    /// Live tests: how close the picture is.
+    #[cfg(test)]
+    pub(crate) fn zoom_now(&self) -> aspect::Zoom {
+        self.zoom
+    }
+
     fn finish_pointer_press(&mut self, cx: &mut Context<Self>) {
+        if let Some((_, moved)) = self.pan.take() {
+            self.panned = moved;
+        }
         if self.press.take().is_some() && self.press_boosted {
             self.player.update(cx, |p, _| p.end_boost());
             cx.notify();
@@ -665,6 +770,9 @@ mod seek_zone_tests {
         assert!(!PlayerView::over_seek_bar(Bounds::default(), point(px(0.), px(0.))));
     }
 }
+
+/// How long the note with the zoom stays after a change.
+const ZOOM_NOTE: Duration = Duration::from_millis(1500);
 
 /// Hides the mouse pointer until it moves again using GPUI's platform layer,
 /// so `WM_SETCURSOR` on Windows and Wayland/X11/macOS backends keep it hidden.
@@ -763,6 +871,9 @@ impl Render for PlayerView {
         pl.set_caption_margin(caption_margin);
         let ui = *cx.global::<UiState>();
         let scale = window.scale_factor();
+        let zoom = self.ease_zoom(video.as_ref().map(|v| v.id.as_str()), window, cx);
+        let fitted = self.picture.clone();
+        let pl = self.player.read(cx);
         let view = cx.entity().downgrade();
         let settings = store::settings_snapshot();
         let full_resolution = settings.full_resolution;
@@ -811,8 +922,8 @@ impl Render for PlayerView {
                             // renders above 1080p when the player is that large (#370).
                             let (vw, vh) = (vsize.0 as f32, vsize.1 as f32);
                             if vw > 0.0 && vh > 0.0 {
-                                let aw = f32::from(bounds.size.width) * scale;
-                                let ah = f32::from(bounds.size.height) * scale;
+                                let aw = f32::from(bounds.size.width) * scale * zoom.detail();
+                                let ah = f32::from(bounds.size.height) * scale * zoom.detail();
                                 // cropping modes enlarge a part of the frame
                                 let crops = matches!(aspect, aspect::Mode::Auto | aspect::Mode::Ratio(_));
                                 // Mini-player and PiP are too small for native-size frames to
@@ -835,7 +946,10 @@ impl Render for PlayerView {
                             let dims = f.size(0);
                             let fsize = (i32::from(dims.width) as f32, i32::from(dims.height) as f32);
                             let (region, fit) = aspect::resolve(aspect, fsize, (vsize.0 as f32, vsize.1 as f32), auto_trim);
-                            let layout = aspect::layout((f32::from(bounds.size.width), f32::from(bounds.size.height)), fsize, region, fit);
+                            let area = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+                            let layout = aspect::layout(area, fsize, region, fit);
+                            fitted.set((region.w * layout.2, region.h * layout.3));
+                            let layout = zoom.layout(area, layout);
                             let (x, y, w, h) = layout;
                             let image = Bounds::new(bounds.origin + point(px(x), px(y)), size(px(w), px(h)));
                             let clip = if full_height {
@@ -936,6 +1050,17 @@ impl Render for PlayerView {
                     }
                 }))
             })
+            // Ctrl and the wheel, or two fingers pinched, look closer at the picture
+            .when(!mini && !self.pip, |d| {
+                d.on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                    this.zoom_wheel(ev, cx);
+                }))
+                .on_pinch(cx.listener(|this, ev: &PinchEvent, _, cx| {
+                    this.zoom_by(1.0 + ev.delta.max(-0.9), ev.position, true, cx);
+                    cx.stop_propagation();
+                }))
+            })
+            .when(self.pan.is_some_and(|(_, moved)| moved), |d| d.cursor(CursorStyle::ClosedHand))
             // the mini player's progress strip is a seek bar: a pointer over it seeks
             .when(self.drag_seek.is_some() || (mini && self.hover_frac.is_some()), |d| d.cursor_pointer())
             .bg(black())
@@ -956,6 +1081,21 @@ impl Render for PlayerView {
                 if ev.pressed_button != Some(MouseButton::Left) {
                     this.finish_pointer_press(cx);
                     this.pip_press = None;
+                }
+                // a zoomed picture goes along with the pointer that holds it
+                if let Some((from, moved)) = this.pan.filter(|_| this.drag_seek.is_none() && !this.drag_vol && !this.drag_speed && !this.press_boosted && this.drag_cap.is_none() && this.drag_align.is_none()) {
+                    if moved || (ev.position - from).magnitude() >= 4. {
+                        // not a press that is held, for the higher speed
+                        this.press = None;
+                        this.pan = Some((ev.position, true));
+                        if let Some((area, picture)) = this.zoomable(cx) {
+                            let by = ev.position - from;
+                            this.zoom_to = this.zoom_to.moved((by.x.into(), by.y.into()), area, picture);
+                            this.zoom = this.zoom_to;
+                        }
+                        cx.notify();
+                    }
+                    return;
                 }
                 // PiP: dragging the picture moves the window; in the mini player it
                 // moves the mini player
@@ -1144,6 +1284,9 @@ impl Render for PlayerView {
                 .inset_0()
                 .when(settings.video_wheel_volume && !mini && !self.pip, |layer| {
                     layer.on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                        if this.zoom_wheel(ev, cx) {
+                            return;
+                        }
                         if crate::ui::music::scroll_volume_of(ev, &this.player, cx) {
                             this.player.update(cx, |p, cx| p.show_keyboard_feedback(KeyboardFeedback::Volume(p.volume), cx));
                             this.poke(cx);
@@ -1167,6 +1310,8 @@ impl Render for PlayerView {
                             this.pip_press = Some(ev.position);
                             return;
                         }
+                        this.panned = false;
+                        this.pan = this.zoom_to.on().then_some((ev.position, false));
                         let at = Instant::now();
                         this.press = Some(at);
                         this.press_boosted = false;
@@ -1197,7 +1342,7 @@ impl Render for PlayerView {
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                     // the release that ends a press-and-hold, or a PiP window move, isn't a click
                     this.pip_press = None;
-                    if std::mem::take(&mut this.press_boosted) || std::mem::take(&mut this.pip_moved) {
+                    if std::mem::take(&mut this.press_boosted) || std::mem::take(&mut this.pip_moved) || std::mem::take(&mut this.panned) {
                         return;
                     }
                     if this.zone_seek.take().map(|t| t.elapsed() < Duration::from_millis(800)).unwrap_or(false) {
@@ -1228,6 +1373,36 @@ impl Render for PlayerView {
                     this.poke(cx);
                 })),
         );
+
+        // how close the picture is; a click on it shows all of it again
+        if self.zoom_to.on() && !mini && !pip && !audio_only && (show || self.zoom_at.elapsed() < ZOOM_NOTE) {
+            root = root.child(
+                div().absolute().left_0().right_0().top(if settings.show_player_title { px(72.) } else { px(12.) }).flex().justify_center().child(
+                    div()
+                        .id("zoom-note")
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_3()
+                        .py_1()
+                        .rounded_full()
+                        .bg(hsla(0., 0., 0., 0.65))
+                        .text_sm()
+                        .text_color(white())
+                        .cursor_pointer()
+                        .hover(|s| s.bg(hsla(0., 0., 0., 0.85)))
+                        .tooltip(|window, cx| component::tooltip::Tooltip::new(translate("Show the whole picture")).build(window, cx))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.zoom_to = Default::default();
+                            this.zoomed(false, cx);
+                        }))
+                        .child(icon("zoom-in").size_4().text_color(white()))
+                        .child(format!("{:.0}%", self.zoom_to.by * 100.0))
+                        .child(icon("x").size_3p5().text_color(hsla(0., 0., 1., 0.75))),
+                ),
+            );
+        }
 
         if !mini && audio_only {
             root = root.child(
@@ -1552,7 +1727,7 @@ impl PlayerView {
             (dims.map(|d| (i32::from(d.width) as f32, i32::from(d.height) as f32)).unwrap_or(video), pl.auto_crop.trim)
         };
         let (region, fit) = aspect::resolve(mode, fsize, video, trim);
-        let layout = aspect::layout((aw, ah), fsize, region, fit);
+        let layout = self.zoom.layout((aw, ah), aspect::layout((aw, ah), fsize, region, fit));
         let (ox, oy, pw, ph) = aspect::picture_region(fsize, video).in_frame(layout);
         let hovered = self.hover_annotation.clone();
         let rgba = |c: u32, a: f32| {
@@ -1687,7 +1862,7 @@ impl PlayerView {
             (dims.map(|d| (i32::from(d.width) as f32, i32::from(d.height) as f32)).unwrap_or(video), pl.auto_crop.trim)
         };
         let (region, fit) = aspect::resolve(mode, fsize, video, trim);
-        let layout = aspect::layout((aw, ah), fsize, region, fit);
+        let layout = self.zoom.layout((aw, ah), aspect::layout((aw, ah), fsize, region, fit));
         let (ox, oy, pw, ph) = aspect::picture_region(fsize, video).in_frame(layout);
         if pw <= 0.0 || ph <= 0.0 {
             return None;
@@ -3032,6 +3207,14 @@ impl PlayerView {
                 d.child(ctl_btn("c-compact", if small { "panel-right-close" } else { "panel-right-open" }).tooltip(move |window, cx| {
                     component::tooltip::Tooltip::new(translate(if small { "Normal player size" } else { "Smaller player" })).build(window, cx)
                 }).on_click(|_, _, cx| crate::ui::app::toggle_compact_player(cx)))
+            })
+            .when(ui.fullscreen && !self.pip && crate::ui::side_panel::fullscreen_chat(cx).0, |d| {
+                let shown = crate::ui::side_panel::fullscreen_chat(cx).1;
+                d.child(
+                    ctl_btn("c-chat", if shown { "message-square-off" } else { "message-square" })
+                        .tooltip(move |window, cx| component::tooltip::Tooltip::new(translate(if shown { "Hide chat" } else { "Live chat" })).build(window, cx))
+                        .on_click(|_, _, cx| crate::ui::side_panel::toggle_fullscreen_chat(cx)),
+                )
             })
             .when(!ui.fullscreen && !self.pip && !narrow, |d| {
                 d.child(ctl_btn("c-theater", "rectangle-horizontal").tooltip(control_tip(if st.theater_mode { "Default view" } else { "Theater mode" }, "t")).on_click(|_, _, cx| {

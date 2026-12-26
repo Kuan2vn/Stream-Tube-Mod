@@ -905,7 +905,8 @@ pub fn compact_row(v: &VideoItem, thumb_size: Size<Pixels>, active: bool, on_cli
                 .child(div().text_xs().text_color(p.text2).truncate().child(meta_line(v)))
                 .children(members_only_label(v, p)),
         )
-        .child(more_button_with(SharedString::from(format!("crm-{}", v.id)), v, extra, cx))
+        // in a narrow list the title needs its place; a right click has the same menu
+        .when(thumb_size.width >= px(120.), |d| d.child(more_button_with(SharedString::from(format!("crm-{}", v.id)), v, extra, cx)))
         .into_any_element()
 }
 

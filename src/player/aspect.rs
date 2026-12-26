@@ -148,6 +148,85 @@ pub fn layout(area: (f32, f32), frame: (f32, f32), region: Region, fit: Fit) -> 
     (aw / 2.0 - (region.x + region.w / 2.0) * w, ah / 2.0 - (region.y + region.h / 2.0) * h, w, h)
 }
 
+/// How far the user zoomed into the picture, and where: `by` times as large as it is
+/// fitted, its middle moved by `x`, `y` (parts of the player's size).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Zoom {
+    pub by: f32,
+    pub x: f32,
+    pub y: f32,
+}
+
+impl Default for Zoom {
+    fn default() -> Self {
+        Zoom { by: 1.0, x: 0.0, y: 0.0 }
+    }
+}
+
+impl Zoom {
+    pub const MOST: f32 = 8.0;
+
+    pub fn on(self) -> bool {
+        self.by > 1.0
+    }
+
+    /// What [`layout`] returned, zoomed.
+    pub fn layout(self, (aw, ah): (f32, f32), (x, y, w, h): (f32, f32, f32, f32)) -> (f32, f32, f32, f32) {
+        let (cx, cy) = (aw / 2.0, ah / 2.0);
+        (cx + (x - cx) * self.by + self.x * aw, cy + (y - cy) * self.by + self.y * ah, w * self.by, h * self.by)
+    }
+
+    /// `times` as close, what is at `at` in the player staying there. `picture` is the
+    /// size of the picture as it is fitted.
+    pub fn closer(self, times: f32, at: (f32, f32), area: (f32, f32), picture: (f32, f32)) -> Zoom {
+        if area.0 <= 0.0 || area.1 <= 0.0 || !times.is_finite() {
+            return self;
+        }
+        let mut by = (self.by * times).clamp(1.0, Self::MOST);
+        // the last bit of the way back is taken at once
+        if times < 1.0 && by < 1.03 {
+            by = 1.0;
+        }
+        let k = by / self.by;
+        let to = |at: f32, of: f32, moved: f32| {
+            let from_middle = at / of - 0.5;
+            from_middle - (from_middle - moved) * k
+        };
+        Zoom { by, x: to(at.0, area.0, self.x), y: to(at.1, area.1, self.y) }.kept(area, picture)
+    }
+
+    pub fn moved(self, (dx, dy): (f32, f32), area: (f32, f32), picture: (f32, f32)) -> Zoom {
+        if area.0 <= 0.0 || area.1 <= 0.0 {
+            return self;
+        }
+        Zoom { by: self.by, x: self.x + dx / area.0, y: self.y + dy / area.1 }.kept(area, picture)
+    }
+
+    /// Nothing beside the picture shows that it could cover.
+    pub fn kept(self, area: (f32, f32), picture: (f32, f32)) -> Zoom {
+        let within = |v: f32, area: f32, picture: f32| {
+            let most = ((picture * self.by - area) / 2.0 / area.max(1.0)).max(0.0);
+            v.clamp(-most, most)
+        };
+        Zoom { by: self.by, x: within(self.x, area.0, picture.0), y: within(self.y, area.1, picture.1) }
+    }
+
+    /// On the way to `to`, `part` (0 to 1) of what is left; what was under the pointer
+    /// stays there all the way.
+    pub fn toward(self, to: Zoom, part: f32) -> Zoom {
+        let step = |a: f32, b: f32| a + (b - a) * part;
+        let next = Zoom { by: step(self.by, to.by), x: step(self.x, to.x), y: step(self.y, to.y) };
+        let near = (next.by - to.by).abs() < 0.002 * to.by && (next.x - to.x).abs() < 0.0005 && (next.y - to.y).abs() < 0.0005;
+        if near { to } else { next }
+    }
+
+    /// How much larger the picture has to be drawn for it to be sharp: in a few steps,
+    /// so that it isn't made anew all the way.
+    pub fn detail(self) -> f32 {
+        [1.0, 1.5, 2.0, 3.0, 4.0].into_iter().find(|v| *v >= self.by).unwrap_or(4.0)
+    }
+}
+
 /// The brightest channel a pixel can have and still count as a black bar
 /// (bars are 16 in limited-range video, plus compression noise).
 const DARK: u8 = 28;
@@ -233,6 +312,45 @@ impl AutoCrop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zooming_keeps_what_is_under_the_pointer() {
+        // a 16:9 picture that fills the player's width, with bars above and below
+        let (area, picture) = ((1600.0, 1000.0), (1600.0, 900.0));
+        let fitted = (0.0, 50.0, 1600.0, 900.0);
+        let part = |z: Zoom, at: (f32, f32)| {
+            let (x, y, w, h) = z.layout(area, fitted);
+            ((at.0 - x) / w, (at.1 - y) / h)
+        };
+        let same = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).abs() < 1e-4 && (a.1 - b.1).abs() < 1e-4;
+        let at = (400.0, 300.0);
+        let start = Zoom::default();
+        assert_eq!(start.layout(area, fitted), fitted);
+        let near = start.closer(2.0, at, area, picture);
+        assert!(near.on() && same(part(near, at), part(start, at)));
+        let nearer = near.closer(1.5, (900.0, 600.0), area, picture);
+        assert!(same(part(nearer, (900.0, 600.0)), part(near, (900.0, 600.0))));
+        // on the way there too
+        assert!(same(part(start.toward(near, 0.3), at), part(start, at)));
+        // out again, it is back where it was
+        assert_eq!(nearer.closer(0.1, (10.0, 10.0), area, picture), Zoom::default());
+        // no closer than the most
+        assert_eq!(nearer.closer(100.0, at, area, picture).by, Zoom::MOST);
+        // many small steps of a pinch get somewhere
+        assert!((0..100).fold(start, |z, _| z.closer(1.01, at, area, picture)).by > 2.5);
+    }
+
+    #[test]
+    fn a_zoomed_picture_is_moved_no_further_than_its_edge() {
+        let (area, picture) = ((1600.0, 1000.0), (1600.0, 900.0));
+        let z = Zoom::default().closer(2.0, (800.0, 500.0), area, picture);
+        let (x, y, w, h) = z.moved((9000.0, -9000.0), area, picture).layout(area, (0.0, 50.0, 1600.0, 900.0));
+        assert!(x.abs() < 0.01 && (y + h - 1000.0).abs() < 0.01 && w == 3200.0, "{x} {y} {w} {h}");
+        // a picture not taller than the player stays in the middle
+        assert_eq!(Zoom::default().closer(1.05, (0.0, 0.0), area, picture).y, 0.0);
+        assert_eq!(Zoom::default().moved((50.0, 50.0), area, picture), Zoom::default());
+        assert_eq!([1.0, 1.2, 1.9, 2.5, 7.0].map(|by| Zoom { by, x: 0.0, y: 0.0 }.detail()), [1.0, 1.5, 2.0, 3.0, 4.0]);
+    }
 
     fn close(a: (f32, f32, f32, f32), b: (f32, f32, f32, f32)) -> bool {
         [(a.0, b.0), (a.1, b.1), (a.2, b.2), (a.3, b.3)].iter().all(|(x, y)| (x - y).abs() < 0.5)
