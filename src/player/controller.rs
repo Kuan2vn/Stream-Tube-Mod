@@ -240,6 +240,9 @@ pub struct Player {
     stale_recovery_tried: bool,
     frame_progress: Option<FrameProgress>,
     hold_picture: Option<u64>,
+    /// Pictures presented when the last file or position was asked for (see `watch_start`).
+    pictures_before: u64,
+    watching_start: bool,
     playback_timing: Option<(&'static str, Instant)>,
     recovering_picture: bool,
     pub channel_id: Option<String>,
@@ -499,6 +502,8 @@ impl Player {
             stale_recovery_tried: false,
             frame_progress: None,
             hold_picture: None,
+            pictures_before: 0,
+            watching_start: false,
             playback_timing: None,
             recovering_picture: false,
             channel_id: None,
@@ -1056,6 +1061,9 @@ impl Player {
                     ("seeking", PropValue::Flag(b)) => {
                         self.seeking = b;
                         self.frame_progress = None;
+                        if b {
+                            self.watch_start(cx);
+                        }
                     }
                     ("demuxer-cache-time", PropValue::Double(c)) => self.cache_time = c,
                     ("demuxer-cache-state", PropValue::Cache { ranges, disk_bytes }) if !self.loading && self.streams.is_some() => {
@@ -1603,7 +1611,8 @@ impl Player {
         self.apply_ab_loop();
         // mpv can still redraw the stopped video's last picture (when the player moves to
         // another page's slot, say): hold it back until the new video's first picture
-        self.hold_picture = Some(mpv.presented_frames());
+        self.pictures_before = mpv.presented_frames();
+        self.hold_picture = Some(self.pictures_before);
         self.playback_incognito = crate::incognito::active();
         if self.foreground {
             self.owner_tab_id = crate::ui::app::active_tab_id(cx);
@@ -1848,7 +1857,8 @@ impl Player {
         if let Some(("open", started)) = self.playback_timing {
             eprintln!("[player] open to stream selection: {} ms ({})", started.elapsed().as_millis(), info.source);
         }
-        self.hold_picture = Some(mpv.presented_frames());
+        self.pictures_before = mpv.presented_frames();
+        self.hold_picture = Some(self.pictures_before);
         let s = store::settings_snapshot();
         // The static loudness offset and per-video rotation belong to this video,
         // so refresh both filter chains before a new file starts.
@@ -2381,7 +2391,8 @@ impl Player {
             report.seek(t);
         }
         if let Some(m) = &self.mpv {
-            self.hold_picture = Some(m.presented_frames());
+            self.pictures_before = m.presented_frames();
+            self.hold_picture = Some(self.pictures_before);
             let _ = m.command(&["seek", &format!("{t}"), mode]);
         }
     }
@@ -2636,6 +2647,46 @@ impl Player {
                     p.recover_stale_streams(cx);
                 }
             });
+        })
+        .detach();
+    }
+
+    /// mpv can miss the first sound of a new player when that arrives after the first
+    /// picture: the picture shows, everything is loaded, and it waits for sound for
+    /// good (about one opening in twenty that starts in the middle). A seek to the same place wakes it up. A slow
+    /// connection or decoder doesn't look like this: then there is no picture or no data.
+    fn watch_start(&mut self, cx: &mut Context<Self>) {
+        const LOOK: Duration = Duration::from_millis(100);
+        if std::mem::replace(&mut self.watching_start, true) {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let (mut waited, mut woken) = (0, 0);
+            loop {
+                cx.background_executor().timer(LOOK).await;
+                let go_on = this.update(cx, |p, _| {
+                    let Some(mpv) = p.mpv.clone().filter(|_| p.seeking && woken < 3 && p.error.is_none()) else {
+                        p.watching_start = false;
+                        return false;
+                    };
+                    let shown = mpv.presented_frames() != p.pictures_before;
+                    waited = if shown && !p.loading && !p.buffering { waited + 1 } else { 0 };
+                    if waited >= 4 {
+                        waited = 0;
+                        let loaded = mpv.get_f64("demuxer-cache-duration").is_some_and(|secs| secs >= 1.);
+                        if loaded && mpv.get_string("seeking").as_deref() == Some("yes") {
+                            woken += 1;
+                            eprintln!("[player] The picture is there but playback did not start. Seeking to the same place ({woken}).");
+                            p.pictures_before = mpv.presented_frames();
+                            let _ = mpv.command(&["seek", "0", "relative+exact"]);
+                        }
+                    }
+                    true
+                });
+                if !go_on.unwrap_or(false) {
+                    break;
+                }
+            }
         })
         .detach();
     }

@@ -2592,6 +2592,53 @@ mod watch_page_live {
         result.borrow_mut().as_mut().unwrap();
     }
 
+    /// A video opened in the middle plays on, however often that is done, and so does one
+    /// that is sought. `TIMES` openings at `STARTS` seconds, `FRESH` for a new
+    /// engine each time (without the seeks).
+    #[::core::prelude::v1::test]
+    #[ignore = "starts a native window and plays a public YouTube video"]
+    fn a_video_opened_in_the_middle_always_plays() {
+        run_app(size(px(1280.), px(800.)), |_| {}, async move |window, app, cx| {
+            let times: usize = std::env::var("TIMES").ok().and_then(|t| t.parse().ok()).unwrap_or(20);
+            let fresh = std::env::var_os("FRESH").is_some();
+            let start: f64 = std::env::var("STARTS").ok().and_then(|t| t.parse().ok()).unwrap_or(5.);
+            window.update(cx, |_, w, cx| app.update(cx, |app, cx| app.go(Route::Watch { id: "dQw4w9WgXcQ".into(), playlist: None, start: Some(start) }, w, cx)))?;
+            let p = cx.update(|cx| player(cx));
+            // how long until the picture has moved on from `from`, in ms
+            let plays = async |from: f64, cx: &mut AsyncApp| {
+                let mut began = std::time::Instant::now();
+                while began.elapsed() < Duration::from_secs(5) {
+                    // YouTube taking its time to name the streams is not what this is about
+                    if cx.update(|cx| p.read(cx).loading) { began = std::time::Instant::now(); }
+                    cx.background_executor().timer(Duration::from_millis(30)).await;
+                    if cx.update(|cx| { let p = p.read(cx); !p.loading && p.has_frame() && p.time > from + 0.15 && p.time < from + 8. }) { return Some(began.elapsed().as_millis()); }
+                }
+                None
+            };
+            let (mut opened, mut sought, mut stuck) = (Vec::new(), Vec::new(), Vec::new());
+            for i in 0..times {
+                if i > 0 {
+                    cx.update(|cx| p.update(cx, |p, cx| {
+                        let v = p.video.clone().unwrap();
+                        // a new engine every time, as in a new tab
+                        if fresh { p.release_tab_engine(cx) }
+                        p.play(v, Some(start), cx)
+                    }));
+                }
+                match plays(start, cx).await { Some(ms) => opened.push(ms), None => { stuck.push(format!("open {i}")); } }
+                if fresh { continue; }
+                let to = 60. + (i % 7) as f64 * 17.3;
+                cx.update(|cx| p.update(cx, |p, cx| p.seek_to(to)));
+                match plays(to, cx).await { Some(ms) => sought.push(ms), None => stuck.push(format!("seek {i}")) }
+            }
+            opened.sort_unstable();
+            sought.sort_unstable();
+            println!("OPENED {} median {:?} longest {:?}; SOUGHT {} median {:?} longest {:?}; STUCK {stuck:?}", opened.len(), opened.get(opened.len() / 2), opened.last(), sought.len(), sought.get(sought.len() / 2), sought.last());
+            anyhow::ensure!(stuck.is_empty(), "stuck: {stuck:?}");
+            Ok(())
+        });
+    }
+
     /// #586: a window minimized long enough to stop decoding keeps its last picture,
     /// and video comes back when it is restored.
     #[::core::prelude::v1::test]
@@ -2605,7 +2652,7 @@ mod watch_page_live {
                 cx.background_executor().timer(Duration::from_millis(150)).await;
                 if cx.update(|cx| p.read(cx).has_frame() && p.read(cx).time > 6.) { frames = true; break; }
             }
-            anyhow::ensure!(frames, "no picture before minimizing: {}", cx.update(|cx| { let p = p.read(cx); format!("frame {}, at {}, loading {}, paused {}, error {:?}, vid {:?}", p.has_frame(), p.time, p.loading, p.paused, p.error, p.mpv().and_then(|m| m.get_string("vid"))) }));
+            anyhow::ensure!(frames, "no picture before minimizing");
             cx.update(|cx| p.update(cx, |p, cx| p.hide_window_now(true, cx)));
             cx.background_executor().timer(Duration::from_millis(1500)).await;
             let (vid, kept, t0) = cx.update(|cx| (p.read(cx).mpv().and_then(|m| m.get_string("vid")), p.read(cx).has_frame(), p.read(cx).time));
