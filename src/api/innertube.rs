@@ -579,6 +579,7 @@ fn parse_lockup(l: &Value) -> Option<Item> {
                     || low.contains("premiere")
                     || low.contains("scheduled")
                 {
+                    // other dates are told from channel names ("7dnight") below
                     published = Some(tx);
                 } else {
                     others.push((row_idx, part_count, tx));
@@ -2161,6 +2162,7 @@ mod tests {
             ("975 ألف مشاهدة", "قبل يومين"),
             ("975K views", "2 days ago"),
             ("조회수 97만회", "2일 전"),
+            ("129 тыс. просмотров", "1 г. назад"),
         ] {
             let mut card = lockup("video", "Title");
             card["lockupViewModel"]["metadata"]["lockupMetadataViewModel"]["metadata"] = json!({

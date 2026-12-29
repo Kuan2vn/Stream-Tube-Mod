@@ -574,7 +574,10 @@ pub fn play_next(window: &mut Window, cx: &mut App) {
         return;
     }
     if let Some(v) = p.read(cx).autoplay_next.clone() {
-        navigate(Route::Watch { id: v.id, playlist: None, start: None }, window, cx);
+        let route = Route::Watch { id: v.id, playlist: None, start: None };
+        // This also runs from AppView::on_key; updating AppView before the key
+        // handler returns would hit GPUI's double-lease panic (#693).
+        window.defer(cx, move |window, cx| navigate(route, window, cx));
     }
 }
 
@@ -587,7 +590,11 @@ pub fn play_previous(window: &mut Window, cx: &mut App) {
         return;
     }
     match p.update(cx, |p, _| p.take_played_before()) {
-        Some(v) => navigate(Route::Watch { id: v.id, playlist: None, start: None }, window, cx),
+        Some(v) => {
+            let route = Route::Watch { id: v.id, playlist: None, start: None };
+            // See play_next: the Shift+P handler still holds AppView.
+            window.defer(cx, move |window, cx| navigate(route, window, cx));
+        }
         None => p.update(cx, |p, cx| {
             p.seek_to_start();
             cx.notify();
@@ -2628,7 +2635,7 @@ mod watch_page_live {
                 match plays(start, cx).await { Some(ms) => opened.push(ms), None => { stuck.push(format!("open {i}")); } }
                 if fresh { continue; }
                 let to = 60. + (i % 7) as f64 * 17.3;
-                cx.update(|cx| p.update(cx, |p, cx| p.seek_to(to)));
+                cx.update(|cx| p.update(cx, |p, _| p.seek_to(to)));
                 match plays(to, cx).await { Some(ms) => sought.push(ms), None => stuck.push(format!("seek {i}")) }
             }
             opened.sort_unstable();
@@ -7118,7 +7125,7 @@ impl AppView {
             body = body.child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(p.text2).child(t("WHAT'S NEW"))).child(
                 div()
                     .id("upd-notes")
-                    .when(notes.len() > 280, |d| d.h(px(230.)))
+                    .when(notes.len() > 280, |d| d.h(px(if has_installer { 186. } else { 230. })))
                     .flex_none()
                     .overflow_y_scroll()
                     .pr_2()
@@ -7171,6 +7178,37 @@ impl AppView {
                     .child(div().text_xs().text_color(p.text2).child(t("Stream Tube restarts by itself when it's done."))),
             );
             return div().flex().flex_col().child(hero).child(body).into_any_element();
+        }
+        if has_installer {
+            let on = store::settings_snapshot().delete_installer_after_update;
+            body = body.child(
+                div()
+                    .id("upd-delete-installer")
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_sm()
+                    .text_color(p.text2)
+                    .cursor_pointer()
+                    .hover(|s| s.text_color(p.text))
+                    .child(
+                        div()
+                            .size(px(18.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(if on { p.accent } else { p.text2 })
+                            .when(on, |d| d.bg(p.accent).child(icon("check").size(px(14.)).text_color(white()))),
+                    )
+                    .child(t("Delete downloaded installer after update"))
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        store::update_settings(|s| s.delete_installer_after_update = !on);
+                        cx.notify();
+                    })),
+            );
         }
         body = body.child(
             div()
@@ -8449,20 +8487,22 @@ fn player_menu(pos: Point<Pixels>, items: Vec<MenuItem>, max_h: Pixels) -> AnyEl
     let rows = items.into_iter().enumerate().map(move |(i, it)| {
         let act = it.action.clone();
         div()
-            .when(it.divider, |d| d.child(div().mx_0().my_1().h(px(1.)).bg(hsla(0., 0., 1., 0.2))))
+            .when(it.divider, |d| d.child(div().mx_3().my_1().h(px(1.)).bg(hsla(0., 0., 1., 0.14))))
             .child(
                 div()
                     .id(SharedString::from(format!("pm-{i}")))
                     .flex()
                     .items_center()
-                    .h(px(40.))
-                    .pr(px(15.))
+                    .h(px(38.))
+                    .mx_1p5()
+                    .pr(px(10.))
+                    .rounded(px(8.))
                     .cursor_pointer()
                     .text_size(px(13.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(text)
                     .hover(|s| s.bg(hsla(0., 0., 1., 0.1)))
-                    .child(div().w(px(44.)).flex_none().flex().justify_center().child(icon(it.icon).size(px(20.)).text_color(text)))
+                    .child(div().w(px(40.)).flex_none().flex().justify_center().child(icon(it.icon).size(px(18.)).text_color(text)))
                     .child(div().flex_1().pr_4().child(it.label.clone()))
                     .when_some(it.checked, |d, on| d.child(menu_checkbox(on)))
                     .when(it.submenu, |d| d.child(icon("chevron-right").size_4().text_color(text)))
@@ -8484,7 +8524,10 @@ fn player_menu(pos: Point<Pixels>, items: Vec<MenuItem>, max_h: Pixels) -> AnyEl
                 .py_2()
                 .rounded(px(12.))
                 // youtube.com blurs what's behind its 60% black; without a blur, a darker fill keeps it readable
-                .bg(hsla(0., 0., 0.08, 0.9))
+                .bg(hsla(0., 0., 0.08, 0.92))
+                .border_1()
+                .border_color(hsla(0., 0., 1., 0.08))
+                .shadow_lg()
                 .on_mouse_down_out(|_, _, cx| {
                     cx.set_global(OpenMenu(None));
                     cx.refresh_windows();

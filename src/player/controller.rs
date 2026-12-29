@@ -1625,7 +1625,7 @@ impl Player {
         let s = store::settings_snapshot();
         let id = video.id.clone();
         let refresh = if s.resume_playback && start.is_none() && !video.is_short {
-            crate::ui::history::refresh_for_playback(cx)
+            crate::ui::history::refresh_for_playback(cx).map(|refresh| (refresh, Instant::now()))
         } else {
             None
         };
@@ -1660,10 +1660,10 @@ impl Player {
             let streams_id = id.clone();
             let res = blocking(move || streams::get_streams(&streams_id)).await;
             if res.is_ok() {
-                if let Some(refresh) = refresh {
+                if let Some((refresh, started)) = refresh {
                     // Use fresher cross-device progress if it arrives shortly.
                     // A slow history endpoint must not hold up playback.
-                    let limit = cx.background_executor().timer(std::time::Duration::from_millis(1200));
+                    let limit = cx.background_executor().timer(history_wait(started.elapsed()));
                     let _ = futures::future::select(refresh, Box::pin(limit)).await;
                 }
             }
@@ -3628,6 +3628,17 @@ mod ab_repeat_tests {
         assert_eq!(super::ab_range(Some(2.0), Some(1.0)), None);
         assert_eq!(super::ab_range(Some(2.0), Some(2.5)), Some((2.0, 2.5)));
     }
+}
+
+fn history_wait(elapsed: Duration) -> Duration {
+    Duration::from_millis(1200).saturating_sub(elapsed)
+}
+
+#[::core::prelude::v1::test]
+fn stream_lookup_counts_towards_the_history_wait() {
+    assert_eq!(history_wait(Duration::ZERO), Duration::from_millis(1200));
+    assert_eq!(history_wait(Duration::from_millis(900)), Duration::from_millis(300));
+    assert_eq!(history_wait(Duration::from_secs(2)), Duration::ZERO);
 }
 
 fn rotation_for_video(current_id: Option<&str>, next_id: &str, rotation: u16) -> u16 {

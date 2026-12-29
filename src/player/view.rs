@@ -28,16 +28,23 @@ fn playback_error_message(error: &str) -> String {
     if error == "No playable stream found" {
         return crate::i18n::t("No playable stream found").into();
     }
-    let lower = error.to_ascii_lowercase();
-    if lower.contains("sign in to confirm") && (lower.contains("not a bot") || lower.contains("your age")) {
-        let msg = if crate::incognito::active() {
-            "YouTube blocked anonymous playback for this video. Turn off Incognito to play it with your account."
-        } else if crate::api::web::connected() {
-            "YouTube requested verification before providing a video stream."
+    if crate::api::streams::verification_requested(error) {
+        if crate::incognito::active() {
+            return crate::i18n::t("YouTube blocked anonymous playback for this video. Turn off Incognito to play it with your account.").into();
+        }
+        if crate::api::web::connected() {
+            return crate::i18n::t("YouTube requested verification before providing a video stream.").into();
+        }
+        let tried = crate::api::streams::attempted_clients(error);
+        return if tried.is_empty() {
+            crate::i18n::t("YouTube blocked anonymous playback for this video. Try another network or VPN server, change Playback client in Settings, install or update yt-dlp, or connect “YouTube watch history” to play it with your account.").into()
         } else {
-            "YouTube blocked anonymous playback for this video. Connect “YouTube watch history” in Settings to play it with your account, or try another network."
+            tf!(
+                "YouTube blocked anonymous playback for this video after trying {0}. Try another network or VPN server, change Playback client in Settings, install or update yt-dlp, or connect “YouTube watch history” to play it with your account.",
+                tried.join(", ")
+            )
+            .into()
         };
-        return crate::i18n::t(msg).into();
     }
     crate::ui::friendly_error(error)
 }
@@ -89,7 +96,20 @@ mod playback_error_tests {
     fn explains_youtube_bot_check_errors() {
         let message = playback_error_message("visionOS: Sign in to confirm you’re not a bot");
         assert!(message.contains("anonymous playback"));
-        assert!(message.contains("try another network."));
+        assert!(message.contains("after trying visionOS"));
+        assert!(message.contains("another network or VPN server"));
+        assert!(message.contains("Playback client"));
+        assert!(message.contains("yt-dlp"));
+        assert!(message.contains("YouTube watch history"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn lists_every_client_tried_for_a_localized_verification_error() {
+        let error = "visionOS: Войдите в аккаунт, чтобы подтвердить, что вы не бот (LOGIN_REQUIRED)\n\
+                     iOS: Войдите в аккаунт, чтобы подтвердить, что вы не бот (LOGIN_REQUIRED)\n\
+                     yt-dlp: ERROR: [youtube] Войдите в аккаунт, чтобы подтвердить, что вы не бот";
+        let message = playback_error_message(error);
+        assert!(message.contains("after trying visionOS, iOS, yt-dlp"), "{message}");
     }
 
     #[::core::prelude::v1::test]
@@ -97,6 +117,13 @@ mod playback_error_tests {
         let _guard = crate::incognito::TestGuard::enable();
         let message = playback_error_message("visionOS: Sign in to confirm you’re not a bot");
         assert!(message.contains("Turn off Incognito"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn keeps_the_fallback_when_the_error_has_no_client_labels() {
+        let message = playback_error_message("Sign in to confirm you’re not a bot");
+        assert!(message.contains("anonymous playback"));
+        assert!(!message.contains("after trying"));
     }
 
     #[::core::prelude::v1::test]
